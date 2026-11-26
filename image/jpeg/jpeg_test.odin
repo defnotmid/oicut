@@ -96,7 +96,7 @@ baseline_and_progressive_match_libjpeg_turbo :: proc(t: ^testing.T) {
 	for data, k in ([2][]u8{BASELINE[:], PROGRESSIVE[:]}) {
 		ft, ferr := get_features(data)
 		testing.expect_value(t, ferr, Error.None)
-		testing.expect_value(t, ft, Features{23, 13, 3, k == 1})
+		testing.expect_value(t, ft, Features{23, 13, 3, k == 1, -1})
 		img, err := decode(data)
 		defer destroy_image(&img)
 		testing.expect_value(t, err, Error.None)
@@ -245,4 +245,22 @@ undefined_huffman_tables :: proc(t: ^testing.T) {
 	bad, berr := decode(data[:n])
 	if berr == .None do destroy_image(&bad)
 	testing.expect_value(t, berr, Error.Invalid)
+}
+
+// The components of a JFIF (YCbCr) file: Auto and Apply give decode's RGB,
+// None the samples as stored, which differ; a short buffer is refused.
+@(test)
+components_as_stored_or_transformed :: proc(t: ^testing.T) {
+	img, err := decode(BASELINE[:])
+	defer destroy_image(&img)
+	testing.expect_value(t, err, Error.None)
+	rgb: [23 * 13 * 3]u8
+	for i in 0 ..< 23 * 13 do rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2] = img.pixels[i * 4], img.pixels[i * 4 + 1], img.pixels[i * 4 + 2]
+	for transform in Colour_Transform {
+		samples: [23 * 13 * 3]u8
+		testing.expect_value(t, decode_components_into(BASELINE[:], samples[:], transform), Error.None)
+		testing.expectf(t, (samples == rgb) == (transform != .None), "%v: the same as decode's RGB: %v", transform, samples == rgb)
+	}
+	short: [23 * 13 * 3 - 1]u8
+	testing.expect_value(t, decode_components_into(BASELINE[:], short[:]), Error.Invalid)
 }

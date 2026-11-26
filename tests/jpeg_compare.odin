@@ -1,6 +1,9 @@
 // Decodes JPEG files with oicut/jpeg and with libjpeg-turbo (the reference
 // and the speed to meet: TurboJPEG at its defaults, its integer IDCT and fancy
 // upsampling) and compares the RGBA8 results, which must be identical.
+// decode_components_into is compared too, in each Colour_Transform: Auto
+// against libjpeg-turbo's gray, RGB or CMYK output, None and Apply against
+// that output for the file given an Adobe marker of the same choice.
 // CMYK and YCCK files are compared through libjpeg-turbo's CMYK output and
 // oicut's CMYK to RGB rule. Times are the best of several decodes each.
 // tests/image_check.sh builds the pinned libjpeg-turbo (tools/fetch_third_party.sh)
@@ -31,6 +34,8 @@ TJINIT_DECOMPRESS :: 1
 TJPARAM_JPEGWIDTH :: 5
 TJPARAM_JPEGHEIGHT :: 6
 TJPARAM_COLORSPACE :: 8
+TJPF_RGB :: 0
+TJPF_GRAY :: 6
 TJPF_RGBA :: 7
 TJPF_CMYK :: 11
 TJCS_CMYK :: 3
@@ -51,6 +56,29 @@ turbo_decode :: proc(h: rawptr, data: []u8, out: ^[dynamic]u8) -> (width, height
 		}
 	}
 	return width, height, true
+}
+
+// libjpeg-turbo's decode in the file's own space: gray, RGB or CMYK.
+turbo_components :: proc(h: rawptr, data: []u8, n: int, out: ^[dynamic]u8) -> bool {
+	if tj3DecompressHeader(h, raw_data(data), c.size_t(len(data))) != 0 do return false
+	resize(out, int(tj3Get(h, TJPARAM_JPEGWIDTH)) * int(tj3Get(h, TJPARAM_JPEGHEIGHT)) * n)
+	format: c.int = n == 1 ? TJPF_GRAY : n == 3 ? TJPF_RGB : TJPF_CMYK
+	return tj3Decompress8(h, raw_data(data), c.size_t(len(data)), raw_data(out^), 0, format) == 0
+}
+
+// The file with its APP0 (JFIF) and Adobe markers replaced by an Adobe
+// marker of `transform`, which libjpeg-turbo then follows.
+with_adobe :: proc(data: []u8, transform: u8) -> []u8 {
+	out: [dynamic]u8
+	append(&out, 0xFF, 0xD8, 0xFF, 0xEE, 0, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, transform)
+	at := 2
+	for at + 4 <= len(data) && data[at] == 0xFF && data[at + 1] != 0xDA {
+		n := min(2 + (int(data[at + 2]) << 8 | int(data[at + 3])), len(data) - at)
+		if data[at + 1] != 0xE0 && data[at + 1] != 0xEE do append(&out, ..data[at:][:n])
+		at += n
+	}
+	append(&out, ..data[at:])
+	return out[:]
 }
 
 main :: proc() {
@@ -98,6 +126,24 @@ main :: proc() {
 				verdict = fmt.tprintf("FAIL %d samples differ (at most %d), first (%d, %d): %v vs %v", differ, worst, p % w, p / w, img.pixels[p * 4:][:4], reference[p * 4:][:4])
 			}
 		}
+		if verdict == "identical" {
+			ft, _ := jpeg.get_features(data)
+			samples := make([]u8, ft.width * ft.height * ft.components)
+			defer delete(samples)
+			for transform in jpeg.Colour_Transform {
+				if ft.components == 1 && transform != .Auto do continue
+				source := data
+				if transform != .Auto do source = with_adobe(data, transform == .None ? 0 : ft.components == 3 ? 1 : 2)
+				defer if transform != .Auto do delete(source)
+				if !turbo_components(h, source, ft.components, &reference) {
+					verdict = fmt.tprintf("FAIL components %v: libjpeg-turbo refuses (%s)", transform, tj3GetErrorStr(h))
+				} else if e := jpeg.decode_components_into(data, samples, transform); e != .None {
+					verdict = fmt.tprintf("FAIL components %v: %v", transform, e)
+				} else if differ := count_differences(samples, reference[:]); differ > 0 {
+					verdict = fmt.tprintf("FAIL components %v: %d samples differ", transform, differ)
+				}
+			}
+		}
 		if verdict != "identical" do failed += 1
 		jpeg.destroy_image(&img)
 		// Best of seven, each side.
@@ -120,4 +166,10 @@ main :: proc() {
 	fmt.printfln("%d failed", failed)
 	tj3Destroy(h)
 	os.exit(failed == 0 ? 0 : 1)
+}
+
+count_differences :: proc(a, b: []u8) -> (n: int) {
+	if len(a) != len(b) do return max(int)
+	for v, i in a do if v != b[i] do n += 1
+	return
 }

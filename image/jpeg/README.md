@@ -17,9 +17,19 @@ rounded.
 import jpeg "../jpeg"
 
 img, err := jpeg.decode(data)                 // RGBA8, alpha 255; jpeg.destroy_image(&img)
-ft, e := jpeg.get_features(data)              // width, height, components, progressive
+ft, e := jpeg.get_features(data)              // width, height, components, progressive, adobe
 err = jpeg.decode_into(data, pixels)          // into width * height * 4 bytes you own
+err = jpeg.decode_components_into(data, samples, .None) // the components, width * height * ft.components bytes
 ```
+
+The components (`decode_components_into`) are for a caller that applies its
+own colour handling, as a PDF reader applies `/Decode` and the image's colour
+space. They come interleaved at the image's size, upsampled as for RGBA: gray,
+RGB or CMYK, as libjpeg-turbo gives them in `JCS_GRAYSCALE`, `JCS_RGB` and
+`JCS_CMYK`. Its `transform` says whether YCbCr becomes RGB and YCCK CMYK:
+`.Auto` (decode's choice, from JFIF, the Adobe marker and the component IDs),
+`.None` or `.Apply` (a PDF's `/ColorTransform`). CMYK comes as stored, so
+inverted where `ft.adobe >= 0` (the Adobe marker's transform; -1 without one).
 
 ## Data layout
 
@@ -71,7 +81,9 @@ refuses it.
 
 `tests/image_check.sh` fetches the pinned libjpeg-turbo, builds it into
 `.work`, and runs `tests/jpeg_compare.odin` on each fixture. Every decodable
-fixture is identical to libjpeg-turbo:
+fixture is identical to libjpeg-turbo, as RGBA and as components in each
+transform (`.None` and `.Apply` against libjpeg-turbo on a copy whose Adobe
+marker asks the same):
 - baseline 4:2:0, 4:2:2, 4:4:4, 4:4:0 and 4:1:1;
 - odd sizes, restart markers, optimized tables and quality 100;
 - grayscale, RGB-named components, CMYK and YCCK;
@@ -84,6 +96,8 @@ Against stb_image the same files are at least 58 dB PSNR. The fuzz pass
   libjpeg-turbo's output;
 - checks the SIMD IDCT against a scalar version of the same arithmetic;
 - decodes every truncation of both files.
+- checks the components of the embedded file in each transform against its
+  RGBA;
 - decodes a Motion-JPEG frame with no DHT to libjpeg-turbo's pixels, and
   refuses a scan whose tables are undefined.
 

@@ -3,7 +3,9 @@
 // "fancy" (triangle) upsampling with its rounding, its YCbCr constants, and
 // its reading of JFIF, Adobe and component IDs for the colour space. CMYK
 // (and YCCK, through CMYK) becomes RGB as Adobe files store it, inverted:
-// R = C * K / 255.
+// R = C * K / 255. decode_components_into gives the components instead (gray,
+// RGB or CMYK, the YCbCr or YCCK transform undone or not), for callers with
+// their own colour handling.
 //
 // The data: the markers are read once into a Decoder (quantisation and
 // Huffman tables, the components). Samples live only as long as their rows
@@ -30,6 +32,20 @@ Features :: struct {
 	width, height: int,
 	components:    int, // 1 gray, 3 YCbCr or RGB, 4 CMYK or YCCK
 	progressive:   bool,
+	// The Adobe marker's colour transform (0 none, 1 YCbCr, 2 YCCK), -1: no
+	// Adobe marker. Adobe writes CMYK inverted (0 is full ink); decode turns
+	// it into RGB as such, decode_components_into gives it as stored.
+	adobe:         int,
+}
+
+// Whether decode_components_into undoes the YCbCr transform of 3 components
+// (to RGB) or the YCCK transform of 4 (to CMYK): as decode does, from JFIF,
+// the Adobe marker and the component IDs, or as the caller says (a PDF's
+// /ColorTransform). One component is gray either way.
+Colour_Transform :: enum {
+	Auto,
+	None,  // the samples as stored
+	Apply, // YCbCr to RGB, YCCK to CMYK
 }
 
 // A decoded picture: width * height RGBA8 pixels, alpha 255, rows top-down.
@@ -70,7 +86,6 @@ Decoder :: struct {
 	mcu_x, mcu_y: int, // MCUs across and down
 	restart:      int, // MCUs between restart markers, 0: none
 	jfif:         bool,
-	transform:    int, // the Adobe marker's colour transform, -1: none
 	// The current scan.
 	order:        [4]int,
 	scan_n:       int,
@@ -87,6 +102,8 @@ Decoder :: struct {
 	coeffs:       [][8]#simd[8]i16,
 	lines:        []u8, // a row buffer per component for upsampling
 	colour:       Colour,
+	components:   bool, // out: the components (decode_components_into), not RGBA
+	converted:    [][4]u8, // a row of YCbCr or YCCK converted, for components
 	resample:     [4]Resample,
 	allocator:    mem.Allocator,
 }
@@ -112,18 +129,34 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: 
 // Scratch (the decoder with its tables, the bands, a multi-scan image's
 // coefficients) comes from `allocator` and is freed before returning.
 decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator) -> Error {
+	return decode_image(data, pixels, false, .Auto, allocator)
+}
+
+// Decodes the components into `samples`, width * height * components bytes
+// (from get_features), interleaved, rows top-down, each component at the
+// image's size (upsampled as decode upsamples it): gray, RGB or CMYK, as
+// libjpeg-turbo outputs them in JCS_GRAYSCALE, JCS_RGB and JCS_CMYK. Whether
+// YCbCr becomes RGB and YCCK CMYK is `transform`'s; CMYK is as stored, so
+// inverted where get_features gives an Adobe marker. Scratch as decode_into.
+decode_components_into :: proc(data: []u8, samples: []u8, transform := Colour_Transform.Auto, allocator := context.allocator) -> Error {
+	return decode_image(data, samples, true, transform, allocator)
+}
+
+@(private)
+decode_image :: proc(data: []u8, pixels: []u8, components: bool, transform: Colour_Transform, allocator: mem.Allocator) -> Error {
 	d := new(Decoder, allocator)
 	if d == nil do return .Out_Of_Memory
-	d^ = {data = data, allocator = allocator}
+	d^ = {data = data, components = components, allocator = allocator}
 	defer {
 		delete(d.planes, allocator)
 		delete(d.coeffs, allocator)
 		delete(d.lines, allocator)
+		delete(d.converted, allocator)
 		free(d, allocator)
 	}
 	read_header(d) or_return
-	if len(pixels) < d.features.width * d.features.height * 4 do return .Invalid
-	prepare(d) or_return
+	if len(pixels) < d.features.width * d.features.height * (components ? d.features.components : 4) do return .Invalid
+	prepare(d, transform) or_return
 	// The segments up to the first scan.
 	m := next_marker(d)
 	for m != 0xDA {
@@ -200,7 +233,7 @@ next_marker :: proc(d: ^Decoder) -> int {
 // SOI, then the tables and segments up to and including the frame header.
 @(private)
 read_header :: proc(d: ^Decoder) -> Error {
-	d.transform = -1
+	d.features.adobe = -1
 	if len(d.data) < 3 || d.data[0] != 0xFF || d.data[1] != 0xD8 do return .Unsupported
 	d.at = 2
 	m := next_marker(d)
@@ -278,7 +311,7 @@ read_segment :: proc(d: ^Decoder, m: int) -> Error {
 			d.jfif = true
 		} else if m == 0xEE && left >= 12 && tag(d, start, left, "Adobe") {
 			d.at = start + 11
-			d.transform = byte_at(d)
+			d.features.adobe = byte_at(d)
 		}
 		d.at = start + left
 		return .None
@@ -325,7 +358,7 @@ read_frame_header :: proc(d: ^Decoder) -> Error {
 
 // The rings of bands, the row buffers, and the output's choices.
 @(private)
-prepare :: proc(d: ^Decoder) -> Error {
+prepare :: proc(d: ^Decoder, transform: Colour_Transform) -> Error {
 	n := d.features.components
 	samples := 0
 	for &c in d.comps[:n] {
@@ -339,7 +372,11 @@ prepare :: proc(d: ^Decoder) -> Error {
 	if err != nil do return .Out_Of_Memory
 	d.lines, err = make([]u8, n * line, d.allocator)
 	if err != nil do return .Out_Of_Memory
-	d.colour = colour_of(d)
+	d.colour = colour_of(d, transform)
+	if d.components && (d.colour == .YCbCr || d.colour == .YCCK) {
+		d.converted, err = make([][4]u8, d.features.width, d.allocator)
+		if err != nil do return .Out_Of_Memory
+	}
 	for c, k in d.comps[:n] do d.resample[k] = resample_of(d, c)
 	return .None
 }

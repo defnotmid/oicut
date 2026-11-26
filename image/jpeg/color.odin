@@ -30,25 +30,32 @@ Colour :: enum {
 	YCCK,
 }
 
-// The colour space as libjpeg guesses it: from JFIF, then the Adobe
-// transform, then the component IDs.
+// The colour space as `transform` gives it, or as libjpeg guesses it: from
+// JFIF, then the Adobe transform, then the component IDs.
 @(private)
-colour_of :: proc(d: ^Decoder) -> Colour {
-	switch d.features.components {
-	case 1:
+colour_of :: proc(d: ^Decoder, transform: Colour_Transform) -> Colour {
+	n := d.features.components
+	switch {
+	case n == 1:
 		return .Gray
+	case transform == .None:
+		return n == 3 ? .RGB : .CMYK
+	case transform == .Apply:
+		return n == 3 ? .YCbCr : .YCCK
+	}
+	switch n {
 	case 3:
 		switch {
 		case d.jfif:
 			return .YCbCr
-		case d.transform >= 0:
-			return d.transform == 0 ? .RGB : .YCbCr
+		case d.features.adobe >= 0:
+			return d.features.adobe == 0 ? .RGB : .YCbCr
 		case d.comps[0].id == 'R' && d.comps[1].id == 'G' && d.comps[2].id == 'B':
 			return .RGB
 		}
 		return .YCbCr
 	}
-	return d.transform < 0 || d.transform == 0 ? .CMYK : .YCCK
+	return d.features.adobe <= 0 ? .CMYK : .YCCK
 }
 
 @(private)
@@ -75,6 +82,10 @@ output_band :: proc(d: ^Decoder, m: int, pixels: []u8) #no_bounds_check {
 	for y in m * d.v_max * 8 ..< min((m + 1) * d.v_max * 8, d.features.height) {
 		rows: [4][]u8
 		for &c, k in d.comps[:n] do rows[k] = component_row(d, &c, d.resample[k], y, d.lines[k * line:][:line])[:width]
+		if d.components {
+			components_row(d, rows, pixels[y * width * n:][:width * n])
+			continue
+		}
 		out := slice.reinterpret([][4]u8, pixels[y * width * 4:][:width * 4])
 		switch d.colour {
 		case .Gray:
@@ -96,6 +107,29 @@ output_band :: proc(d: ^Decoder, m: int, pixels: []u8) #no_bounds_check {
 				p = {blinn(255 - p[0], k), blinn(255 - p[1], k), blinn(255 - p[2], k), 255}
 			}
 		}
+	}
+}
+
+// One row of the components, interleaved: as stored, or with YCbCr made RGB
+// and YCCK made CMYK (libjpeg's inverted CMY of the YCC, K as stored).
+@(private)
+components_row :: proc(d: ^Decoder, rows: [4][]u8, out: []u8) #no_bounds_check {
+	width := d.features.width
+	switch d.colour {
+	case .Gray:
+		copy(out, rows[0])
+	case .RGB:
+		for i in 0 ..< width do out[i * 3], out[i * 3 + 1], out[i * 3 + 2] = rows[0][i], rows[1][i], rows[2][i]
+	case .CMYK:
+		samples := slice.reinterpret([][4]u8, out)
+		for i in 0 ..< width do samples[i] = {rows[0][i], rows[1][i], rows[2][i], rows[3][i]}
+	case .YCbCr:
+		ycbcr_row(rows[0], rows[1], rows[2], d.converted)
+		for p, i in d.converted do out[i * 3], out[i * 3 + 1], out[i * 3 + 2] = p[0], p[1], p[2]
+	case .YCCK:
+		ycbcr_row(rows[0], rows[1], rows[2], d.converted)
+		samples := slice.reinterpret([][4]u8, out)
+		for p, i in d.converted do samples[i] = {255 - p[0], 255 - p[1], 255 - p[2], rows[3][i]}
 	}
 }
 
