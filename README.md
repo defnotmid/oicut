@@ -36,6 +36,8 @@ Images:
 - `image/hdr`: Radiance RGBE to linear RGBA f32, identical to stb_image's `stbi_loadf` ([README](image/hdr/README.md)).
 - `image/ccitt`: CCITT fax (Group 3 and 4) to 1-bit rows, as PDF's CCITTFaxDecode with its parameters ([README](image/ccitt/README.md)).
 - `image/jbig2`: JBIG2 to 1-bit pages, PDF's embedded form and standalone files ([README](image/jbig2/README.md)).
+- `image/jpx`: JPEG 2000 codestreams and JP2 files to samples, identical to OpenJPEG ([README](image/jpx/README.md)).
+- `icc`: ICC colour profiles (version 2 and 4) to sRGB, within Little CMS's results ([README](icc/README.md)).
 
 Containers:
 - `container/mp4`: MP4/M4A/MOV reading (including fragmented `moof`/`traf`) and writing ([README](container/mp4/README.md)).
