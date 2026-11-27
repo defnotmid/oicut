@@ -89,20 +89,3 @@ MODE_CODES := [?]struct {
 	{0b0000001, 7, .Extension},
 }
 
-@(private)
-build_tables :: proc(d: ^Decoder) {
-	put :: proc(table: []u16, codes: []Code) {
-		for c in codes {
-			base := int(c.code) << (13 - c.length)
-			for i in 0 ..< 1 << (13 - c.length) do table[base + i] = c.run << 4 | u16(c.length)
-		}
-	}
-	put(d.white[:], WHITE_CODES[:])
-	put(d.white[:], EXTENDED_CODES[:])
-	put(d.black[:], BLACK_CODES[:])
-	put(d.black[:], EXTENDED_CODES[:])
-	for c in MODE_CODES {
-		base := int(c.code) << (7 - c.length)
-		for i in 0 ..< 1 << (7 - c.length) do d.mode[base + i] = u8(c.mode) << 4 | c.length
-	}
-}

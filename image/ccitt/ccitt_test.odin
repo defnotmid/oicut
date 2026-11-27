@@ -104,3 +104,27 @@ refuses_broken_streams :: proc(t: ^testing.T) {
 	_, err = decode_into(G4[:], p, out[:])
 	testing.expect_value(t, err, Error.Invalid)
 }
+
+// The fixed code tables are the ones the codes in tables.odin give.
+@(test)
+code_tables :: proc(t: ^testing.T) {
+	white, black: [1 << 13]u16
+	modes: [1 << 7]u8
+	put :: proc(table: []u16, codes: []Code) {
+		for c in codes {
+			base := int(c.code) << (13 - c.length)
+			for i in 0 ..< 1 << (13 - c.length) do table[base + i] = c.run << 4 | u16(c.length)
+		}
+	}
+	put(white[:], WHITE_CODES[:])
+	put(white[:], EXTENDED_CODES[:])
+	put(black[:], BLACK_CODES[:])
+	put(black[:], EXTENDED_CODES[:])
+	for c in MODE_CODES {
+		base := int(c.code) << (7 - c.length)
+		for i in 0 ..< 1 << (7 - c.length) do modes[base + i] = u8(c.mode) << 4 | c.length
+	}
+	testing.expect(t, white == WHITE, "WHITE differs from the white codes")
+	testing.expect(t, black == BLACK, "BLACK differs from the black codes")
+	testing.expect(t, modes == MODES, "MODES differs from the mode codes")
+}

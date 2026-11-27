@@ -49,7 +49,6 @@ decode_into :: proc(data: []u8, p: Params, out: []u8, allocator := context.alloc
 	if d == nil do return 0, .Out_Of_Memory
 	defer free(d, allocator)
 	d.data, d.p = data, p
-	build_tables(d)
 	// Room for a row's changes (at most columns + 1 in valid data, capped at
 	// columns + 3), and three sentinels.
 	changes := make([]i32, 2 * (p.columns + 8), allocator)
@@ -88,9 +87,6 @@ Decoder :: struct {
 	p:          Params,
 	two_d:      bool, // the next row is two-dimensional
 	twos:       int, // two-dimensional rows since the last one-dimensional one
-	white:      [1 << 13]u16, // a run's code by its first 13 bits: run << 4 | length, 0: none
-	black:      [1 << 13]u16,
-	mode:       [1 << 7]u8, // a mode's code by its first 7 bits: Mode << 4 | length
 	ref, cur:   []i32, // the changes of the row above and of this row, then columns, three times
 	n:          int, // this row's changes
 }
@@ -210,7 +206,7 @@ decode_1d :: proc(d: ^Decoder) -> Error {
 	at: i32 = 0
 	d.n = 0
 	for colour := 0; at < columns; colour ~= 1 {
-		run, ok := read_run(d, colour == 0 ? &d.white : &d.black)
+		run, ok := read_run(d, colour == 0 ? &WHITE : &BLACK)
 		if !ok || d.bit > len(d.data) * 8 do return .Invalid
 		at += run
 		if at > columns || d.n > d.p.columns + 1 do return .Invalid
@@ -235,14 +231,14 @@ decode_2d :: proc(d: ^Decoder) -> Error {
 		b = max(b - 1, 0)
 		for ref[b] <= a0 || b & 1 != colour do b += 1
 		b1, b2 := ref[b], ref[b + 1]
-		e := d.mode[peek(d, 7)]
+		e := MODES[peek(d, 7)]
 		d.bit += int(e & 15)
 		switch Mode(e >> 4) {
 		case .Pass:
 			a0 = b2
 		case .Horizontal:
-			first, ok1 := read_run(d, colour == 0 ? &d.white : &d.black)
-			second, ok2 := read_run(d, colour == 0 ? &d.black : &d.white)
+			first, ok1 := read_run(d, colour == 0 ? &WHITE : &BLACK)
+			second, ok2 := read_run(d, colour == 0 ? &BLACK : &WHITE)
 			a1 := max(a0, 0) + first
 			a2 := a1 + second
 			if !ok1 || !ok2 || a2 > columns || n > d.p.columns + 1 do return .Invalid

@@ -116,3 +116,14 @@ gray_grid_transform :: proc(t: ^testing.T) {
 	testing.expect_value(t, dst[2], u8(0))
 	testing.expect(t, dst[255 * 3] >= 254 && dst[255 * 3 + 1] >= 254 && dst[255 * 3 + 2] >= 254)
 }
+
+// The fixed sRGB output curve is the one a shaper transform would build.
+@(test)
+srgb_output_curve :: proc(t: ^testing.T) {
+	for i in 0 ..< 16385 {
+		if SRGB_OUT[i] != from16(saturate(srgb_encode(f64(i) / 16384))) {
+			testing.expectf(t, false, "SRGB_OUT[%d] is %d, built %d", i, SRGB_OUT[i], from16(saturate(srgb_encode(f64(i) / 16384))))
+			return
+		}
+	}
+}

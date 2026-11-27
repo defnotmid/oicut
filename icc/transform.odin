@@ -1,7 +1,9 @@
 package icc
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:math"
+import "core:simd"
 
 // Transforms from a profile's colours to sRGB: built once (sized, then
 // filled from the f64 pipeline), then applied to the caller's spans with
@@ -14,12 +16,11 @@ import "core:math"
 Transform :: struct {
 	kind:      Transform_Kind,
 	channels:  int, // input channels: 1, 3 or 4
-	// Shaper: input curves (1.14) by 8-bit value, the matrix (1.14) and its
-	// offset, and the output curve by 1.14 linear value.
+	// Shaper: input curves (1.14) by 8-bit value, and the matrix (1.14) and
+	// its offset; the output curve is SRGB_OUT, the same for every profile.
 	shaper_in: [3][256]i32,
 	mat:       [3][3]i32,
 	offset:    [3]i32,
-	shaper_out: []u16, // 16385 entries, sRGB values, 8-bit exact
 	// Gray: sRGB values by 8-bit gray.
 	gray:      [256]u8,
 	// Grid: points per input, sRGB values (16-bit) per point, the first
@@ -92,13 +93,6 @@ build :: proc(p: ^Profile, intent := Intent.Relative_Colorimetric, bpc := false,
 			y := eval_curve(&p.trc[c], f64(i) / 255)
 			v = y < 131072 ? fixed14(y) : 0x7fff_ffff
 		}
-		e: runtime.Allocator_Error
-		t.shaper_out, e = make([]u16, 16385, allocator)
-		if e != nil do return {}, .Out_Of_Memory
-		for &v, i in t.shaper_out {
-			w := saturate(srgb_encode(f64(i) / 16384))
-			v = u16(from16(w)) * 257 // 8-bit exact, as Little CMS keeps it
-		}
 	case:
 		if lut == nil do return {}, .Unsupported
 		t.kind = .Grid
@@ -106,7 +100,8 @@ build :: proc(p: ^Profile, intent := Intent.Relative_Colorimetric, bpc := false,
 		n := t.points
 		for _ in 1 ..< t.channels do n *= t.points
 		e: runtime.Allocator_Error
-		t.grid, e = make([]u16, n * 3, allocator)
+		// One entry more, for the last point's four-lane load.
+		t.grid, e = make([]u16, n * 3 + 1, allocator)
 		if e != nil do return {}, .Out_Of_Memory
 		x: [4]f64
 		for i in 0 ..< n {
@@ -123,7 +118,6 @@ build :: proc(p: ^Profile, intent := Intent.Relative_Colorimetric, bpc := false,
 }
 
 destroy_transform :: proc(t: ^Transform, allocator := context.allocator) {
-	delete(t.shaper_out, allocator)
 	delete(t.grid, allocator)
 	t^ = {}
 }
@@ -274,32 +268,46 @@ to_fixed_domain :: #force_inline proc "contextless" (a: i32) -> i32 {
 // `dst_stride` 4 the source's fourth byte (alpha after RGB or gray) or 255.
 apply_8 :: proc(t: ^Transform, src: []u8, src_stride: int, dst: []u8, dst_stride: int, count: int) #no_bounds_check {
 	assert(len(src) >= count * src_stride && len(dst) >= count * dst_stride && src_stride >= t.channels && dst_stride >= 3)
-	for i in 0 ..< count {
-		s := src[i * src_stride:]
-		d := dst[i * dst_stride:]
-		switch t.kind {
-		case .Gray:
-			v := t.gray[s[0]]
+	switch t.kind {
+	case .Gray:
+		for i in 0 ..< count {
+			v := t.gray[src[i * src_stride]]
+			d := dst[i * dst_stride:]
 			d[0], d[1], d[2] = v, v, v
-		case .Shaper:
+		}
+	case .Shaper:
+		for i in 0 ..< count {
+			s := src[i * src_stride:]
+			d := dst[i * dst_stride:]
 			r, g, b := t.shaper_in[0][s[0]], t.shaper_in[1][s[1]], t.shaper_in[2][s[2]]
 			for c in 0 ..< 3 {
 				l := (t.mat[c][0] * r + t.mat[c][1] * g + t.mat[c][2] * b + t.offset[c] + 0x2000) >> 14
-				d[c] = u8(t.shaper_out[clamp(l, 0, 16384)] >> 8)
+				d[c] = SRGB_OUT[clamp(l, 0, 16384)]
 			}
-		case .Grid:
+		}
+	case .Grid:
+		for i in 0 ..< count {
+			s := src[i * src_stride:]
+			d := dst[i * dst_stride:]
 			in16: [4]u16
 			for c in 0 ..< t.channels do in16[c] = u16(s[c]) << 8 | u16(s[c])
 			out := grid_eval(t, in16)
 			for c in 0 ..< 3 do d[c] = from16(out[c])
 		}
-		// Alpha follows the colour channels.
-		if dst_stride >= 4 do d[3] = src_stride > t.channels ? s[t.channels] : 255
+	}
+	// Alpha follows the colour channels.
+	if dst_stride >= 4 {
+		if src_stride > t.channels {
+			for i in 0 ..< count do dst[i * dst_stride + 3] = src[i * src_stride + t.channels]
+		} else {
+			for i in 0 ..< count do dst[i * dst_stride + 3] = 255
+		}
 	}
 }
 
 // The grid at 16-bit inputs, as Little CMS's TetrahedralInterp16 (three
-// inputs) and Eval4Inputs (four: linear in the first between two).
+// inputs) and Eval4Inputs (four: linear in the first between two
+// tetrahedral interpolations, which share their tetrahedron).
 @(private)
 grid_eval :: proc(t: ^Transform, x: [4]u16) -> (out: [3]u16) #no_bounds_check {
 	n := i32(t.points)
@@ -315,67 +323,92 @@ grid_eval :: proc(t: ^Transform, x: [4]u16) -> (out: [3]u16) #no_bounds_check {
 		return
 	}
 	stride := [4]i32{3, 3 * n, 3 * n * n, 3 * n * n * n}
-	if t.channels == 3 do return tetra16(t.grid, {x[0], x[1], x[2]}, n, {stride[2], stride[1], stride[0]}, 0)
+	if t.channels == 3 {
+		tt := tetrahedron({x[0], x[1], x[2]}, n, {stride[2], stride[1], stride[0]})
+		v := transmute([4]i32)tetra_at(t.grid, &tt, tt.at)
+		return {u16(v[0]), u16(v[1]), u16(v[2])}
+	}
 	fk := to_fixed_domain(i32(x[0]) * (n - 1))
 	k0, rk := fk >> 16, fk & 0xFFFF
 	base0 := stride[3] * k0
 	base1 := base0 + (x[0] == 0xFFFF ? 0 : stride[3])
-	lo := tetra16(t.grid, {x[1], x[2], x[3]}, n, {stride[2], stride[1], stride[0]}, base0)
-	hi := tetra16(t.grid, {x[1], x[2], x[3]}, n, {stride[2], stride[1], stride[0]}, base1)
-	for c in 0 ..< 3 {
-		dif := (i32(hi[c]) - i32(lo[c])) * rk + 0x8000
-		out[c] = u16((dif >> 16) + i32(lo[c]))
+	tt := tetrahedron({x[1], x[2], x[3]}, n, {stride[2], stride[1], stride[0]})
+	lo := tetra_at(t.grid, &tt, base0 + tt.at)
+	hi := tetra_at(t.grid, &tt, base1 + tt.at)
+	v := transmute([4]i32)(simd.shr((hi - lo) * I4(rk) + I4(0x8000), U4(16)) + lo)
+	return {u16(v[0]), u16(v[1]), u16(v[2])}
+}
+
+// The tetrahedron of a cube of the grid that holds a point: its base
+// corner, the point's fractions in the cube, and its three edges, each
+// from corner q to corner p, as offsets from the base corner.
+@(private)
+Tetrahedron :: struct {
+	at:                     i32,
+	rx, ry, rz:             i32,
+	p1, q1, p2, q2, p3, q3: i32,
+}
+
+@(private)
+tetrahedron :: #force_inline proc "contextless" (x: [3]u16, n: i32, opta: [3]i32) -> (tt: Tetrahedron) {
+	fx, fy, fz := to_fixed_domain(i32(x[0]) * (n - 1)), to_fixed_domain(i32(x[1]) * (n - 1)), to_fixed_domain(i32(x[2]) * (n - 1))
+	rx, ry, rz := fx & 0xFFFF, fy & 0xFFFF, fz & 0xFFFF
+	tt.rx, tt.ry, tt.rz = rx, ry, rz
+	tt.at = opta[0] * (fx >> 16) + opta[1] * (fy >> 16) + opta[2] * (fz >> 16)
+	X1 := x[0] == 0xFFFF ? 0 : opta[0]
+	Y1 := x[1] == 0xFFFF ? 0 : opta[1]
+	Z1 := x[2] == 0xFFFF ? 0 : opta[2]
+	if rx >= ry {
+		if ry >= rz {
+			tt.p1, tt.q1, tt.p2, tt.q2, tt.p3, tt.q3 = X1, 0, X1 + Y1, X1, X1 + Y1 + Z1, X1 + Y1
+		} else if rz >= rx {
+			tt.p1, tt.q1, tt.p2, tt.q2, tt.p3, tt.q3 = X1 + Z1, Z1, X1 + Y1 + Z1, X1 + Z1, Z1, 0
+		} else {
+			tt.p1, tt.q1, tt.p2, tt.q2, tt.p3, tt.q3 = X1, 0, X1 + Y1 + Z1, X1 + Z1, X1 + Z1, X1
+		}
+	} else {
+		if rx >= rz {
+			tt.p1, tt.q1, tt.p2, tt.q2, tt.p3, tt.q3 = X1 + Y1, Y1, Y1, 0, X1 + Y1 + Z1, X1 + Y1
+		} else if ry >= rz {
+			tt.p1, tt.q1, tt.p2, tt.q2, tt.p3, tt.q3 = X1 + Y1 + Z1, Y1 + Z1, Y1, 0, Y1 + Z1, Y1
+		} else {
+			tt.p1, tt.q1, tt.p2, tt.q2, tt.p3, tt.q3 = X1 + Y1 + Z1, Y1 + Z1, Y1 + Z1, Z1, Z1, 0
+		}
 	}
 	return
 }
 
 @(private)
-tetra16 :: proc(grid: []u16, x: [3]u16, n: i32, opta: [3]i32, base: i32) -> (out: [3]u16) #no_bounds_check {
-	fx, fy, fz := to_fixed_domain(i32(x[0]) * (n - 1)), to_fixed_domain(i32(x[1]) * (n - 1)), to_fixed_domain(i32(x[2]) * (n - 1))
-	x0, y0, z0 := fx >> 16, fy >> 16, fz >> 16
-	rx, ry, rz := fx & 0xFFFF, fy & 0xFFFF, fz & 0xFFFF
-	X0, Y0, Z0 := opta[0] * x0, opta[1] * y0, opta[2] * z0
-	X1 := x[0] == 0xFFFF ? 0 : opta[0]
-	Y1 := x[1] == 0xFFFF ? 0 : opta[1]
-	Z1 := x[2] == 0xFFFF ? 0 : opta[2]
-	at := base + X0 + Y0 + Z0
-	for c in 0 ..< i32(3) {
-		dens :: #force_inline proc "contextless" (grid: []u16, at: i32) -> i32 {return i32(grid[at])}
-		c0 := dens(grid, at + c)
-		c1, c2, c3: i32
-		if rx >= ry {
-			if ry >= rz {
-				c1 = dens(grid, at + X1 + c) - c0
-				c2 = dens(grid, at + X1 + Y1 + c) - dens(grid, at + X1 + c)
-				c3 = dens(grid, at + X1 + Y1 + Z1 + c) - dens(grid, at + X1 + Y1 + c)
-			} else if rz >= rx {
-				c1 = dens(grid, at + X1 + Z1 + c) - dens(grid, at + Z1 + c)
-				c2 = dens(grid, at + X1 + Y1 + Z1 + c) - dens(grid, at + X1 + Z1 + c)
-				c3 = dens(grid, at + Z1 + c) - c0
-			} else {
-				c1 = dens(grid, at + X1 + c) - c0
-				c2 = dens(grid, at + X1 + Y1 + Z1 + c) - dens(grid, at + X1 + Z1 + c)
-				c3 = dens(grid, at + X1 + Z1 + c) - dens(grid, at + X1 + c)
-			}
-		} else {
-			if rx >= rz {
-				c1 = dens(grid, at + X1 + Y1 + c) - dens(grid, at + Y1 + c)
-				c2 = dens(grid, at + Y1 + c) - c0
-				c3 = dens(grid, at + X1 + Y1 + Z1 + c) - dens(grid, at + X1 + Y1 + c)
-			} else if ry >= rz {
-				c1 = dens(grid, at + X1 + Y1 + Z1 + c) - dens(grid, at + Y1 + Z1 + c)
-				c2 = dens(grid, at + Y1 + c) - c0
-				c3 = dens(grid, at + Y1 + Z1 + c) - dens(grid, at + Y1 + c)
-			} else {
-				c1 = dens(grid, at + X1 + Y1 + Z1 + c) - dens(grid, at + Y1 + Z1 + c)
-				c2 = dens(grid, at + Y1 + Z1 + c) - dens(grid, at + Z1 + c)
-				c3 = dens(grid, at + Z1 + c) - c0
-			}
-		}
-		rest := c1 * rx + c2 * ry + c3 * rz
-		out[c] = u16(c0 + ((to_fixed_domain(rest) + 0x8000) >> 16))
+I4 :: #simd[4]i32
+@(private)
+U4 :: #simd[4]u32
+
+// x / 65535 truncated toward zero, in lanes, which have no division: on
+// the magnitude (at most 2^31) floor(a / 65535) is (a + (a >> 16) + 1) >>
+// 16, then the sign goes back. It equals the division for every i32.
+@(private)
+div65535 :: #force_inline proc "contextless" (x: I4) -> I4 {
+	s := transmute(U4)simd.shr(x, U4(31))
+	a := (transmute(U4)x ~ s) - s
+	q := simd.shr(a + simd.shr(a, U4(16)) + U4(1), U4(16))
+	return transmute(I4)((q ~ s) - s)
+}
+
+// The three channels interpolated in the tetrahedron, in lanes (the fourth
+// is the next entry's, unused), `g` the base corner's first entry. Each
+// channel is the u16 Little CMS keeps.
+@(private)
+tetra_at :: #force_inline proc "contextless" (grid: []u16, tt: ^Tetrahedron, g: i32) -> I4 #no_bounds_check {
+	at :: #force_inline proc "contextless" (grid: []u16, g: i32) -> I4 #no_bounds_check {
+		return cast(I4)intrinsics.unaligned_load((^#simd[4]u16)(&grid[g]))
 	}
-	return
+	c0 := at(grid, g)
+	c1 := at(grid, g + tt.p1) - at(grid, g + tt.q1)
+	c2 := at(grid, g + tt.p2) - at(grid, g + tt.q2)
+	c3 := at(grid, g + tt.p3) - at(grid, g + tt.q3)
+	rest := c1 * I4(tt.rx) + c2 * I4(tt.ry) + c3 * I4(tt.rz)
+	fixed := rest + div65535(rest + I4(0x7fff)) // to_fixed_domain
+	return (c0 + simd.shr(fixed + I4(0x8000), U4(16))) & I4(0xFFFF)
 }
 
 // One colour (the profile's channels, [0, 1]) to sRGB, exactly through the

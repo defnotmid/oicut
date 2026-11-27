@@ -36,6 +36,32 @@ get_page :: proc(data: []u8, globals: []u8 = nil, allocator := context.allocator
 	start(&d, allocator) or_return
 	defer virtual.arena_destroy(&d.arena_state)
 	read_segments(&d, data, globals) or_return
+	return page_of(&d)
+}
+
+// Decodes the first page into `out`, its rows (get_page) or as many as fit.
+// Scratch (the arena, the segment table) comes from `allocator`.
+decode_into :: proc(data: []u8, out: []u8, globals: []u8 = nil, allocator := context.allocator) -> (page: Page, err: Error) {
+	d := Decoder{}
+	start(&d, allocator) or_return
+	defer virtual.arena_destroy(&d.arena_state)
+	read_segments(&d, data, globals) or_return
+	page = page_of(&d) or_return
+	stride := (page.width + 7) / 8
+	rows := stride > 0 ? min(page.height, len(out) / stride) : 0
+	d.out = {page.width, rows, stride, out[:rows * stride]}
+	d.budget = 8 * page.width * page.height + 1 << 27
+	for &s, i in d.segments {
+		if s.page != d.page && s.page != 0 do continue
+		decode_segment(&d, i) or_return
+		if s.type == END_OF_PAGE do break
+	}
+	return page, .None
+}
+
+// The page's size from the segments read.
+@(private)
+page_of :: proc(d: ^Decoder) -> (page: Page, err: Error) {
 	for s in d.segments do if s.type == PAGE_INFORMATION && s.page == d.page {
 		if len(s.data) < 19 do return {}, .Invalid
 		page = {int(be_u32(s.data[0:])), int(be_u32(s.data[4:]))}
@@ -47,26 +73,6 @@ get_page :: proc(data: []u8, globals: []u8 = nil, allocator := context.allocator
 		return page, .None
 	}
 	return {}, .Invalid
-}
-
-// Decodes the first page into `out`, its rows (get_page) or as many as fit.
-// Scratch (the arena, the segment table) comes from `allocator`.
-decode_into :: proc(data: []u8, out: []u8, globals: []u8 = nil, allocator := context.allocator) -> (page: Page, err: Error) {
-	page = get_page(data, globals, allocator) or_return
-	d := Decoder{}
-	start(&d, allocator) or_return
-	defer virtual.arena_destroy(&d.arena_state)
-	read_segments(&d, data, globals) or_return
-	stride := (page.width + 7) / 8
-	rows := stride > 0 ? min(page.height, len(out) / stride) : 0
-	d.out = {page.width, rows, stride, out[:rows * stride]}
-	d.budget = 8 * page.width * page.height + 1 << 27
-	for &s, i in d.segments {
-		if s.page != d.page && s.page != 0 do continue
-		decode_segment(&d, i) or_return
-		if s.type == END_OF_PAGE do break
-	}
-	return page, .None
 }
 
 @(private)

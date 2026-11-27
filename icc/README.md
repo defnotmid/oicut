@@ -52,20 +52,27 @@ Black point compensation follows Little CMS 2.19:
 ## Transforms
 
 - **Matrix/TRC RGB:** Little CMS's 8-bit matrix-shaper path: input curves
-  and the matrix in 1.14 fixed point, and a 16385-entry output curve.
+  and the matrix in 1.14 fixed point, and its 16385-entry output curve,
+  which is the same for every profile and so one fixed table.
 - **Gray:** a 256-entry table.
 - **LUT profiles:** a 16-bit grid sampled from the pipeline, 33 points for
   three inputs and 17 for four. It is interpolated with Little CMS's
-  fixed-point tetrahedral interpolation; four inputs are interpolated
-  linearly in the first, between two tetrahedral lookups.
+  fixed-point tetrahedral interpolation, the three output channels in the
+  lanes of one `#simd` vector; four inputs are interpolated linearly in
+  the first, between two lookups in the same tetrahedron.
 - **Single colours** (`colour`, `pcs_to_srgb`) go through the f64 pipeline
   exactly.
 
-Building uses only Odin's own maths: its `ln` and `cbrt`, and `pow` and
-`exp` here (FreeBSD's msun algorithms). core:math's `pow` and `exp` are
-libm's, which round differently on different targets, so a transform's
-tables are the same bits on every target. Applying one is integer
+Building uses only Odin's own maths: its `ln` and `cbrt`, `pow` and `exp`
+here (FreeBSD's msun algorithms), and `sqrt`, which IEEE rounds exactly.
+core:math's `pow` and `exp` are libm's, which round differently on
+different targets; with these, a transform's tables are the same bits on
+every target. Applying one is integer
 arithmetic only.
+
+On one core, converting a CMYK pixel takes about 307 instructions and an
+RGB one 61; building a transform takes about 170 thousand for matrix/TRC RGB
+and 150 million for a CMYK LUT profile.
 
 ## Not yet
 

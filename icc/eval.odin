@@ -215,7 +215,10 @@ bradford :: proc(from, to: [3]f64) -> [3][3]f64 {
 @(private)
 srgb_encode :: proc(v: f64) -> f64 {
 	if v <= 0.0031308 do return 12.92 * max(v, 0)
-	return 1.055 * pow(min(v, 1), 1 / 2.4) - 0.055
+	// v^(1 / 2.4) as the fourth root of cbrt(v)^5: cbrt is Odin's own and sqrt
+	// is exact, so this is the same bits everywhere, at a fraction of pow.
+	c := math.cbrt(min(v, 1))
+	return 1.055 * math.sqrt(math.sqrt(c * c * c * c * c)) - 0.055
 }
 
 @(private)
