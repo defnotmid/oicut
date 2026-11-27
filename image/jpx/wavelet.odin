@@ -11,7 +11,7 @@ import "core:simd"
 // transform (annex G), the level shift, and the caller's samples.
 
 @(private)
-decode_tile :: proc(d: ^Decoder, t: int, samples: []u16, info: Info) -> Error {
+decode_tile :: proc(d: ^Decoder, t: int, samples: []$T, info: Info) -> Error {
 	if len(d.tiles[t].parts) == 0 do return .None
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil do return .Out_Of_Memory
@@ -22,6 +22,16 @@ decode_tile :: proc(d: ^Decoder, t: int, samples: []u16, info: Info) -> Error {
 	build_tile(d, t, s, a) or_return
 	read_packets(d, s) or_return
 	p := s.params
+	// With a reduction, each component is its highest resolution decoded,
+	// and the tile its area at that scale; the packets were read whole.
+	r := d.reduce
+	for c in 0 ..< d.n {
+		tc := &s.comps[c]
+		tc.levels = p.coding[c].levels - r
+		if tc.levels < 0 do return .Unsupported
+		tc.x0, tc.y0, tc.x1, tc.y1 = res_rect(tc, r)
+	}
+	s.x0, s.y0, s.x1, s.y1 = ceil_pow2(s.x0, r), ceil_pow2(s.y0, r), ceil_pow2(s.x1, r), ceil_pow2(s.y1, r)
 
 	// Each component's coefficients, w * h: i32 for 5/3, and for 9/7 f32
 	// in the same storage, which the level shift turns into i32 in place.
@@ -95,7 +105,7 @@ decode_blocks :: proc(s: ^Tile_State, c: int, coeffs: []i32, scratch: ^[dynamic]
 	values := make([]i32, max_w * max_h, a)
 	flags := make([]u32, (max_w + 2) * ((max_h + 3) / 4 + 2), a)
 	if values == nil || flags == nil do return .Out_Of_Memory
-	for r in 0 ..= cs.levels {
+	for r in 0 ..= tc.levels {
 		res := &s.res[tc.res[0] + r]
 		for bi in res.bands[0] ..< res.bands[1] {
 			band := &s.bands[bi]
@@ -154,11 +164,11 @@ inverse_wavelet :: proc(s: ^Tile_State, c: int, coeffs: []i32, a: runtime.Alloca
 	tc := &s.comps[c]
 	cs := &s.params.coding[c]
 	w, h := tc.x1 - tc.x0, tc.y1 - tc.y0
-	if cs.levels == 0 do return .None
+	if tc.levels == 0 do return .None
 	if cs.reversible {
 		line := make([]I8, max(w, h) + 2, a)
 		if line == nil do return .Out_Of_Memory
-		for r in 1 ..= cs.levels {
+		for r in 1 ..= tc.levels {
 			res, prev := &s.res[tc.res[0] + r], &s.res[tc.res[0] + r - 1]
 			rw, rh := res.x1 - res.x0, res.y1 - res.y0
 			sw, sh := prev.x1 - prev.x0, prev.y1 - prev.y0
@@ -169,7 +179,7 @@ inverse_wavelet :: proc(s: ^Tile_State, c: int, coeffs: []i32, a: runtime.Alloca
 		floats := transmute([]f32)coeffs
 		line := make([]F8, max(w, h) + 2, a)
 		if line == nil do return .Out_Of_Memory
-		for r in 1 ..= cs.levels {
+		for r in 1 ..= tc.levels {
 			res, prev := &s.res[tc.res[0] + r], &s.res[tc.res[0] + r - 1]
 			rw, rh := res.x1 - res.x0, res.y1 - res.y0
 			sw, sh := prev.x1 - prev.x0, prev.y1 - prev.y0
@@ -182,13 +192,14 @@ inverse_wavelet :: proc(s: ^Tile_State, c: int, coeffs: []i32, a: runtime.Alloca
 
 // Each output channel, row by row, from its component's sample covering
 // each position, or through the palette; in the channels' order (cdef).
+// In u8, a sample of precision p is scaled by 255 / (2^p - 1), rounded.
 @(private)
-write_samples :: proc(d: ^Decoder, s: ^Tile_State, values: ^[MAX_COMPONENTS][]i32, samples: []u16, info: Info, a: runtime.Allocator) -> Error #no_bounds_check {
+write_samples :: proc(d: ^Decoder, s: ^Tile_State, values: ^[MAX_COMPONENTS][]i32, samples: []$T, info: Info, a: runtime.Allocator) -> Error #no_bounds_check {
 	tw, th := s.x1 - s.x0, s.y1 - s.y0
 	if tw <= 0 || th <= 0 do return .None
 	channels := info.components
 	row_stride := info.width * channels
-	base := ((s.y0 - d.y0) * info.width + s.x0 - d.x0) * channels
+	base := ((s.y0 - info.y0) * info.width + s.x0 - info.x0) * channels
 	assert(base >= 0 && base + (th - 1) * row_stride + (tw - 1) * channels + channels <= len(samples))
 	xmap := make([]int, tw, a)
 	if xmap == nil do return .Out_Of_Memory
@@ -197,6 +208,8 @@ write_samples :: proc(d: ^Decoder, s: ^Tile_State, values: ^[MAX_COMPONENTS][]i3
 		i := d.reordered && d.order[k] < channels ? d.order[k] : k
 		comp, column := i, -1
 		if pl.channels > 0 do comp, column = min(pl.map_[i].component, d.n - 1), pl.map_[i].column
+		top := u32(1) << uint(info.precision[i]) - 1
+		scale := u8_scale(top)
 		dst := samples[base + k:]
 		v := values[comp]
 		if v == nil {
@@ -214,13 +227,36 @@ write_samples :: proc(d: ^Decoder, s: ^Tile_State, values: ^[MAX_COMPONENTS][]i3
 			if column >= 0 {
 				col := min(column, pl.columns - 1)
 				assert(pl.entries > 0 && pl.entries * pl.columns <= len(pl.values))
-				for m, j in xmap do out[j * channels] = u16(pl.values[clamp(int(src[m]), 0, pl.entries - 1) * pl.columns + col])
+				for m, j in xmap do out[j * channels] = sample(T, pl.values[clamp(int(src[m]), 0, pl.entries - 1) * pl.columns + col], top, scale)
+			} else if top == 255 {
+				// Eight bits: scaling to 255 is the identity.
+				for m, j in xmap do out[j * channels] = T(src[m])
 			} else {
-				for m, j in xmap do out[j * channels] = u16(src[m])
+				for m, j in xmap do out[j * channels] = sample(T, u32(src[m]), top, scale)
 			}
 		}
 	}
 	return .None
+}
+
+// A sample of top value `top` as T: itself in u16, and in u8 scaled to 255,
+// (v * 510 + top) / (2 * top), as a multiply by `scale` (u8_scale) and a
+// shift, which equals the division for every v and top to 16 bits.
+@(private)
+sample :: #force_inline proc "contextless" ($T: typeid, v, top: u32, scale: u64) -> T {
+	when T == u8 {
+		return u8(u64(min(v, top) * 510 + top) * scale >> 42)
+	} else {
+		return u16(v)
+	}
+}
+
+// 2^42 / (2 * top), rounded up: (v * 510 + top) is below 2^25 and 2 * top
+// below 2^17, so the product's error stays under 2^42.
+@(private)
+u8_scale :: #force_inline proc "contextless" (top: u32) -> u64 {
+	d := u64(2 * top)
+	return ((u64(1) << 42) + d - 1) / d
 }
 
 // Round to nearest, ties to even, as lrintf in the default mode: past 2^23

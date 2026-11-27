@@ -12,11 +12,22 @@ import jpx "../jpx"
 info, err := jpx.get_info(data)                          // size, components, precisions, colour space (JP2)
 samples := make([]u16, info.width * info.height * info.components)
 err = jpx.decode_into(data, samples)                     // interleaved, rows top-down
+
+// For an image drawn at 300 by 200 pixels: the smallest resolution at least
+// that size, in 8-bit samples.
+reduce, width, height := jpx.reduce_for(info, 300, 200)
+pixels := make([]u8, width * height * info.components)
+err = jpx.decode_into(data, pixels, reduce)
 ```
 
 ## The output
 
-- **Precision:** each sample is in its component's precision (1 to 16 bits).
+- **Precision:** in u16, each sample is in its component's precision (1 to
+  16 bits); in u8, it is scaled to 0 to 255, rounded.
+- **Reduced resolution:** `reduce` halvings decode the image at its
+  resolution that many levels down, as OpenJPEG's reduce does, and skip the
+  code blocks above it. `reduce_for` picks the most halvings that keep the
+  image at least a target size, up to `Info.levels`.
 - **Signed components** are offset by half their range, so they come out
   unsigned.
 - **Subsampled components** are upsampled to the image's size by repeating
@@ -95,6 +106,8 @@ tile. The samples are written channel by channel and row by row.
 On one core, decoding takes 0.82 to 1.00 times OpenJPEG's instructions:
 5.02G against 5.04G for conformance stream p0_07 (2048 by 2048, three 12-bit
 components, 5/3), and 2.91G against 3.18G for zoo1.jp2 (3906 by 2602, 9/7).
+Reduced, p0_07 takes 1.65G at half its size, 0.54G at a quarter and 0.19G
+at an eighth; u8 output costs as much as u16 at 8 bits, and 2% more at 12.
 
 ## Verification
 
@@ -110,6 +123,10 @@ compares every component sample on two sets:
   - levels from 1 to 6, and code blocks from 4x64 to 64x4;
   - SOP and EPH, ROI, POC, image and tile offsets, no MCT;
   - 16-bit gray, lossless and 9/7, and JP2 files.
+
+Each is compared at full size and at every halving OpenJPEG decodes, and
+its u8 output is checked to be its u16 output scaled. (OpenJPEG refuses a
+halving that leaves a tile empty: four, on p1_05 and p1_06.)
 
 The gate also runs a fuzz pass, under AddressSanitizer, over every file cut
 short and with bits flipped. `odin test image/jpx` decodes an embedded

@@ -10,6 +10,7 @@ import "core:slice"
 Tile_Component :: struct {
 	x0, y0, x1, y1: int,
 	res:            [2]int, // [first, end) in Tile_State.res
+	levels:         int, // the levels decoded: the coding's, less the reduction
 }
 
 @(private)
@@ -139,7 +140,7 @@ build_tile :: proc(d: ^Decoder, t: int, s: ^Tile_State, a: runtime.Allocator) ->
 		cs := &s.params.coding[c]
 		comp := d.comps[c]
 		tc := &s.comps[c]
-		tc^ = {ceil_div(s.x0, comp.dx), ceil_div(s.y0, comp.dy), ceil_div(s.x1, comp.dx), ceil_div(s.y1, comp.dy), {}}
+		tc^ = {ceil_div(s.x0, comp.dx), ceil_div(s.y0, comp.dy), ceil_div(s.x1, comp.dx), ceil_div(s.y1, comp.dy), {}, s.params.coding[c].levels}
 		for r in 0 ..= cs.levels {
 			rx0, ry0, rx1, ry1 := res_rect(tc, cs.levels - r)
 			ppx, ppy := int(cs.precincts[r][0]), int(cs.precincts[r][1])

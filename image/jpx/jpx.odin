@@ -50,6 +50,9 @@ Info :: struct {
 	// pixel (ceil(x0 / dx) + k) * dx - x0 (upsampled to the pixels after it).
 	x0, y0:        int,
 	subsampling:   [MAX_COMPONENTS][2]int,
+	// The fewest decomposition levels of any component: how many halvings
+	// decode_into can reduce the image by (reduce_for).
+	levels:        int,
 }
 
 @(private)
@@ -63,21 +66,63 @@ get_info :: proc(data: []u8, allocator := context.allocator) -> (info: Info, err
 	return info_of(&d), .None
 }
 
-// Decodes into `samples`: width * height * components u16, interleaved,
-// rows top-down, each component upsampled to the image's size and in its
-// own precision (signed components offset by half their range, as PDF
-// takes them). Scratch comes from `allocator` and is freed before returning.
-decode_into :: proc(data: []u8, samples: []u16, allocator := context.allocator) -> Error {
+// The reduction for drawing at a target size: the most halvings of the
+// image (up to info.levels) that keep it at least target_width by
+// target_height, and the size it then has. A target of 0 on an axis asks
+// nothing of it; the full size is reduction 0.
+reduce_for :: proc(info: Info, target_width, target_height: int) -> (reduce, width, height: int) {
+	reduce, width, height = 0, info.width, info.height
+	for r in 1 ..= info.levels {
+		w, h := reduced(info.x0, info.width, r), reduced(info.y0, info.height, r)
+		if w < target_width || h < target_height do break
+		reduce, width, height = r, w, h
+	}
+	return
+}
+
+// Decodes into `samples`: width * height * components, interleaved, rows
+// top-down, each component upsampled to the image's size, signed
+// components offset by half their range (as PDF takes them). In u16 a
+// sample keeps its component's precision; in u8 it is scaled to 0 to 255,
+// rounded. With `reduce` (reduce_for gives it), the image is decoded at
+// that many halvings: its size is what reduce_for gives, and the code
+// blocks of the resolutions above are not decoded. A tile coded with fewer
+// levels than `reduce` is .Unsupported, as OpenJPEG refuses it. Scratch
+// comes from `allocator` and is freed before returning.
+decode_into :: proc {
+	decode_into_u16,
+	decode_into_u8,
+}
+
+decode_into_u16 :: proc(data: []u8, samples: []u16, reduce := 0, allocator := context.allocator) -> Error {
+	return decode(data, samples, reduce, allocator)
+}
+
+decode_into_u8 :: proc(data: []u8, samples: []u8, reduce := 0, allocator := context.allocator) -> Error {
+	return decode(data, samples, reduce, allocator)
+}
+
+@(private)
+decode :: proc(data: []u8, samples: []$T, reduce: int, allocator: runtime.Allocator) -> Error {
 	d := new(Decoder, allocator)
 	if d == nil do return .Out_Of_Memory
 	defer free(d, allocator)
 	d.allocator = allocator
 	defer destroy(d)
 	read_headers(d, data, true) or_return
+	if reduce < 0 || reduce > info_of(d).levels do return .Invalid
+	d.reduce = reduce
 	info := info_of(d)
 	if len(samples) < info.width * info.height * info.components do return .Invalid
 	for t in 0 ..< len(d.tiles) do decode_tile(d, t, samples, info) or_return
 	return .None
+}
+
+// An axis of the image at `r` halvings: its first and end coordinates on
+// the reference grid each divided by 2^r, rounded up, as T.800 reduces them.
+@(private)
+reduced :: proc(origin, size, r: int) -> int {
+	return ceil_pow2(origin + size, r) - ceil_pow2(origin, r)
 }
 
 @(private)
@@ -158,6 +203,7 @@ Decoder :: struct {
 	order:       [MAX_COMPONENTS]int, // output channel k is channel order[k] (cdef)
 	reordered:   bool,
 	ppm_at:      int,
+	reduce:      int, // resolutions left out from the top (decode_into)
 	alpha:       int,
 }
 
@@ -189,10 +235,17 @@ destroy :: proc(d: ^Decoder) {
 
 @(private)
 info_of :: proc(d: ^Decoder) -> (info: Info) {
-	info.width, info.height = d.x1 - d.x0, d.y1 - d.y0
+	// At d.reduce halvings: the reference grid's coordinates divided by
+	// 2^reduce, rounded up.
+	r := d.reduce
+	info.width, info.height = reduced(d.x0, d.x1 - d.x0, r), reduced(d.y0, d.y1 - d.y0, r)
 	info.colour, info.icc, info.alpha = d.colour, d.icc, d.alpha
-	info.x0, info.y0 = d.x0, d.y0
-	for c, i in d.comps[:d.n] do info.subsampling[i] = {c.dx, c.dy}
+	info.x0, info.y0 = ceil_pow2(d.x0, r), ceil_pow2(d.y0, r)
+	info.levels = d.n > 0 ? d.params.coding[0].levels : 0
+	for c, i in d.comps[:d.n] {
+		info.subsampling[i] = {c.dx, c.dy}
+		info.levels = min(info.levels, d.params.coding[i].levels)
+	}
 	if d.palette.channels > 0 {
 		info.components = d.palette.channels
 		for m, i in d.palette.map_[:d.palette.channels] {

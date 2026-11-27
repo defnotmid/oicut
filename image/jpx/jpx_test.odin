@@ -80,3 +80,19 @@ ebcot_context_tables :: proc(t: ^testing.T) {
 		testing.expect_value(t, SC_TABLE[i], e[0] | e[1] << 7)
 	}
 }
+
+// The u8 scaling's multiply and shift is the division, for every sample of
+// every precision.
+@(test)
+u8_scaling :: proc(t: ^testing.T) {
+	for p in 1 ..= 16 {
+		top := u32(1) << uint(p) - 1
+		scale := u8_scale(top)
+		for v in 0 ..= top {
+			if sample(u8, v, top, scale) != u8((v * 510 + top) / (2 * top)) {
+				testing.expectf(t, false, "precision %d: %d scales to %d, not %d", p, v, sample(u8, v, top, scale), (v * 510 + top) / (2 * top))
+				return
+			}
+		}
+	}
+}
