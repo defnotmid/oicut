@@ -11,6 +11,8 @@
 // the row becomes the next one's reference.
 package ccitt
 
+import "base:runtime"
+
 Error :: enum {
 	None,
 	Invalid,     // a code that is not one, or a row that runs past its columns
@@ -40,38 +42,130 @@ row_bytes :: proc(p: Params) -> int {
 // Decodes rows into `out` (row_bytes each, padding bits white) until the
 // data ends (EOFB or RTC, or the data itself; with end_of_block false,
 // p.rows), or `out` is full. Rows after the last decoded are not written.
-// On an error the rows before it are kept: `rows` counts them. Scratch (the
-// code tables and two rows of changes) comes from `allocator`. `used`, when
-// given, is set to the bytes the rows took, a final EOFB included.
+// On an error the rows before it are kept: `rows` counts them. Scratch (two
+// rows of changes) comes from `allocator`. `used`, when given, is set to the
+// bytes the rows took, a final EOFB included.
 decode_into :: proc(data: []u8, p: Params, out: []u8, allocator := context.allocator, used: ^int = nil) -> (rows: int, err: Error) {
-	if p.columns <= 0 || p.columns > MAX_COLUMNS do return 0, .Invalid
-	d := new(Decoder, allocator)
-	if d == nil do return 0, .Out_Of_Memory
-	defer free(d, allocator)
+	d := Decoder{}
+	open(&d, data, p, allocator) or_return
+	defer delete(d.changes, allocator)
+	stride := row_bytes(p)
+	for rows < len(out) / stride {
+		if !p.end_of_block && p.rows > 0 && rows == p.rows do break
+		more := next_row(&d) or_return
+		if !more do break
+		render(&d, out[rows * stride:][:stride])
+		rows += 1
+	}
+	if used != nil do used^ = used_bytes(&d)
+	return
+}
+
+// The reduction for drawing at a target size: the largest whole factor that
+// keeps the image at least target_width by target_height (rows 0, unknown
+// until decoded: the width alone decides), and the size it then has, each
+// side divided by the factor, rounded up.
+reduce_for :: proc(p: Params, target_width, target_height: int) -> (factor, width, height: int) {
+	// The largest f with ceil(side / f) >= target: (side - 1) / (target - 1),
+	// any f up to the side for a target of 1, and no limit for 0.
+	largest :: proc(side, target: int) -> int {
+		if target <= 1 do return max(side, 1)
+		return max((side - 1) / (target - 1), 1)
+	}
+	factor = largest(p.columns, target_width)
+	if p.rows > 0 do factor = min(factor, largest(p.rows, target_height))
+	return factor, (p.columns + factor - 1) / factor, (p.rows + factor - 1) / factor
+}
+
+// Decodes as decode_into does, but each `factor` by `factor` box of samples
+// becomes one byte: the mean of its 1-bit samples (as decode_into gives
+// them, so after black_is_1) scaled to 255, rounded; the boxes at the right
+// and bottom edges hold what remains. Rows are (columns + factor - 1) /
+// factor bytes; `rows` counts them, a last partial box included, also on an
+// error. Each row is summed from its runs, never as bits.
+decode_grey_into :: proc(data: []u8, p: Params, out: []u8, factor: int, allocator := context.allocator) -> (rows: int, err: Error) {
+	if factor < 1 do return 0, .Invalid
+	d := Decoder{}
+	open(&d, data, p, allocator) or_return
+	defer delete(d.changes, allocator)
+	width := (p.columns + factor - 1) / factor
+	black := make([]u32, width, allocator) // black samples in each box so far
+	defer delete(black, allocator)
+	if black == nil do return 0, .Out_Of_Memory
+	in_box, decoded := 0, 0
+	for rows < len(out) / width {
+		if !p.end_of_block && p.rows > 0 && decoded == p.rows do break
+		more, rerr := next_row(&d)
+		if rerr != .None do err = rerr
+		if rerr != .None || !more do break
+		decoded += 1
+		add_runs(&d, black, factor)
+		in_box += 1
+		if in_box == factor {
+			grey_row(black, out[rows * width:][:width], p, factor, in_box)
+			rows += 1
+			in_box = 0
+		}
+	}
+	if in_box > 0 && rows < len(out) / width {
+		grey_row(black, out[rows * width:][:width], p, factor, in_box)
+		rows += 1
+	}
+	return
+}
+
+// The reference row's black runs, added to the boxes they cross.
+@(private)
+add_runs :: proc(d: ^Decoder, black: []u32, f: int) #no_bounds_check {
+	columns := i32(d.p.columns)
+	for i := 0; d.ref[i] < columns; i += 2 {
+		a, b := int(d.ref[i]), int(min(d.ref[i + 1], columns))
+		if a >= b do continue
+		j0, j1 := a / f, (b - 1) / f
+		if j0 == j1 {
+			black[j0] += u32(b - a)
+			continue
+		}
+		black[j0] += u32((j0 + 1) * f - a)
+		for j in j0 + 1 ..< j1 do black[j] += u32(f)
+		black[j1] += u32(b - j1 * f)
+	}
+}
+
+// A row of boxes `rows` high to bytes, and the boxes cleared for the next.
+@(private)
+grey_row :: proc(black: []u32, out: []u8, p: Params, f, rows: int) #no_bounds_check {
+	for &n, j in black {
+		area := u64(min(f, p.columns - j * f) * rows)
+		ones := p.black_is_1 ? u64(n) : area - u64(n)
+		out[j] = u8((ones * 510 + area) / (2 * area))
+		n = 0
+	}
+}
+
+// The decoder over `data`, its rows of changes allocated, at its first row.
+@(private)
+open :: proc(d: ^Decoder, data: []u8, p: Params, allocator: runtime.Allocator) -> Error {
+	if p.columns <= 0 || p.columns > MAX_COLUMNS do return .Invalid
 	d.data, d.p = data, p
 	// Room for a row's changes (at most columns + 1 in valid data, capped at
 	// columns + 3), and three sentinels.
-	changes := make([]i32, 2 * (p.columns + 8), allocator)
-	defer delete(changes, allocator)
-	if changes == nil do return 0, .Out_Of_Memory
-	d.ref, d.cur = changes[:p.columns + 8], changes[p.columns + 8:]
+	e: runtime.Allocator_Error
+	d.changes, e = make([]i32, 2 * (p.columns + 8), allocator)
+	if e != nil do return .Out_Of_Memory
+	d.ref, d.cur = d.changes[:p.columns + 8], d.changes[p.columns + 8:]
 	// The row above the first is white.
 	d.ref[0], d.ref[1], d.ref[2] = i32(p.columns), i32(p.columns), i32(p.columns)
-	stride := row_bytes(p)
 	start(d)
-	for rows < len(out) / stride {
-		if !p.end_of_block && p.rows > 0 && rows == p.rows do break
-		more := next_row(d) or_return
-		if !more do break
-		render(d, out[rows * stride:][:stride])
-		rows += 1
-	}
-	if used != nil {
-		// An EOFB after the last row (its first EOL was taken with that row).
-		if peek(d, 12) == EOL do d.bit += 12
-		used^ = min((d.bit + 7) / 8, len(data))
-	}
-	return
+	return .None
+}
+
+// The bytes the rows took, an EOFB after the last row included (its first
+// EOL was taken with that row).
+@(private)
+used_bytes :: proc(d: ^Decoder) -> int {
+	if peek(d, 12) == EOL do d.bit += 12
+	return min((d.bit + 7) / 8, len(d.data))
 }
 
 @(private)
@@ -87,6 +181,7 @@ Decoder :: struct {
 	p:          Params,
 	two_d:      bool, // the next row is two-dimensional
 	twos:       int, // two-dimensional rows since the last one-dimensional one
+	changes:    []i32, // the storage of ref and cur
 	ref, cur:   []i32, // the changes of the row above and of this row, then columns, three times
 	n:          int, // this row's changes
 }

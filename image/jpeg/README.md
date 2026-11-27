@@ -31,6 +31,27 @@ RGB or CMYK, as libjpeg-turbo gives them in `JCS_GRAYSCALE`, `JCS_RGB` and
 `.None` or `.Apply` (a PDF's `/ColorTransform`). CMYK comes as stored, so
 inverted where `ft.adobe >= 0` (the Adobe marker's transform; -1 without one).
 
+## Reduced
+
+For an image drawn smaller than it is, `reduce` decodes it at 1/2, 1/4 or
+1/8 of its size (rounded up), as libjpeg-turbo's scaling factors do:
+- blocks become 4x4, 2x2 or single samples through its reduced IDCTs
+  (jidctred.c's arithmetic, clamped as its SIMD versions clamp);
+- a subsampled component keeps a larger IDCT where its sampling allows, so
+  4:2:0 chroma is decoded 8x8 at a half and not upsampled at all;
+- fancy upsampling stays on above an eighth, where blocks are single samples
+  and samples repeat.
+
+```odin
+reduce, w, h := jpeg.reduce_for(ft, 300, 200)  // the smallest scale at least 300 by 200
+err = jpeg.decode_into(data, pixels, reduce = reduce) // w * h * 4 bytes
+```
+
+On one core a 1080p 4:2:0 file takes 77M instructions whole, 40M at a half,
+29M at a quarter and 22M at an eighth; a progressive one 148M whole and 110M
+at a half, its Huffman decoding being most of it. Full size costs 0.5% more
+instructions for the choice of IDCT per block.
+
 ## Data layout
 
 Samples live only as long as their rows are needed. Each component keeps a
@@ -90,8 +111,12 @@ marker asks the same):
 - progressive, and progressive with restarts;
 - libjpeg-turbo's own test images.
 
+Each is compared again at 1/2, 1/4 and 1/8 against libjpeg-turbo's scaling
+factors, as RGBA and as components.
+
 Against stb_image the same files are at least 58 dB PSNR. The fuzz pass
-(AddressSanitizer) covers every fixture. `odin test jpeg`:
+(AddressSanitizer, reduced decodes included)
+covers every fixture. `odin test jpeg`:
 - checks an embedded baseline file and its progressive re-encoding against
   libjpeg-turbo's output;
 - checks the SIMD IDCT against a scalar version of the same arithmetic;

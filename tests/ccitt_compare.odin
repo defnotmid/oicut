@@ -4,9 +4,10 @@
 //                    narrow, one-column, white and black pages
 //   compare manifest decodes each stream with oicut/ccitt and compares its
 //                    rows with the reference, which must be identical,
-//                    padding bits aside
+//                    padding bits aside, and decode_grey_into at factors 2
+//                    to 16 with the mean of each box of those rows
 //   fuzz manifest    decodes every stream cut short and with bits flipped:
-//                    each must decode or be refused (built with
+//                    each must decode or be refused, in bits and grey (built with
 //                    -sanitize:address)
 // Each manifest line is
 //   stream reference k columns rows end_of_line encoded_byte_align end_of_block black_is_1
@@ -73,6 +74,7 @@ compare :: proc(cases: []Case) -> (failed: int) {
 				}
 			}
 		}
+		if verdict == "identical" do verdict = compare_grey(data, c.p, out[:rows * stride], rows)
 		if verdict != "identical" do failed += 1
 		fmt.printfln("%-30s k=%-2d %5dx%-5d eol=%d align=%d eob=%d b1=%d %s; %.2f ms", filepath.base(c.stream), c.p.k, c.p.columns, want, c.flags[0], c.flags[1], c.flags[2], c.flags[3], verdict, ms)
 	}
@@ -92,6 +94,7 @@ fuzz :: proc(cases: []Case) {
 		defer delete(out)
 		for n := 0; n < len(data); n += max(1, len(data) / 64) {
 			_, _ = ccitt.decode_into(data[:n], c.p, out)
+			_, _ = ccitt.decode_grey_into(data[:n], c.p, out, 3)
 			decodes += 1
 		}
 		bad := make([]u8, len(data))
@@ -103,6 +106,7 @@ fuzz :: proc(cases: []Case) {
 				bad[i] ~= u8(1) << uint(rand.int_max(8))
 			}
 			_, _ = ccitt.decode_into(bad, c.p, out)
+			_, _ = ccitt.decode_grey_into(bad, c.p, out, 1 + rand.int_max(8))
 			decodes += 1
 		}
 	}
@@ -165,4 +169,26 @@ main :: proc() {
 		fmt.println("unknown mode", os.args[1])
 		os.exit(2)
 	}
+}
+
+// decode_grey_into at several factors against each box of the 1-bit rows
+// just checked: the mean of its samples, scaled to 255 and rounded.
+compare_grey :: proc(data: []u8, p: ccitt.Params, bits: []u8, rows: int) -> string {
+	stride := ccitt.row_bytes(p)
+	for f in ([5]int{2, 3, 4, 7, 16}) {
+		w, h := (p.columns + f - 1) / f, (rows + f - 1) / f
+		grey := make([]u8, w * h + w)
+		defer delete(grey)
+		got, err := ccitt.decode_grey_into(data, p, grey, f)
+		if err != .None || got != h do return fmt.tprintf("FAIL grey 1/%d: %v after %d rows, %d expected", f, err, got, h)
+		for y in 0 ..< h do for x in 0 ..< w {
+			ones, area := 0, 0
+			for yy in y * f ..< min(y * f + f, rows) do for xx in x * f ..< min(x * f + f, p.columns) {
+				ones += int(bits[yy * stride + xx >> 3] >> uint(7 - xx & 7) & 1)
+				area += 1
+			}
+			if want := u8((ones * 510 + area) / (2 * area)); grey[y * w + x] != want do return fmt.tprintf("FAIL grey 1/%d: box (%d, %d) is %d, not %d", f, x, y, grey[y * w + x], want)
+		}
+	}
+	return "identical"
 }

@@ -58,17 +58,21 @@ colour_of :: proc(d: ^Decoder, transform: Colour_Transform) -> Colour {
 	return d.features.adobe <= 0 ? .CMYK : .YCCK
 }
 
+// A component's upsampling, as libjpeg-turbo chooses it: fancy for 2x
+// ratios (none at an eighth, where its blocks are single samples),
+// repeated samples for the rest.
 @(private)
 resample_of :: proc(d: ^Decoder, c: Component) -> Resample {
-	hs, vs := d.h_max / c.h, d.v_max / c.v
+	hs, vs := c.hs, c.vs
+	fancy := d.size > 1
 	switch {
 	case hs == 1 && vs == 1:
 		return .None
-	case hs == 2 && vs == 1 && c.width > 2:
+	case hs == 2 && vs == 1 && c.width > 2 && fancy:
 		return .H2_Fancy
-	case hs == 1 && vs == 2:
+	case hs == 1 && vs == 2 && fancy:
 		return .V2_Fancy
-	case hs == 2 && vs == 2 && c.width > 2:
+	case hs == 2 && vs == 2 && c.width > 2 && fancy:
 		return .HV2_Fancy
 	}
 	return .Box
@@ -77,9 +81,9 @@ resample_of :: proc(d: ^Decoder, c: Component) -> Resample {
 // The image rows of band m (one MCU row) to RGBA8.
 @(private)
 output_band :: proc(d: ^Decoder, m: int, pixels: []u8) #no_bounds_check {
-	n, width := d.features.components, d.features.width
+	n, width := d.features.components, d.out_w
 	line := width + 3
-	for y in m * d.v_max * 8 ..< min((m + 1) * d.v_max * 8, d.features.height) {
+	for y in m * d.v_max * d.size ..< min((m + 1) * d.v_max * d.size, d.out_h) {
 		rows: [4][]u8
 		for &c, k in d.comps[:n] do rows[k] = component_row(d, &c, d.resample[k], y, d.lines[k * line:][:line])[:width]
 		if d.components {
@@ -114,7 +118,7 @@ output_band :: proc(d: ^Decoder, m: int, pixels: []u8) #no_bounds_check {
 // and YCCK made CMYK (libjpeg's inverted CMY of the YCC, K as stored).
 @(private)
 components_row :: proc(d: ^Decoder, rows: [4][]u8, out: []u8) #no_bounds_check {
-	width := d.features.width
+	width := d.out_w
 	switch d.colour {
 	case .Gray:
 		copy(out, rows[0])
@@ -140,7 +144,7 @@ components_row :: proc(d: ^Decoder, rows: [4][]u8, out: []u8) #no_bounds_check {
 // the first and last columns (their own rules) and the remainder one by one.
 @(private)
 component_row :: proc(d: ^Decoder, c: ^Component, resample: Resample, y: int, line: []u8) -> []u8 #no_bounds_check {
-	vs := d.v_max / c.v
+	vs := c.vs
 	near := y / vs
 	far := near
 	if resample == .V2_Fancy || resample == .HV2_Fancy do far = y & 1 == 0 ? max(near - 1, 0) : min(near + 1, c.height - 1)
@@ -203,8 +207,8 @@ component_row :: proc(d: ^Decoder, c: ^Component, resample: Resample, y: int, li
 		line[w * 2 - 2] = u8((this * 3 + column(n, f, w - 2) + 8) >> 4)
 		line[w * 2 - 1] = u8((this * 4 + 7) >> 4)
 	case .Box:
-		hs := d.h_max / c.h
-		for i in 0 ..< (d.features.width + hs - 1) / hs do for j in 0 ..< hs do line[i * hs + j] = n[i]
+		hs := c.hs
+		for i in 0 ..< (d.out_w + hs - 1) / hs do for j in 0 ..< hs do line[i * hs + j] = n[i]
 	}
 	return line
 }

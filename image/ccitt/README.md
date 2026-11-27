@@ -20,6 +20,22 @@ data: EOFB in Group 4, RTC in Group 3, or the data itself, or, without
 `end_of_block`, at `rows`. It also stops when `out` is full, so a picture's
 height bounds it.
 
+## Reduced, in grey
+
+For an image drawn smaller than it is, `decode_grey_into` makes each
+`factor` by `factor` box of samples one byte: the mean of its 1-bit samples
+(after `black_is_1`, as the rows are) scaled to 0 to 255, rounded. The boxes
+at the right and bottom edges hold what remains of them. Each row is summed
+from its runs, never as bits. `reduce_for` picks the largest factor that
+keeps the image at least a target size; with `rows` 0 the width alone
+decides.
+
+```odin
+factor, w, h := ccitt.reduce_for(p, 300, 200)
+grey := make([]u8, w * h)
+rows, err := ccitt.decode_grey_into(data, p, grey, factor)
+```
+
 ## The parameters, as Ghostscript reads them
 
 - **EOLs are accepted in every mode.** With `end_of_line`, an EOL's fill bits

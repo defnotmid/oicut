@@ -78,3 +78,81 @@ idct_pass :: #force_inline proc "contextless" (s: [8]#simd[8]i32, $BIAS: i32, $S
 	o[4] = simd.shr(x13 - a0, by)
 	return
 }
+
+// The reduced IDCTs libjpeg-turbo scales with (jidctred.c's arithmetic):
+// 4x4 and 2x2 from the columns and rows of the coefficients they use, in
+// two passes as the 8x8 one (the columns in the lanes of the coefficient
+// rows, then the rows in lanes after a transpose), clamped as its SIMD
+// versions clamp; 1x1 is the DC alone, through its range-limit table
+// (which wraps past +-512, as only a broken stream reaches).
+@(private)
+idct_reduced :: proc(out: []u8, stride: int, block: ^[8]#simd[8]i16, quant: ^[8]#simd[8]u16, $S: int) #no_bounds_check {
+	V :: #simd[8]i32
+	when S == 1 {
+		dc := i32(simd.extract(block[0], 0)) * i32(simd.extract(quant[0], 0))
+		v := (dc + 4) >> 3
+		// libjpeg's range limit, indexed by x & 1023: the sample + 128 to 127,
+		// 255 to 511, 0 to 895, then the sample + 128 again from -128.
+		w := v & 1023
+		out[0] = w < 128 ? u8(w + 128) : w < 512 ? 255 : w < 896 ? 0 : u8(w - 896)
+	} else {
+		r: [8]V
+		#unroll for i in 0 ..< 8 do r[i] = cast(V)block[i] * cast(V)quant[i]
+		ws: [8]V
+		when S == 4 {
+			c := reduced_pass(r, 1 << 11, 12, 4)
+		} else {
+			c := reduced_pass(r, 1 << 12, 13, 2)
+		}
+		#unroll for i in 0 ..< S do ws[i] = c[i]
+		when S == 4 {
+			o := reduced_pass(common.transpose(ws), 1 << 18 + 128 << 19, 19, 4)
+		} else {
+			o := reduced_pass(common.transpose(ws), 1 << 19 + 128 << 20, 20, 2)
+		}
+		px: [8]V
+		#unroll for i in 0 ..< S do px[i] = simd.clamp(o[i], 0, 255)
+		rows := common.transpose(px)
+		#unroll for i in 0 ..< S {
+			b := cast(#simd[8]u8)rows[i]
+			when S == 4 {
+				intrinsics.unaligned_store((^#simd[4]u8)(&out[i * stride]), simd.shuffle(b, b, 0, 1, 2, 3))
+			} else {
+				intrinsics.unaligned_store((^#simd[2]u8)(&out[i * stride]), simd.shuffle(b, b, 0, 1))
+			}
+		}
+	}
+}
+
+// One 1D reduced pass over eight lines at once (s[k] holds coefficient k of
+// each line), to S outputs: rounded by BIAS (the +128 folded in for the
+// rows) and shifted.
+@(private)
+reduced_pass :: #force_inline proc "contextless" (s: [8]#simd[8]i32, $BIAS: i32, $SHIFT: u32, $S: int) -> (o: [S]#simd[8]i32) {
+	by := (#simd[8]u32)(SHIFT)
+	when S == 4 {
+		t0 := simd.shl(s[0], 14)
+		t2 := s[2] * 15137 + s[6] * -6270
+		t10, t12 := t0 + t2 + BIAS, t0 - t2 + BIAS
+		o0 := s[7] * -1730 + s[5] * 11893 + s[3] * -17799 + s[1] * 8697
+		o2 := s[7] * -4176 + s[5] * -4926 + s[3] * 7373 + s[1] * 20995
+		o[0], o[3] = simd.shr(t10 + o2, by), simd.shr(t10 - o2, by)
+		o[1], o[2] = simd.shr(t12 + o0, by), simd.shr(t12 - o0, by)
+	} else {
+		t10 := simd.shl(s[0], 15) + BIAS
+		t0 := s[7] * -5906 + s[5] * 6967 + s[3] * -10426 + s[1] * 29692
+		o[0], o[1] = simd.shr(t10 + t0, by), simd.shr(t10 - t0, by)
+	}
+	return
+}
+
+// A block's IDCT at its component's size.
+@(private)
+idct :: #force_inline proc(size: int, out: []u8, stride: int, block: ^[8]#simd[8]i16, quant: ^[8]#simd[8]u16) {
+	switch size {
+	case 8: idct_block(out, stride, block, quant)
+	case 4: idct_reduced(out, stride, block, quant, 4)
+	case 2: idct_reduced(out, stride, block, quant, 2)
+	case: idct_reduced(out, stride, block, quant, 1)
+	}
+}

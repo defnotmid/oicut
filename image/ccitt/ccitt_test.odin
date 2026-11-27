@@ -128,3 +128,44 @@ code_tables :: proc(t: ^testing.T) {
 	testing.expect(t, black == BLACK, "BLACK differs from the black codes")
 	testing.expect(t, modes == MODES, "MODES differs from the mode codes")
 }
+
+// Grey decoding at every factor is the mean of each box of the 1-bit rows,
+// with 0 or 1 as black; and reduce_for picks the largest factor that keeps
+// a target.
+@(test)
+decodes_grey :: proc(t: ^testing.T) {
+	for black_is_1 in ([2]bool{false, true}) {
+		p := DEFAULT_PARAMS
+		p.k, p.columns, p.black_is_1 = -1, 13, black_is_1
+		bits: [50 * 2]u8
+		n, err := decode_into(G4[:], p, bits[:])
+		testing.expect(t, err == .None && n == 50)
+		for f in 1 ..= 7 {
+			w, h := (13 + f - 1) / f, (50 + f - 1) / f
+			grey: [13 * 50]u8
+			rows, gerr := decode_grey_into(G4[:], p, grey[:], f)
+			testing.expect_value(t, gerr, Error.None)
+			testing.expect_value(t, rows, h)
+			for y in 0 ..< h do for x in 0 ..< w {
+				ones, area := 0, 0
+				for yy in y * f ..< min(y * f + f, 50) do for xx in x * f ..< min(x * f + f, 13) {
+					ones += int(bits[yy * 2 + xx >> 3] >> uint(7 - xx & 7) & 1)
+					area += 1
+				}
+				want := u8((ones * 510 + area) / (2 * area))
+				if grey[y * w + x] != want {
+					testing.expectf(t, false, "factor %d, black_is_1 %v: box (%d, %d) is %d, not %d", f, black_is_1, x, y, grey[y * w + x], want)
+					return
+				}
+			}
+		}
+	}
+	p := DEFAULT_PARAMS
+	p.columns, p.rows = 1000, 300
+	f, w, h := reduce_for(p, 300, 0)
+	testing.expect(t, f == 3 && w == 334 && h == 100, "1000 across to at least 300: a third")
+	f, w, h = reduce_for(p, 300, 150)
+	testing.expect(t, f == 2 && w == 500 && h == 150, "and 300 down to at least 150: a half")
+	f, _, _ = reduce_for(p, 2000, 0)
+	testing.expect_value(t, f, 1)
+}

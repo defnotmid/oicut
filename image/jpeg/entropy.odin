@@ -330,10 +330,10 @@ decode_one :: #force_inline proc(d: ^Decoder, b: ^Bits, c: ^Component, bx, by: i
 	when K == .Sequential {
 		block: [8]#simd[8]i16
 		decode_block(b, slice.reinterpret([]i16, block[:]), &d.dc_tables[c.dc], &d.ac_tables[c.ac], &c.dc_pred) or_return
-		idct_block(d.planes[plane_row(c, by * 8) + bx * 8:], c.stride, &block, &d.quant[c.tq])
+		idct(c.size, d.planes[plane_row(c, by * c.size) + bx * c.size:], c.stride, &block, &d.quant[c.tq])
 		return .None
 	} else {
-		at := c.coeffs + by * (c.stride >> 3) + bx
+		at := c.coeffs + by * c.row_blocks + bx
 		block := slice.reinterpret([]i16, d.coeffs[at][:])
 		when K == .Sequential_Kept {
 			return decode_block(b, block, &d.dc_tables[c.dc], &d.ac_tables[c.ac], &c.dc_pred)
@@ -372,9 +372,9 @@ transform_band :: proc(d: ^Decoder, m: int) #no_bounds_check {
 	for &c in d.comps[:d.features.components] {
 		quant := &d.quant[c.tq]
 		for by in m * c.v ..< min((m + 1) * c.v, c.blocks_y) {
-			out := plane_row(&c, by * 8)
+			out := plane_row(&c, by * c.size)
 			for bx in 0 ..< c.blocks_x {
-				idct_block(d.planes[out + bx * 8:], c.stride, &d.coeffs[c.coeffs + by * (c.stride >> 3) + bx], quant)
+				idct(c.size, d.planes[out + bx * c.size:], c.stride, &d.coeffs[c.coeffs + by * c.row_blocks + bx], quant)
 			}
 		}
 	}

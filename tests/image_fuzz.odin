@@ -1,5 +1,6 @@
 // Mutation fuzzing of the image inputs: image.info and image.decode for every
-// format (decode_float_into for HDR), and a GIF animation played through.
+// format (decode_float_into for HDR, JPEG at a reduction), and a GIF
+// animation played through.
 // Every input must be decoded or refused with an error, and everything
 // allocated released; a crash, bounds failure or sanitizer report fails the
 // run.
@@ -9,6 +10,7 @@
 package image_fuzz
 
 import gif "../image/gif"
+import jpeg "../image/jpeg"
 import image "../image"
 import "core:fmt"
 import "core:math/rand"
@@ -74,6 +76,14 @@ main :: proc() {
 				pixels := make([]f32, i.width * i.height * 4)
 				if image.decode_float_into(data, pixels) == .None do decoded += 1
 				delete(pixels)
+			}
+			// JPEG at a reduction too, its components and RGBA.
+			if ft, e := jpeg.get_features(data); e == .None && ft.width * ft.height <= 1 << 24 {
+				r, w, h := jpeg.reduce_for(ft, ft.width >> uint(1 + rand.int_max(3)), 0)
+				samples := make([]u8, w * h * 4)
+				if jpeg.decode_components_into(data, samples, reduce = r) == .None do decoded += 1
+				if jpeg.decode_into(data, samples, reduce = r) == .None do decoded += 1
+				delete(samples)
 			}
 			if image.format_of(data) == .GIF {
 				a: gif.Animation

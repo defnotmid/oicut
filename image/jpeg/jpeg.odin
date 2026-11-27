@@ -1,5 +1,6 @@
 // JPEG (baseline and progressive, 8-bit, 1, 3 or 4 components) to RGBA8,
-// exactly as libjpeg-turbo decodes it with its defaults: its integer IDCT,
+// exactly as libjpeg-turbo decodes it with its defaults (and at its scaling
+// factors 1/2, 1/4 and 1/8, with reduce): its integer IDCT,
 // "fancy" (triangle) upsampling with its rounding, its YCbCr constants, and
 // its reading of JFIF, Adobe and component IDs for the colour space. CMYK
 // (and YCCK, through CMYK) becomes RGB as Adobe files store it, inverted:
@@ -63,10 +64,13 @@ Component :: struct {
 	h, v:               int, // sampling factors
 	tq:                 int, // quantisation table
 	dc, ac:             int, // Huffman tables, set by each scan
-	width, height:      int, // samples covering the image: ceil(image * h / h_max)
-	blocks_x, blocks_y: int, // blocks covering those samples (a lone component's scan)
-	stride:             int, // samples in a band row: whole MCUs
-	band:               int, // rows in a band: one MCU row, v * 8
+	width, height:      int, // samples covering the output: ceil(image * h * size / (h_max * 8))
+	size:               int, // its IDCT's output: 8, or reduced as libjpeg-turbo reduces it
+	hs, vs:             int, // its upsampling to the output, across and down
+	row_blocks:         int, // blocks in a band's block row: whole MCUs
+	blocks_x, blocks_y: int, // blocks covering it at full size (a lone component's scan)
+	stride:             int, // samples in a band row: row_blocks * size
+	band:               int, // rows in a band: one MCU row, v * size
 	plane:              int, // where its ring of three bands starts in Decoder.planes
 	coeffs:             int, // where its blocks start in Decoder.coeffs (several scans)
 	dc_pred:            int,
@@ -86,6 +90,8 @@ Decoder :: struct {
 	mcu_x, mcu_y: int, // MCUs across and down
 	restart:      int, // MCUs between restart markers, 0: none
 	jfif:         bool,
+	size:         int, // the reduced IDCT size: 8 >> reduce
+	out_w, out_h: int, // the output: the image divided by 8 / size, rounded up
 	// The current scan.
 	order:        [4]int,
 	scan_n:       int,
@@ -125,25 +131,42 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: 
 	return {ft.width, ft.height, pixels}, .None
 }
 
+// The reduction for drawing at a target size: the most halvings (up to 3,
+// an eighth) that keep the image at least target_width by target_height,
+// and the size it then has. A target of 0 on an axis asks nothing of it.
+reduce_for :: proc(ft: Features, target_width, target_height: int) -> (reduce, width, height: int) {
+	reduce, width, height = 0, ft.width, ft.height
+	for r in 1 ..= 3 {
+		w, h := (ft.width + (1 << uint(r)) - 1) >> uint(r), (ft.height + (1 << uint(r)) - 1) >> uint(r)
+		if w < target_width || h < target_height do break
+		reduce, width, height = r, w, h
+	}
+	return
+}
+
 // Decodes into `pixels`, width * height * 4 bytes (from get_features).
 // Scratch (the decoder with its tables, the bands, a multi-scan image's
-// coefficients) comes from `allocator` and is freed before returning.
-decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator) -> Error {
-	return decode_image(data, pixels, false, .Auto, allocator)
+// coefficients) comes from `allocator` and is freed before returning. With
+// `reduce` (reduce_for gives it), the image is decoded at 1 / 2^reduce of
+// its size, rounded up, by reduced IDCTs, as libjpeg-turbo scales it.
+decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator, reduce := 0) -> Error {
+	return decode_image(data, pixels, false, .Auto, allocator, reduce)
 }
 
 // Decodes the components into `samples`, width * height * components bytes
-// (from get_features), interleaved, rows top-down, each component at the
-// image's size (upsampled as decode upsamples it): gray, RGB or CMYK, as
-// libjpeg-turbo outputs them in JCS_GRAYSCALE, JCS_RGB and JCS_CMYK. Whether
-// YCbCr becomes RGB and YCCK CMYK is `transform`'s; CMYK is as stored, so
-// inverted where get_features gives an Adobe marker. Scratch as decode_into.
-decode_components_into :: proc(data: []u8, samples: []u8, transform := Colour_Transform.Auto, allocator := context.allocator) -> Error {
-	return decode_image(data, samples, true, transform, allocator)
+// (from get_features, or reduce_for with `reduce`), interleaved, rows
+// top-down, each component at the image's size (upsampled as decode
+// upsamples it): gray, RGB or CMYK, as libjpeg-turbo outputs them in
+// JCS_GRAYSCALE, JCS_RGB and JCS_CMYK. Whether YCbCr becomes RGB and YCCK
+// CMYK is `transform`'s; CMYK is as stored, so inverted where get_features
+// gives an Adobe marker. Scratch and `reduce` as decode_into.
+decode_components_into :: proc(data: []u8, samples: []u8, transform := Colour_Transform.Auto, allocator := context.allocator, reduce := 0) -> Error {
+	return decode_image(data, samples, true, transform, allocator, reduce)
 }
 
 @(private)
-decode_image :: proc(data: []u8, pixels: []u8, components: bool, transform: Colour_Transform, allocator: mem.Allocator) -> Error {
+decode_image :: proc(data: []u8, pixels: []u8, components: bool, transform: Colour_Transform, allocator: mem.Allocator, reduce: int) -> Error {
+	if reduce < 0 || reduce > 3 do return .Invalid
 	d := new(Decoder, allocator)
 	if d == nil do return .Out_Of_Memory
 	d^ = {data = data, components = components, allocator = allocator}
@@ -155,8 +178,8 @@ decode_image :: proc(data: []u8, pixels: []u8, components: bool, transform: Colo
 		free(d, allocator)
 	}
 	read_header(d) or_return
-	if len(pixels) < d.features.width * d.features.height * (components ? d.features.components : 4) do return .Invalid
-	prepare(d, transform) or_return
+	prepare(d, transform, reduce) or_return
+	if len(pixels) < d.out_w * d.out_h * (components ? d.features.components : 4) do return .Invalid
 	// The segments up to the first scan.
 	m := next_marker(d)
 	for m != 0xDA {
@@ -179,7 +202,7 @@ decode_image :: proc(data: []u8, pixels: []u8, components: bool, transform: Colo
 	blocks := 0
 	for &c in d.comps[:d.features.components] {
 		c.coeffs = blocks
-		blocks += c.stride / 8 * d.mcu_y * c.v
+		blocks += c.row_blocks * d.mcu_y * c.v
 	}
 	if blocks > 4 * MAX_SIDE do return .Invalid
 	err: mem.Allocator_Error
@@ -347,26 +370,39 @@ read_frame_header :: proc(d: ^Decoder) -> Error {
 	d.mcu_x = (ft.width + d.h_max * 8 - 1) / (d.h_max * 8)
 	d.mcu_y = (ft.height + d.v_max * 8 - 1) / (d.v_max * 8)
 	for &c in d.comps[:n] {
-		c.width = (ft.width * c.h + d.h_max - 1) / d.h_max
-		c.height = (ft.height * c.v + d.v_max - 1) / d.v_max
-		c.blocks_x, c.blocks_y = (c.width + 7) / 8, (c.height + 7) / 8
-		c.stride = d.mcu_x * c.h * 8
-		c.band = c.v * 8
+		c.blocks_x = ((ft.width * c.h + d.h_max - 1) / d.h_max + 7) / 8
+		c.blocks_y = ((ft.height * c.v + d.v_max - 1) / d.v_max + 7) / 8
+		c.row_blocks = d.mcu_x * c.h
 	}
 	return .None
 }
 
 // The rings of bands, the row buffers, and the output's choices.
 @(private)
-prepare :: proc(d: ^Decoder, transform: Colour_Transform) -> Error {
+prepare :: proc(d: ^Decoder, transform: Colour_Transform, reduce: int) -> Error {
 	n := d.features.components
+	// The output at 1 / 2^reduce, and each component's IDCT size as
+	// libjpeg-turbo picks it: the reduced size, doubled (to 8) while the
+	// sampling factors let the component's samples cover whole output
+	// pixels, so that a subsampled component is upsampled less or not at all.
+	s := 8 >> uint(reduce)
+	d.size = s
+	d.out_w = (d.features.width + (1 << uint(reduce)) - 1) >> uint(reduce)
+	d.out_h = (d.features.height + (1 << uint(reduce)) - 1) >> uint(reduce)
 	samples := 0
 	for &c in d.comps[:n] {
+		c.size = s
+		for c.size < 8 && (d.h_max * s) % (c.h * c.size * 2) == 0 && (d.v_max * s) % (c.v * c.size * 2) == 0 do c.size *= 2
+		c.width = (d.features.width * c.h * c.size + d.h_max * 8 - 1) / (d.h_max * 8)
+		c.height = (d.features.height * c.v * c.size + d.v_max * 8 - 1) / (d.v_max * 8)
+		c.hs, c.vs = d.h_max * s / (c.h * c.size), d.v_max * s / (c.v * c.size)
+		c.stride = c.row_blocks * c.size
+		c.band = c.v * c.size
 		c.plane = samples
 		samples += 3 * c.band * c.stride
 	}
 	// Room for a 4x ratio's overshoot in each row buffer.
-	line := d.features.width + 3
+	line := d.out_w + 3
 	err: mem.Allocator_Error
 	d.planes, err = make([]u8, samples, d.allocator)
 	if err != nil do return .Out_Of_Memory
@@ -374,7 +410,7 @@ prepare :: proc(d: ^Decoder, transform: Colour_Transform) -> Error {
 	if err != nil do return .Out_Of_Memory
 	d.colour = colour_of(d, transform)
 	if d.components && (d.colour == .YCbCr || d.colour == .YCCK) {
-		d.converted, err = make([][4]u8, d.features.width, d.allocator)
+		d.converted, err = make([][4]u8, d.out_w, d.allocator)
 		if err != nil do return .Out_Of_Memory
 	}
 	for c, k in d.comps[:n] do d.resample[k] = resample_of(d, c)
