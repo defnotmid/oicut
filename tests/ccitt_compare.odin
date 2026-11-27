@@ -4,8 +4,8 @@
 //                    narrow, one-column, white and black pages
 //   compare manifest decodes each stream with oicut/ccitt and compares its
 //                    rows with the reference, which must be identical,
-//                    padding bits aside, and decode_grey_into at factors 2
-//                    to 16 with the mean of each box of those rows
+//                    padding bits aside, and decode_grey_into at five sizes
+//                    with an area-mean box filter of those rows
 //   fuzz manifest    decodes every stream cut short and with bits flipped:
 //                    each must decode or be refused, in bits and grey (built with
 //                    -sanitize:address)
@@ -94,7 +94,7 @@ fuzz :: proc(cases: []Case) {
 		defer delete(out)
 		for n := 0; n < len(data); n += max(1, len(data) / 64) {
 			_, _ = ccitt.decode_into(data[:n], c.p, out)
-			_, _ = ccitt.decode_grey_into(data[:n], c.p, out, 3)
+			_, _ = ccitt.decode_grey_into(data[:n], c.p, 64, out, max(1, c.p.columns / 3), 21)
 			decodes += 1
 		}
 		bad := make([]u8, len(data))
@@ -106,7 +106,7 @@ fuzz :: proc(cases: []Case) {
 				bad[i] ~= u8(1) << uint(rand.int_max(8))
 			}
 			_, _ = ccitt.decode_into(bad, c.p, out)
-			_, _ = ccitt.decode_grey_into(bad, c.p, out, 1 + rand.int_max(8))
+			_, _ = ccitt.decode_grey_into(bad, c.p, 64, out, max(1, c.p.columns / (1 + rand.int_max(8))), 1 + rand.int_max(64))
 			decodes += 1
 		}
 	}
@@ -171,23 +171,35 @@ main :: proc() {
 	}
 }
 
-// decode_grey_into at several factors against each box of the 1-bit rows
-// just checked: the mean of its samples, scaled to 255 and rounded.
+// decode_grey_into at several sizes against an area-mean box filter over
+// the 1-bit rows just checked, as odpdf's: each sample's overlap with each
+// output column, then each row's with each output row, in whole units, and
+// u8(f64(sum) * (1 / f64(columns * rows)) + 0.5).
 compare_grey :: proc(data: []u8, p: ccitt.Params, bits: []u8, rows: int) -> string {
+	if rows == 0 do return "identical"
 	stride := ccitt.row_bytes(p)
-	for f in ([5]int{2, 3, 4, 7, 16}) {
-		w, h := (p.columns + f - 1) / f, (rows + f - 1) / f
-		grey := make([]u8, w * h + w)
+	sw, sh := p.columns, rows
+	overlap :: proc(i, j, n, o: int) -> u64 {return u64(max(0, min((i + 1) * o, (j + 1) * n) - max(i * o, j * n)))}
+	for s in ([5][2]int{{sw, sh}, {(sw + 1) / 2, (sh + 1) / 2}, {sw / 3, sh / 5}, {sw * 2 / 3, sh * 3 / 4}, {1, 1}}) {
+		ow, oh := max(s[0], 1), max(s[1], 1)
+		grey := make([]u8, ow * oh)
 		defer delete(grey)
-		got, err := ccitt.decode_grey_into(data, p, grey, f)
-		if err != .None || got != h do return fmt.tprintf("FAIL grey 1/%d: %v after %d rows, %d expected", f, err, got, h)
-		for y in 0 ..< h do for x in 0 ..< w {
-			ones, area := 0, 0
-			for yy in y * f ..< min(y * f + f, rows) do for xx in x * f ..< min(x * f + f, p.columns) {
-				ones += int(bits[yy * stride + xx >> 3] >> uint(7 - xx & 7) & 1)
-				area += 1
+		got, err := ccitt.decode_grey_into(data, p, sh, grey, ow, oh)
+		if err != .None || got != sh do return fmt.tprintf("FAIL grey %dx%d: %v after %d rows", ow, oh, err, got)
+		sums := make([]u64, ow * oh)
+		defer delete(sums)
+		hsum := make([]u64, ow)
+		defer delete(hsum)
+		for y in 0 ..< sh {
+			for &h in hsum do h = 0
+			for x in 0 ..< sw do if bits[y * stride + x >> 3] >> uint(7 - x & 7) & 1 != 0 {
+				for j := x * ow / sw; j < ow && j * sw < (x + 1) * ow; j += 1 do hsum[j] += 255 * overlap(x, j, sw, ow)
 			}
-			if want := u8((ones * 510 + area) / (2 * area)); grey[y * w + x] != want do return fmt.tprintf("FAIL grey 1/%d: box (%d, %d) is %d, not %d", f, x, y, grey[y * w + x], want)
+			for k := y * oh / sh; k < oh && k * sh < (y + 1) * oh; k += 1 do for h, j in hsum do sums[k * ow + j] += h * overlap(y, k, sh, oh)
+		}
+		per_area := 1 / f64(sw * sh)
+		for v, i in sums {
+			if want := u8(f64(v) * per_area + 0.5); grey[i] != want do return fmt.tprintf("FAIL grey %dx%d: (%d, %d) is %d, not %d", ow, oh, i % ow, i / ow, grey[i], want)
 		}
 	}
 	return "identical"

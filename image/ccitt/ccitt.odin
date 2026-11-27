@@ -61,85 +61,87 @@ decode_into :: proc(data: []u8, p: Params, out: []u8, allocator := context.alloc
 	return
 }
 
-// The reduction for drawing at a target size: the largest whole factor that
-// keeps the image at least target_width by target_height (rows 0, unknown
-// until decoded: the width alone decides), and the size it then has, each
-// side divided by the factor, rounded up.
-reduce_for :: proc(p: Params, target_width, target_height: int) -> (factor, width, height: int) {
-	// The largest f with ceil(side / f) >= target: (side - 1) / (target - 1),
-	// any f up to the side for a target of 1, and no limit for 0.
-	largest :: proc(side, target: int) -> int {
-		if target <= 1 do return max(side, 1)
-		return max((side - 1) / (target - 1), 1)
-	}
-	factor = largest(p.columns, target_width)
-	if p.rows > 0 do factor = min(factor, largest(p.rows, target_height))
-	return factor, (p.columns + factor - 1) / factor, (p.rows + factor - 1) / factor
-}
-
-// Decodes as decode_into does, but each `factor` by `factor` box of samples
-// becomes one byte: the mean of its 1-bit samples (as decode_into gives
-// them, so after black_is_1) scaled to 255, rounded; the boxes at the right
-// and bottom edges hold what remains. Rows are (columns + factor - 1) /
-// factor bytes; `rows` counts them, a last partial box included, also on an
-// error. Each row is summed from its runs, never as bits.
-decode_grey_into :: proc(data: []u8, p: Params, out: []u8, factor: int, allocator := context.allocator) -> (rows: int, err: Error) {
-	if factor < 1 do return 0, .Invalid
+// Decodes as decode_into does, scaled down to `width` by `height` grey
+// bytes: each the exact area mean of the 1-bit samples under it (after
+// black_is_1, as the rows are), scaled to 255. The image is p.columns
+// samples by `rows`; rows the data does not reach count as white. In units
+// where sample i spans [i * width, (i + 1) * width) and output column j
+// spans [j * columns, (j + 1) * columns) (rows likewise), every weight is a
+// whole number and each output's weights total columns * rows, so the sums
+// are exact; a byte is u8(f64(255 * ones) * (1 / f64(columns * rows)) +
+// 0.5). Each row is summed from its runs, never as bits. `decoded` counts
+// the rows decoded; on an error the rows before it are kept and the image
+// is still written. Larger than the image on either side is .Invalid.
+decode_grey_into :: proc(data: []u8, p: Params, rows: int, out: []u8, width, height: int, allocator := context.allocator) -> (decoded: int, err: Error) {
+	sw, sh, ow, oh := p.columns, rows, width, height
+	if ow < 1 || oh < 1 || ow > sw || oh > sh || len(out) < ow * oh do return 0, .Invalid
 	d := Decoder{}
 	open(&d, data, p, allocator) or_return
 	defer delete(d.changes, allocator)
-	width := (p.columns + factor - 1) / factor
-	black := make([]u32, width, allocator) // black samples in each box so far
-	defer delete(black, allocator)
-	if black == nil do return 0, .Out_Of_Memory
-	in_box, decoded := 0, 0
-	for rows < len(out) / width {
-		if !p.end_of_block && p.rows > 0 && decoded == p.rows do break
+	// A row's black weight in each output column, and the black weight of
+	// the output row it is in and of the next (a row spans at most two).
+	sums := make([]u64, 3 * ow, allocator)
+	defer delete(sums, allocator)
+	if sums == nil do return 0, .Out_Of_Memory
+	row, here, next := sums[:ow], sums[ow:2 * ow], sums[2 * ow:]
+	k := 0 // the output row source row y starts in
+	for decoded < sh {
 		more, rerr := next_row(&d)
 		if rerr != .None do err = rerr
 		if rerr != .None || !more do break
+		y := decoded
 		decoded += 1
-		add_runs(&d, black, factor)
-		in_box += 1
-		if in_box == factor {
-			grey_row(black, out[rows * width:][:width], p, factor, in_box)
-			rows += 1
-			in_box = 0
+		black_weights(&d, row, sw, ow)
+		// Row y spans [y * oh, (y + 1) * oh); output row k ends at (k + 1) * sh.
+		end := (k + 1) * sh
+		into := u64(min((y + 1) * oh, end) - y * oh)
+		spill := u64(max((y + 1) * oh - end, 0))
+		for &b, j in row {
+			here[j] += b * into
+			next[j] += b * spill
+			b = 0
+		}
+		if (y + 1) * oh >= end {
+			grey_row(here, out[k * ow:][:ow], p, sw * sh)
+			k += 1
+			here, next = next, here
 		}
 	}
-	if in_box > 0 && rows < len(out) / width {
-		grey_row(black, out[rows * width:][:width], p, factor, in_box)
-		rows += 1
+	// The rows the data did not reach are white: their black weight is 0.
+	for ; k < oh; k += 1 {
+		grey_row(here, out[k * ow:][:ow], p, sw * sh)
+		here, next = next, here
 	}
 	return
 }
 
-// The reference row's black runs, added to the boxes they cross.
+// The reference row's black runs, as their weights in the output columns
+// they cross: run [a, b) spans [a * ow, b * ow), column j [j * sw, (j + 1) * sw).
 @(private)
-add_runs :: proc(d: ^Decoder, black: []u32, f: int) #no_bounds_check {
-	columns := i32(d.p.columns)
+black_weights :: proc(d: ^Decoder, row: []u64, sw, ow: int) #no_bounds_check {
+	columns := i32(sw)
 	for i := 0; d.ref[i] < columns; i += 2 {
-		a, b := int(d.ref[i]), int(min(d.ref[i + 1], columns))
+		a, b := int(d.ref[i]) * ow, int(min(d.ref[i + 1], columns)) * ow
 		if a >= b do continue
-		j0, j1 := a / f, (b - 1) / f
+		j0, j1 := a / sw, (b - 1) / sw
 		if j0 == j1 {
-			black[j0] += u32(b - a)
+			row[j0] += u64(b - a)
 			continue
 		}
-		black[j0] += u32((j0 + 1) * f - a)
-		for j in j0 + 1 ..< j1 do black[j] += u32(f)
-		black[j1] += u32(b - j1 * f)
+		row[j0] += u64((j0 + 1) * sw - a)
+		for j in j0 + 1 ..< j1 do row[j] += u64(sw)
+		row[j1] += u64(b - j1 * sw)
 	}
 }
 
-// A row of boxes `rows` high to bytes, and the boxes cleared for the next.
+// An output row from its black weights, each of `area`; the weights cleared.
 @(private)
-grey_row :: proc(black: []u32, out: []u8, p: Params, f, rows: int) #no_bounds_check {
-	for &n, j in black {
-		area := u64(min(f, p.columns - j * f) * rows)
-		ones := p.black_is_1 ? u64(n) : area - u64(n)
-		out[j] = u8((ones * 510 + area) / (2 * area))
-		n = 0
+grey_row :: proc(black: []u64, out: []u8, p: Params, area: int) #no_bounds_check {
+	per_area := 1 / f64(area)
+	for &b, j in black {
+		ones := p.black_is_1 ? b : u64(area) - b
+		out[j] = u8(f64(255 * ones) * per_area + 0.5)
+		b = 0
 	}
 }
 

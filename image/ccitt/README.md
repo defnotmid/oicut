@@ -20,20 +20,21 @@ data: EOFB in Group 4, RTC in Group 3, or the data itself, or, without
 `end_of_block`, at `rows`. It also stops when `out` is full, so a picture's
 height bounds it.
 
-## Reduced, in grey
+## Scaled down, in grey
 
-For an image drawn smaller than it is, `decode_grey_into` makes each
-`factor` by `factor` box of samples one byte: the mean of its 1-bit samples
-(after `black_is_1`, as the rows are) scaled to 0 to 255, rounded. The boxes
-at the right and bottom edges hold what remains of them. Each row is summed
-from its runs, never as bits. `reduce_for` picks the largest factor that
-keeps the image at least a target size; with `rows` 0 the width alone
-decides.
+For an image drawn smaller than it is, `decode_grey_into` decodes it
+straight to the drawn size in grey bytes. Each byte is the exact area mean
+of the 1-bit samples under it (after `black_is_1`, as the rows are), scaled
+to 255: the box filter a renderer would run on the full rows, without them.
+In units where sample i spans `[i * width, (i + 1) * width)` and output
+column j spans `[j * columns, (j + 1) * columns)`, and rows likewise, every
+weight is a whole number. So the sums are exact, and a byte is
+`u8(f64(255 * ones) * (1 / f64(columns * rows)) + 0.5)`. Each row is summed
+from its black runs, never as bits. Rows the data does not reach are white.
 
 ```odin
-factor, w, h := ccitt.reduce_for(p, 300, 200)
-grey := make([]u8, w * h)
-rows, err := ccitt.decode_grey_into(data, p, grey, factor)
+grey := make([]u8, w * h)                           // at most columns by rows
+decoded, err := ccitt.decode_grey_into(data, p, rows, grey, w, h) // rows: the image's height
 ```
 
 ## The parameters, as Ghostscript reads them
@@ -90,10 +91,14 @@ then become the next row's reference.
   `EndOfBlock`, loses a row.
 - **libtiff:** TIFF Group 4, and Group 3 one- and two-dimensional with and
   without fill bits: 40 strips, each decoded as libtiff decodes it.
-- **Fuzz:** every stream cut short and with bits flipped, under
+- **Grey:** every one of the 424 streams at five sizes, from whole down to
+  one byte, against an area-mean box filter of its rows (each sample's
+  overlap with each output pixel, as odpdf filters them).
+- **Fuzz:** every stream cut short and with bits flipped, in bits and grey, under
   AddressSanitizer.
 
 `odin test image/ccitt` decodes an embedded Group 4 stream and a mixed
 Group 3 stream (EOLs, alignment, RTC) to their picture. It also refuses a
 flood of zero-length runs, which would add more changes than a row has
-columns.
+columns, and checks grey decoding at nine sizes against a direct sum over
+every sample.

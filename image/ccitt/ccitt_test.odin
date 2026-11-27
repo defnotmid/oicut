@@ -129,43 +129,42 @@ code_tables :: proc(t: ^testing.T) {
 	testing.expect(t, modes == MODES, "MODES differs from the mode codes")
 }
 
-// Grey decoding at every factor is the mean of each box of the 1-bit rows,
-// with 0 or 1 as black; and reduce_for picks the largest factor that keeps
-// a target.
+// Grey decoding is the exact area mean of the 1-bit rows, as a direct sum
+// over every sample's overlap with every output pixel gives it, rounded as
+// u8(f64(255 * ones) / area + 0.5) with the reciprocal; rows past the data
+// are white; larger than the image is refused.
 @(test)
 decodes_grey :: proc(t: ^testing.T) {
+	sizes := [?][3]int{{13, 50, 50}, {5, 7, 50}, {1, 1, 50}, {12, 49, 50}, {7, 20, 50}, {13, 1, 50}, {1, 50, 50}, {6, 25, 50}, {4, 9, 60}}
 	for black_is_1 in ([2]bool{false, true}) {
 		p := DEFAULT_PARAMS
 		p.k, p.columns, p.black_is_1 = -1, 13, black_is_1
-		bits: [50 * 2]u8
+		bits: [60 * 2]u8
+		for &b in bits do b = black_is_1 ? 0x00 : 0xFF // white, past the data
 		n, err := decode_into(G4[:], p, bits[:])
 		testing.expect(t, err == .None && n == 50)
-		for f in 1 ..= 7 {
-			w, h := (13 + f - 1) / f, (50 + f - 1) / f
-			grey: [13 * 50]u8
-			rows, gerr := decode_grey_into(G4[:], p, grey[:], f)
+		for s in sizes {
+			ow, oh, sh := s[0], s[1], s[2]
+			grey: [13 * 60]u8
+			rows, gerr := decode_grey_into(G4[:], p, sh, grey[:], ow, oh)
 			testing.expect_value(t, gerr, Error.None)
-			testing.expect_value(t, rows, h)
-			for y in 0 ..< h do for x in 0 ..< w {
-				ones, area := 0, 0
-				for yy in y * f ..< min(y * f + f, 50) do for xx in x * f ..< min(x * f + f, 13) {
-					ones += int(bits[yy * 2 + xx >> 3] >> uint(7 - xx & 7) & 1)
-					area += 1
+			testing.expect_value(t, rows, 50)
+			overlap :: proc(i, j, n, o: int) -> int {return max(0, min((i + 1) * o, (j + 1) * n) - max(i * o, j * n))}
+			for k in 0 ..< oh do for j in 0 ..< ow {
+				sum := 0
+				for y in 0 ..< sh do for x in 0 ..< 13 {
+					v := int(bits[y * 2 + x >> 3] >> uint(7 - x & 7) & 1) * 255
+					sum += v * overlap(x, j, 13, ow) * overlap(y, k, sh, oh)
 				}
-				want := u8((ones * 510 + area) / (2 * area))
-				if grey[y * w + x] != want {
-					testing.expectf(t, false, "factor %d, black_is_1 %v: box (%d, %d) is %d, not %d", f, black_is_1, x, y, grey[y * w + x], want)
+				want := u8(f64(sum) * (1 / f64(13 * sh)) + 0.5)
+				if grey[k * ow + j] != want {
+					testing.expectf(t, false, "%dx%d of 13x%d, black_is_1 %v: (%d, %d) is %d, not %d", ow, oh, sh, black_is_1, j, k, grey[k * ow + j], want)
 					return
 				}
 			}
 		}
+		grey: [14 * 51]u8
+		_, gerr := decode_grey_into(G4[:], p, 50, grey[:], 14, 50)
+		testing.expect_value(t, gerr, Error.Invalid)
 	}
-	p := DEFAULT_PARAMS
-	p.columns, p.rows = 1000, 300
-	f, w, h := reduce_for(p, 300, 0)
-	testing.expect(t, f == 3 && w == 334 && h == 100, "1000 across to at least 300: a third")
-	f, w, h = reduce_for(p, 300, 150)
-	testing.expect(t, f == 2 && w == 500 && h == 150, "and 300 down to at least 150: a half")
-	f, _, _ = reduce_for(p, 2000, 0)
-	testing.expect_value(t, f, 1)
 }
