@@ -166,4 +166,6 @@ notices are in `demo/LICENSES/`. Its larger inputs are not committed.
 
 - The codec packages use only this repository's code and Odin's `core`/`base` libraries.
 - `media/vulkan` loads the system Vulkan loader at runtime through Odin's `vendor:vulkan` bindings.
-- The viewer uses `vendor:sdl3`.
+- The viewer runs on [oplat](https://github.com/defnotmid/oplat) (MIT), and draws its text from
+  the font atlas in Odin's `vendor:microui` (MIT). Its shaders (`viewer/shaders`) are
+  compiled by [oksl](https://github.com/defnotmid/oksl) at a pinned tag; the outputs are committed.

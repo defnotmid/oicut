@@ -53,7 +53,7 @@ Putting them together:
 - `media/audiotoolbox`: the macOS AudioToolbox system provider, AAC-LC, HE-AAC and HE-AAC v2 decoding and AAC-LC encoding ([README](media/audiotoolbox/README.md)).
 - `audio`: any file's first audio track (AAC, PCM, FLAC, MP3, Opus, ALAC, Vorbis in MP4, Matroska, WAV, FLAC, MP3 or Ogg) as interleaved `f32` in WAVE channel order, with seeking; `decode` for a file in memory ([README](audio/README.md)).
 - `video`: RGBA or planar frames and `f32` PCM from and to movie files (its audio through `audio`), with frame-accurate seeking; writes MP4/M4A (H.264, H.265, HEVC with alpha, AV1, AAC-LC) and WebM (VP9, with alpha; Opus) ([README](video/README.md)).
-- `viewer`: an SDL3 player for all of the above.
+- `viewer`: a player for all of the above, on [oplat](https://github.com/defnotmid/oplat).
 
 Each layer imports only the ones below it: `common`, then the codecs and
 containers, then `audio` (the audio decoders behind one dispatch), then
@@ -92,7 +92,9 @@ Requirements:
 - For hardware video, a Vulkan driver with Vulkan Video (loaded at runtime;
   without one the native codecs are used) or macOS VideoToolbox. Without
   `-define:OICUT_PATENTED=true`, H.264 and H.265 have only these.
-- The viewer uses `vendor:sdl3`: `odin build viewer -o:speed && ./viewer.bin FILE`.
+- The viewer runs on [oplat](https://github.com/defnotmid/oplat) v0.1.7 (its window, GPU and
+  audio packages), checked out beside oicut:
+  `odin build viewer -collection:deps=.. -o:speed && ./viewer.bin FILE`.
 
 Unit tests run with `odin test`, for example `odin test video/vp9/encoder`.
 The `tests/` scripts compare oicut with reference decoders and encoders

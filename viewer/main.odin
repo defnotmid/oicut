@@ -2,7 +2,10 @@
 // AAC, FLAC, PCM), WebM/MKV (VP9 with alpha, H.264, H.265, AAC, FLAC, PCM),
 // WAV, FLAC, MP3, Ogg Opus, raw Annex-B H.264/H.265 streams and ADTS AAC. Alpha shows over a checkerboard; audio plays with a visualizer.
 //
-//   odin build viewer -o:speed && ./viewer.bin [--native] [--fps N] FILE
+//   odin build viewer -collection:deps=.. -o:speed && ./viewer.bin [--native] [--fps N] FILE
+//
+// It runs on oplat (window/, gpu/ and audio/), from the directory beside
+// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.7.
 //
 // Space pause, Left/Right seek 5 s (step a frame when paused), Home restart,
 // Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit.
@@ -16,7 +19,8 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:time"
-import sdl "vendor:sdl3"
+import "deps:oplat/audio"
+import win "deps:oplat/window"
 
 DEFAULT_PATH :: "third_party/openh264/res/BA_MW_D.264"
 SEEK_SECONDS :: 5
@@ -43,9 +47,9 @@ Player :: struct {
 	audio:      Audio,
 	visualizer: ^Visualizer,
 	clock:      Clock,
-	renderer:   ^sdl.Renderer,
-	texture:    ^sdl.Texture,
+	screen:     Screen,
 	frame:      Frame, // on screen
+	upload:     bool, // frame is not yet in the video texture
 	have_frame: bool,
 	video_done: bool,
 	decode_ms:  f64,
@@ -87,82 +91,78 @@ main :: proc() {
 	}
 	defer source_close(s)
 
-	if !sdl.Init({.VIDEO, .AUDIO}) {fmt.eprintln("SDL:", sdl.GetError()); os.exit(1)}
-	defer sdl.Quit()
 	win_w, win_h: i32 = 960, 540
 	if s.has_video {
 		scale := min(1.0, 1500 / f64(s.width), 850 / f64(s.height))
 		win_w, win_h = max(i32(f64(s.width) * scale), 320), max(i32(f64(s.height) * scale), 180)
 	}
 	name := path[strings.last_index_byte(path, '/') + 1:]
-	window := sdl.CreateWindow(fmt.ctprintf("oicut viewer: %s", name), win_w, win_h, {.RESIZABLE, .HIGH_PIXEL_DENSITY})
-	if window == nil {fmt.eprintln("SDL:", sdl.GetError()); os.exit(1)}
-	defer sdl.DestroyWindow(window)
-	p.renderer = sdl.CreateRenderer(window, nil)
-	defer sdl.DestroyRenderer(p.renderer)
-	sdl.SetRenderVSync(p.renderer, 1)
-	if s.has_video {
-		p.texture = sdl.CreateTexture(p.renderer, .RGBA32, .STREAMING, i32(s.width), i32(s.height))
-		sdl.SetTextureBlendMode(p.texture, sdl.BLENDMODE_BLEND_PREMULTIPLIED)
-		sdl.SetTextureScaleMode(p.texture, .LINEAR)
+	window, werr := win.open({title = fmt.tprintf("oicut viewer: %s", name), app_id = "oicut.viewer", width = win_w, height = win_h, flags = {.Resizable}})
+	if werr != .None {fmt.eprintln("viewer: window:", werr); os.exit(1)}
+	defer win.shutdown()
+	sc := &p.screen
+	handles := win.native_handle(window)
+	if step, err := screen_init(sc, handles.display, handles.surface, s.has_video ? s.width : 0, s.height); err != .None {
+		fmt.eprintfln("viewer: gpu %s: %v %s", step, err, sc.device.missing)
+		os.exit(1)
 	}
-	defer if p.texture != nil do sdl.DestroyTexture(p.texture)
+	defer screen_destroy(sc)
 
 	if s.has_audio {
-		if audio_open(&p.audio, s.sample_rate, s.channels) {
-			audio_set_paused(&p.audio, false) // device streams open paused
+		if err := audio_open(&p.audio, s.sample_rate, s.channels); err == .None {
 			p.visualizer = new(Visualizer)
 			visualizer_init(p.visualizer, s.sample_rate)
 		} else {
-			fmt.eprintln("viewer: no audio device:", sdl.GetError())
+			fmt.eprintln("viewer: no audio device:", err)
 		}
 	}
-	defer if p.visualizer != nil {visualizer_destroy(p.visualizer); free(p.visualizer)}
+	defer if p.visualizer != nil do free(p.visualizer)
+	defer audio.shutdown()
 	defer audio_close(&p.audio)
 
 	show_visualizer, show_info := true, true
-	fullscreen := false
 	clock_set(&p.clock, 0)
 	last := time.tick_now()
+	events: [64]win.Event
 	running := true
 	for running {
-		event: sdl.Event
-		for sdl.PollEvent(&event) {
-			#partial switch event.type {
-			case .QUIT:
+		// Each frame starts once at most one before it waits to be shown. A
+		// hidden window shows none: give up after two refreshes.
+		screen_wait(sc, 2 / f64(max(win.refresh_hz(window), 30)))
+		for &ev in win.poll(events[:]) {
+			#partial switch ev.kind {
+			case .Close:
 				running = false
-			case .KEY_DOWN:
+			case .Key_Down:
 				t := clock_now(&p.clock)
 				step := 1 / max(s.fps, 1)
-				switch event.key.key {
-				case sdl.K_ESCAPE, sdl.K_Q:
+				#partial switch ev.key {
+				case .Escape, .Q:
 					running = false
-				case sdl.K_SPACE:
+				case .Space:
 					set_paused(&p, !p.clock.paused)
-				case sdl.K_HOME:
+				case .Home:
 					seek(&p, 0)
-				case sdl.K_LEFT:
+				case .Left:
 					seek(&p, p.clock.paused && s.has_video ? p.frame.time - step : t - SEEK_SECONDS)
-				case sdl.K_RIGHT:
+				case .Right:
 					if p.clock.paused && s.has_video {
 						step_frame(&p)
 					} else {
 						seek(&p, t + SEEK_SECONDS)
 					}
-				case sdl.K_UP:
+				case .Up:
 					audio_set_gain(&p.audio, p.audio.gain + 0.1)
-				case sdl.K_DOWN:
+				case .Down:
 					audio_set_gain(&p.audio, p.audio.gain - 0.1)
-				case sdl.K_M:
+				case .M:
 					p.audio.muted = !p.audio.muted
-					audio_set_gain(&p.audio, p.audio.gain)
-				case sdl.K_V:
+				case .V:
 					show_visualizer = !show_visualizer
-				case sdl.K_I:
+				case .I:
 					show_info = !show_info
-				case sdl.K_F:
-					fullscreen = !fullscreen
-					sdl.SetWindowFullscreen(window, fullscreen)
+				case .F:
+					win.set_fullscreen(window, !win.is_fullscreen(window))
 				}
 			}
 		}
@@ -171,24 +171,24 @@ main :: proc() {
 		last = now
 
 		advance(&p)
+		if p.visualizer != nil do visualizer_update(p.visualizer, &p.audio, p.clock.paused ? 0 : dt)
 
-		w, h: i32
-		sdl.GetWindowSizeInPixels(window, &w, &h)
-		fw, fh := f32(w), f32(h)
-		sdl.SetRenderDrawBlendMode(p.renderer, sdl.BLENDMODE_BLEND)
-		if s.has_video {
-			draw_video(&p, fw, fh)
-		} else {
-			sdl.SetRenderDrawColor(p.renderer, 0, 0, 0, 255)
-			sdl.RenderClear(p.renderer)
+		pw, ph := win.pixel_size(window)
+		grey := f32(120) / 255
+		if screen_begin(sc, pw, ph, s.alpha ? {grey, grey, grey, 1} : {0, 0, 0, 1}) {
+			if p.upload {
+				screen_upload_video(sc, p.frame.rgba)
+				p.upload = false
+			}
+			w, h := sc.width, sc.height
+			if s.has_video do draw_video(&p, w, h)
+			if p.visualizer != nil {
+				if !s.has_video do visualizer_draw_full(p.visualizer, sc, w, h)
+				else if show_visualizer do visualizer_draw_panel(p.visualizer, sc, w, h)
+			}
+			if show_info do draw_info(&p, name, h)
 		}
-		if p.visualizer != nil {
-			visualizer_update(p.visualizer, &p.audio, p.clock.paused ? 0 : dt)
-			if !s.has_video do visualizer_draw_full(p.visualizer, p.renderer, fw, fh)
-			else if show_visualizer do visualizer_draw_panel(p.visualizer, p.renderer, fw, fh)
-		}
-		if show_info do draw_info(&p, name, fh)
-		sdl.RenderPresent(p.renderer)
+		screen_end(sc)
 		free_all(context.temp_allocator)
 	}
 }
@@ -237,8 +237,7 @@ step_frame :: proc(p: ^Player) {
 }
 
 show :: proc(p: ^Player, f: Frame) {
-	p.frame, p.have_frame = f, true
-	sdl.UpdateTexture(p.texture, nil, raw_data(f.rgba), i32(f.width * 4))
+	p.frame, p.have_frame, p.upload = f, true, true
 }
 
 // Feeds audio, follows its clock, and brings video up to the playback time;
@@ -247,7 +246,7 @@ advance :: proc(p: ^Player) {
 	s := &p.source
 	if p.clock.paused do return
 	audio_pump(&p.audio, s)
-	if p.audio.stream != nil && !p.audio.ended && p.audio.fed > 0 {
+	if p.audio.stream != 0 && !p.audio.ended && p.audio.fed > 0 {
 		// The audio device is the master: nudge the wall clock towards it.
 		d := audio_time(&p.audio) - clock_now(&p.clock)
 		if abs(d) > 0.2 do clock_set(&p.clock, audio_time(&p.audio))
@@ -270,69 +269,59 @@ advance :: proc(p: ^Player) {
 			decoded += 1
 			if decoded == 4 do break // behind: show what we have
 		}
-		if decoded > 0 do sdl.UpdateTexture(p.texture, nil, raw_data(p.frame.rgba), i32(p.frame.width * 4))
+		if decoded > 0 do p.upload = true
 	}
 	video_over := !s.has_video || p.video_done
 	audio_over := audio_drained(&p.audio)
 	if video_over && audio_over {
-		if !s.has_video && t < s.duration && p.audio.stream == nil do return
+		if !s.has_video && t < s.duration && p.audio.stream == 0 do return
 		seek(p, 0)
 	}
 }
 
+// The video frame fitted to the window; a checkerboard shows through
+// transparent pixels.
 draw_video :: proc(p: ^Player, w, h: f32) {
 	s := &p.source
-	// A checkerboard shows through transparent pixels.
+	sc := &p.screen
 	if s.alpha {
 		cell :: 24
-		rects := make([dynamic]sdl.FRect, 0, 512, context.temp_allocator)
-		sdl.SetRenderDrawColor(p.renderer, 120, 120, 120, 255)
-		sdl.RenderClear(p.renderer)
+		light := f32(200) / 255
 		for y: f32 = 0; y < h; y += cell do for x: f32 = 0; x < w; x += cell {
-			if (int(x / cell) + int(y / cell)) & 1 == 0 do append(&rects, sdl.FRect{x, y, cell, cell})
+			if (int(x / cell) + int(y / cell)) & 1 == 0 do fill(sc, x, y, cell, cell, {light, light, light, 1})
 		}
-		sdl.SetRenderDrawColor(p.renderer, 200, 200, 200, 255)
-		sdl.RenderFillRects(p.renderer, raw_data(rects), i32(len(rects)))
-	} else {
-		sdl.SetRenderDrawColor(p.renderer, 0, 0, 0, 255)
-		sdl.RenderClear(p.renderer)
 	}
 	if !p.have_frame do return
 	k := min(w / f32(s.width), h / f32(s.height))
-	dst := sdl.FRect{(w - f32(s.width) * k) / 2, (h - f32(s.height) * k) / 2, f32(s.width) * k, f32(s.height) * k}
-	sdl.RenderTexture(p.renderer, p.texture, nil, &dst)
+	video_quad(sc, (w - f32(s.width) * k) / 2, (h - f32(s.height) * k) / 2, f32(s.width) * k, f32(s.height) * k)
 }
 
 draw_info :: proc(p: ^Player, name: string, h: f32) {
 	s := &p.source
+	sc := &p.screen
 	scale := max(1, f32(int(h / 600 + 0.5)))
-	sdl.SetRenderScale(p.renderer, scale, scale)
-	defer sdl.SetRenderScale(p.renderer, 1, 1)
 	t := p.have_frame && !s.has_audio ? p.frame.time : clock_now(&p.clock)
-	lines := make([dynamic]cstring, 0, 6, context.temp_allocator)
-	append(&lines, fmt.ctprintf("%s", name))
-	if s.label != "" do append(&lines, fmt.ctprintf("%s", s.label))
+	rows := make([dynamic]string, 0, 6, context.temp_allocator)
+	append(&rows, name)
+	if s.label != "" do append(&rows, s.label)
 	if s.audio_label != "" {
 		volume := p.audio.muted ? "muted" : fmt.tprintf("volume %d%%", int(p.audio.gain * 100 + 0.5))
-		append(&lines, fmt.ctprintf("%s  %s", s.audio_label, volume))
+		append(&rows, fmt.tprintf("%s  %s", s.audio_label, volume))
 	}
 	position := fmt.tprintf("%s / %s", clock_text(t), clock_text(s.duration))
 	if s.has_video {
 		count := s.frame_count > 0 ? fmt.tprintf("%d", s.frame_count) : "?"
-		append(&lines, fmt.ctprintf("%s  frame %d/%s  decode %.1f ms%s", position, p.frame.index + 1, count, p.decode_ms, p.clock.paused ? "  [paused]" : ""))
+		append(&rows, fmt.tprintf("%s  frame %d/%s  decode %.1f ms%s", position, p.frame.index + 1, count, p.decode_ms, p.clock.paused ? "  [paused]" : ""))
 	} else {
-		append(&lines, fmt.ctprintf("%s%s", position, p.clock.paused ? "  [paused]" : ""))
+		append(&rows, fmt.tprintf("%s%s", position, p.clock.paused ? "  [paused]" : ""))
 	}
-	append(&lines, "space pause  <- -> seek  home  up/down volume  m mute  v visualizer  i info  f fullscreen  q quit")
+	append(&rows, "space pause  <- -> seek  home  up/down volume  m mute  v visualizer  i info  f fullscreen  q quit")
 	box_w: f32
-	for l in lines do box_w = max(box_w, f32(len(l)) * sdl.DEBUG_TEXT_FONT_CHARACTER_SIZE)
-	sdl.SetRenderDrawColor(p.renderer, 0, 0, 0, 140)
-	box := sdl.FRect{4, 4, box_w + 12, f32(len(lines)) * 11 + 8}
-	sdl.RenderFillRect(p.renderer, &box)
-	for l, i in lines {
-		y := 10 + f32(i) * 11
-		sdl.SetRenderDrawColor(p.renderer, i == len(lines) - 1 ? 170 : 255, i == len(lines) - 1 ? 170 : 255, i == len(lines) - 1 ? 170 : 255, 255)
-		sdl.RenderDebugText(p.renderer, 10, y, l)
+	for r in rows do box_w = max(box_w, text_width(r, scale))
+	fill(sc, 4 * scale, 4 * scale, box_w + 12 * scale, (f32(len(rows)) * LINE_HEIGHT + 8) * scale, {0, 0, 0, f32(140) / 255})
+	for r, i in rows {
+		c := i == len(rows) - 1 ? f32(170) / 255 : 1
+		text(sc, 10 * scale, (8 + f32(i) * LINE_HEIGHT) * scale, r, scale, {c, c, c, 1})
 	}
 }
 

@@ -1,45 +1,50 @@
 package viewer
 
 import "core:math"
-import sdl "vendor:sdl3"
+import "deps:oplat/audio"
 
-// Audio playback through an SDL audio stream, plus the visualizer that draws
-// what is playing right now: a log-frequency spectrum, an oscilloscope and
-// level meters.
+// Audio playback through an oplat audio stream, plus the visualizer that
+// draws what is playing right now: a log-frequency spectrum, an oscilloscope
+// and level meters.
 
-RING :: 1 << 15 // frames of fed audio kept for the visualizer
+RING :: 1 << 15 // frames of read audio kept for the visualizer
 FFT_N :: 2048
 BANDS :: 64
 SCOPE :: 512
-QUEUE_SECONDS :: 0.25
+LINE_WIDTH :: 1.5 // pixels: a pixel-wide quad drops pixels on its diagonals
+QUEUE_MS :: 250 // the stream's buffer, which is the only queue
 CHUNK :: 2048 // frames per read
 
 Audio :: struct {
-	stream:          ^sdl.AudioStream,
-	rate, channels:  int,
-	base:            f64, // seconds of the first frame fed since the last reset
-	fed:             i64, // frames fed since the reset
-	ended:           bool,
-	muted:           bool,
-	gain:            f32,
-	chunk:           []f32,
-	// Fed audio as left/right, indexed by frame number since the reset.
-	left, right:     []f32,
+	stream:         audio.Stream,
+	rate, channels: int,
+	base:           f64, // seconds of the first frame read since the last reset
+	read:           i64, // frames read from the source since the reset
+	fed:            i64, // of them, frames the stream has taken
+	ended:          bool,
+	muted:          bool,
+	gain:           f32,
+	// The last read, gain applied, of which chunk[sent:][:pending] frames
+	// are still to go: the stream takes what fits in its buffer.
+	chunk:          []f32,
+	sent, pending:  int,
+	// Read audio as left/right, indexed by frame number since the reset.
+	left, right:    []f32,
 }
 
-audio_open :: proc(a: ^Audio, rate, channels: int) -> bool {
-	spec := sdl.AudioSpec{format = .F32, channels = i32(channels), freq = i32(rate)}
-	a.stream = sdl.OpenAudioDeviceStream(sdl.AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nil, nil)
-	if a.stream == nil do return false
+audio_open :: proc(a: ^Audio, rate, channels: int) -> audio.Error {
+	err: audio.Error
+	a.stream, err = audio.open({sample_rate = u32(rate), channels = u32(channels), buffer_ms = QUEUE_MS})
+	if err != .None do return err
 	a.rate, a.channels, a.gain = rate, channels, 1
 	a.chunk = make([]f32, CHUNK * channels)
 	a.left = make([]f32, RING)
 	a.right = make([]f32, RING)
-	return true
+	return .None
 }
 
 audio_close :: proc(a: ^Audio) {
-	if a.stream != nil do sdl.DestroyAudioStream(a.stream)
+	if a.stream != 0 do audio.close(a.stream)
 	delete(a.chunk)
 	delete(a.left)
 	delete(a.right)
@@ -48,31 +53,27 @@ audio_close :: proc(a: ^Audio) {
 
 // Drops queued audio; playback continues from `seconds` with the next pump.
 audio_reset :: proc(a: ^Audio, seconds: f64) {
-	if a.stream == nil do return
-	sdl.ClearAudioStream(a.stream)
-	a.base, a.fed, a.ended = seconds, 0, false
+	if a.stream == 0 do return
+	audio.clear(a.stream)
+	a.base, a.read, a.fed, a.ended = seconds, 0, 0, false
+	a.sent, a.pending = 0, 0
 	for &x in a.left do x = 0
 	for &x in a.right do x = 0
 }
 
 audio_set_paused :: proc(a: ^Audio, paused: bool) {
-	if a.stream == nil do return
-	if paused do sdl.PauseAudioStreamDevice(a.stream)
-	else do sdl.ResumeAudioStreamDevice(a.stream)
+	if a.stream != 0 do audio.set_paused(a.stream, paused)
 }
 
+// The stream has no gain of its own: it applies to audio read from now on,
+// so a change is heard once the buffer before it (QUEUE_MS) has played.
 audio_set_gain :: proc(a: ^Audio, gain: f32) {
 	a.gain = clamp(gain, 0, 2)
-	if a.stream != nil do sdl.SetAudioStreamGain(a.stream, a.muted ? 0 : a.gain)
 }
 
-audio_queued :: proc(a: ^Audio) -> i64 {
-	return i64(sdl.GetAudioStreamQueued(a.stream)) / i64(4 * a.channels)
-}
-
-// Frames the device has taken since the reset.
+// Frames the device has played since the reset.
 audio_played :: proc(a: ^Audio) -> i64 {
-	return a.stream == nil ? 0 : max(a.fed - audio_queued(a), 0)
+	return a.stream == 0 ? 0 : max(a.fed - i64(audio.queued_frames(a.stream)), 0)
 }
 
 audio_time :: proc(a: ^Audio) -> f64 {
@@ -80,36 +81,49 @@ audio_time :: proc(a: ^Audio) -> f64 {
 }
 
 audio_drained :: proc(a: ^Audio) -> bool {
-	return a.stream == nil || (a.ended && audio_queued(a) == 0)
+	return a.stream == 0 || (a.ended && a.pending == 0 && audio.queued_frames(a.stream) == 0)
 }
 
-// Keeps about QUEUE_SECONDS queued.
+// Fills the stream's buffer.
 audio_pump :: proc(a: ^Audio, s: ^Source) {
-	if a.stream == nil do return
-	target := i64(QUEUE_SECONDS * f64(a.rate))
-	for !a.ended && audio_queued(a) < target {
-		n := source_read_audio(s, a.chunk)
-		if n == 0 {
-			a.ended = true
-			sdl.FlushAudioStream(a.stream)
-			break
-		}
-		sdl.PutAudioStreamData(a.stream, raw_data(a.chunk), i32(n * a.channels * 4))
-		ch := a.channels
-		for i in 0 ..< n {
-			frame := a.chunk[i * ch:][:ch]
-			at := (a.fed + i64(i)) & (RING - 1)
-			if ch == 1 {
-				a.left[at], a.right[at] = frame[0], frame[0]
-				continue
+	if a.stream == 0 do return
+	ch := a.channels
+	for {
+		if a.pending == 0 {
+			if a.ended do return
+			n := source_read_audio(s, a.chunk)
+			if n == 0 {
+				a.ended = true
+				return
 			}
-			// Even channels to the left, odd to the right.
-			l, r: f32
-			for k := 0; k < ch; k += 2 do l += frame[k]
-			for k := 1; k < ch; k += 2 do r += frame[k]
-			a.left[at], a.right[at] = l / f32((ch + 1) / 2), r / f32(ch / 2)
+			for i in 0 ..< n {
+				frame := a.chunk[i * ch:][:ch]
+				at := (a.read + i64(i)) & (RING - 1)
+				if ch == 1 {
+					a.left[at], a.right[at] = frame[0], frame[0]
+					continue
+				}
+				// Even channels to the left, odd to the right.
+				l, r: f32
+				for k := 0; k < ch; k += 2 do l += frame[k]
+				for k := 1; k < ch; k += 2 do r += frame[k]
+				a.left[at], a.right[at] = l / f32((ch + 1) / 2), r / f32(ch / 2)
+			}
+			gain := a.muted ? 0 : a.gain
+			if gain != 1 do for &x in a.chunk[:n * ch] do x *= gain
+			a.read += i64(n)
+			a.sent, a.pending = 0, n
 		}
-		a.fed += i64(n)
+		taken, err := audio.push(a.stream, a.chunk[a.sent * ch:][:a.pending * ch])
+		if err != .None {
+			// The device went away: play on without sound.
+			a.ended, a.pending = true, 0
+			return
+		}
+		a.fed += i64(taken)
+		a.sent += taken
+		a.pending -= taken
+		if a.pending > 0 do return // the buffer is full
 	}
 }
 
@@ -126,9 +140,7 @@ Visualizer :: struct {
 	meter, meter_peak:          [2]f32, // 0..1 RMS and held peak
 	bass:                       f32,
 	hue:                        f32, // slowly turning colour offset
-	vertices:                   [dynamic]sdl.Vertex,
-	indices:                    [dynamic]i32,
-	points:                     [dynamic]sdl.FPoint,
+	points:                     [SCOPE + 1][2]f32, // the oscilloscope's line
 }
 
 visualizer_init :: proc(v: ^Visualizer, rate: int) {
@@ -153,12 +165,6 @@ visualizer_init :: proc(v: ^Visualizer, rate: int) {
 		lo := max(1, int(f0 / bin_hz))
 		v.band_lo[b], v.band_hi[b] = lo, max(lo + 1, int(f1 / bin_hz))
 	}
-}
-
-visualizer_destroy :: proc(v: ^Visualizer) {
-	delete(v.vertices)
-	delete(v.indices)
-	delete(v.points)
 }
 
 @(private = "file")
@@ -194,9 +200,9 @@ to_unit :: proc(amplitude: f32, floor_db: f32) -> f32 {
 // Analyses the audio the device is playing now. dt is the frame time.
 visualizer_update :: proc(v: ^Visualizer, a: ^Audio, dt: f32) {
 	end := audio_played(a)
-	oldest := a.fed - RING
+	oldest := a.read - RING
 	sample :: proc(a: ^Audio, at, oldest: i64) -> (l, r: f32) {
-		if at < 0 || at < oldest || at >= a.fed do return 0, 0
+		if at < 0 || at < oldest || at >= a.read do return 0, 0
 		k := at & (RING - 1)
 		return a.left[k], a.right[k]
 	}
@@ -244,7 +250,7 @@ visualizer_update :: proc(v: ^Visualizer, a: ^Audio, dt: f32) {
 }
 
 @(private = "file")
-hsv :: proc(h, s, v, alpha: f32) -> sdl.FColor {
+hsv :: proc(h, s, v, alpha: f32) -> Color {
 	h6 := (h - math.floor(h)) * 6
 	c := v * s
 	x := c * (1 - abs(math.mod(h6, 2) - 1))
@@ -261,58 +267,38 @@ hsv :: proc(h, s, v, alpha: f32) -> sdl.FColor {
 	return {rgb[0] + m, rgb[1] + m, rgb[2] + m, alpha}
 }
 
-// A quad with one colour on its first edge (p0, p1) and another on (p3, p2).
 @(private = "file")
-quad :: proc(v: ^Visualizer, p0, p1, p2, p3: sdl.FPoint, c0, c1: sdl.FColor) {
-	base := i32(len(v.vertices))
-	append(&v.vertices, sdl.Vertex{p0, c0, {}}, sdl.Vertex{p1, c0, {}}, sdl.Vertex{p2, c1, {}}, sdl.Vertex{p3, c1, {}})
-	append(&v.indices, base, base + 1, base + 2, base, base + 2, base + 3)
-}
-
-@(private = "file")
-rect :: proc(v: ^Visualizer, x, y, w, h: f32, bottom, top: sdl.FColor) {
-	quad(v, {x, y + h}, {x + w, y + h}, {x + w, y}, {x, y}, bottom, top)
-}
-
-@(private = "file")
-flush :: proc(v: ^Visualizer, renderer: ^sdl.Renderer) {
-	if len(v.indices) > 0 do sdl.RenderGeometry(renderer, nil, raw_data(v.vertices), i32(len(v.vertices)), raw_data(v.indices), i32(len(v.indices)))
-	clear(&v.vertices)
-	clear(&v.indices)
-}
-
-@(private = "file")
-band_color :: proc(v: ^Visualizer, b: int, brightness, alpha: f32) -> sdl.FColor {
+band_color :: proc(v: ^Visualizer, b: int, brightness, alpha: f32) -> Color {
 	return hsv(v.hue + 0.55 + 0.5 * f32(b) / BANDS, 0.85, brightness, alpha)
 }
 
 // Level meters: green to yellow to red, with a held peak tick.
 @(private = "file")
-meters :: proc(v: ^Visualizer, x, y, w, h: f32) {
+meters :: proc(v: ^Visualizer, sc: ^Screen, x, y, w, h: f32) {
 	stops := [4]f32{0, 0.6, 0.85, 1}
-	colors := [4]sdl.FColor{{0.1, 0.85, 0.3, 0.95}, {0.6, 0.95, 0.2, 0.95}, {1, 0.85, 0.1, 0.95}, {1, 0.15, 0.1, 0.95}}
+	colors := [4]Color{{0.1, 0.85, 0.3, 0.95}, {0.6, 0.95, 0.2, 0.95}, {1, 0.85, 0.1, 0.95}, {1, 0.15, 0.1, 0.95}}
 	bar := (w - 4) / 2
 	for c in 0 ..< 2 {
 		bx := x + f32(c) * (bar + 4)
-		rect(v, bx, y, bar, h, {1, 1, 1, 0.08}, {1, 1, 1, 0.08})
+		rect(sc, bx, y, bar, h, {1, 1, 1, 0.08}, {1, 1, 1, 0.08})
 		level := v.meter[c]
 		for s in 0 ..< 3 {
 			lo, hi := stops[s], min(stops[s + 1], level)
 			if hi <= lo do break
 			t := (hi - lo) / (stops[s + 1] - lo)
 			top := colors[s] + (colors[s + 1] - colors[s]) * t
-			rect(v, bx, y + h * (1 - hi), bar, h * (hi - lo), colors[s], top)
+			rect(sc, bx, y + h * (1 - hi), bar, h * (hi - lo), colors[s], top)
 		}
 		py := y + h * (1 - v.meter_peak[c])
-		rect(v, bx, py, bar, 2, {1, 1, 1, 0.9}, {1, 1, 1, 0.9})
+		rect(sc, bx, py, bar, 2, {1, 1, 1, 0.9}, {1, 1, 1, 0.9})
 	}
 }
 
 // A translucent spectrum panel over the bottom of the video.
-visualizer_draw_panel :: proc(v: ^Visualizer, renderer: ^sdl.Renderer, w, h: f32) {
+visualizer_draw_panel :: proc(v: ^Visualizer, sc: ^Screen, w, h: f32) {
 	ph := max(90, h * 0.24)
 	y0 := h - ph
-	rect(v, 0, y0, w, ph, {0, 0, 0, 0.7}, {0, 0, 0, 0.15})
+	rect(sc, 0, y0, w, ph, {0, 0, 0, 0.7}, {0, 0, 0, 0.15})
 	meter_w: f32 = 28
 	area := w - meter_w - 24
 	slot := area / BANDS
@@ -323,25 +309,22 @@ visualizer_draw_panel :: proc(v: ^Visualizer, renderer: ^sdl.Renderer, w, h: f32
 	for b in 0 ..< BANDS {
 		x := 8 + f32(b) * slot
 		bh := max(2, v.level[b] * bars_h)
-		rect(v, x, base - bh, slot - gap, bh, band_color(v, b, 0.55, 0.85), band_color(v, b, 1, 0.95))
+		rect(sc, x, base - bh, slot - gap, bh, band_color(v, b, 0.55, 0.85), band_color(v, b, 1, 0.95))
 		py := base - v.peak[b] * bars_h - 3
-		rect(v, x, py, slot - gap, 2, {1, 1, 1, 0.85}, {1, 1, 1, 0.85})
+		rect(sc, x, py, slot - gap, 2, {1, 1, 1, 0.85}, {1, 1, 1, 0.85})
 	}
-	meters(v, w - meter_w - 8, y0 + pad, meter_w, bars_h)
-	flush(v, renderer)
+	meters(v, sc, w - meter_w - 8, y0 + pad, meter_w, bars_h)
 	// The oscilloscope across the panel.
-	clear(&v.points)
 	mid := y0 + ph * 0.5
-	for i in 0 ..< SCOPE do append(&v.points, sdl.FPoint{8 + area * f32(i) / (SCOPE - 1), mid - clamp(v.scope[i], -1, 1) * ph * 0.42})
-	sdl.SetRenderDrawColor(renderer, 255, 255, 255, 150)
-	sdl.RenderLines(renderer, raw_data(v.points), i32(len(v.points)))
+	for i in 0 ..< SCOPE do v.points[i] = {8 + area * f32(i) / (SCOPE - 1), mid - clamp(v.scope[i], -1, 1) * ph * 0.42}
+	polyline(sc, v.points[:SCOPE], LINE_WIDTH, {1, 1, 1, 150.0 / 255})
 }
 
 // The audio-only scene: a radial spectrum around a ring that pulses with the
 // bass, a circular oscilloscope inside it, and meters.
-visualizer_draw_full :: proc(v: ^Visualizer, renderer: ^sdl.Renderer, w, h: f32) {
+visualizer_draw_full :: proc(v: ^Visualizer, sc: ^Screen, w, h: f32) {
 	glow := 0.05 + 0.12 * v.bass
-	quad(v, {0, 0}, {w, 0}, {w, h}, {0, h}, hsv(v.hue + 0.6, 0.7, 0.08 + glow, 1), hsv(v.hue + 0.8, 0.8, 0.02 + glow * 0.5, 1))
+	quad(sc, {0, 0}, {w, 0}, {w, h}, {0, h}, hsv(v.hue + 0.6, 0.7, 0.08 + glow, 1), hsv(v.hue + 0.8, 0.8, 0.02 + glow * 0.5, 1))
 	cx, cy := w * 0.5, h * 0.47
 	size := min(w, h)
 	r0 := size * (0.17 + 0.05 * v.bass)
@@ -356,9 +339,9 @@ visualizer_draw_full :: proc(v: ^Visualizer, renderer: ^sdl.Renderer, w, h: f32)
 			a0, a1 := angle - half_width, angle + half_width
 			c0 := band_color(v, b, 0.6, 0.9)
 			c1 := band_color(v, b, 1, 0.95)
-			quad(v, {cx + r0 * math.cos(a0), cy + r0 * math.sin(a0)}, {cx + r0 * math.cos(a1), cy + r0 * math.sin(a1)}, {cx + (r0 + length) * math.cos(a1), cy + (r0 + length) * math.sin(a1)}, {cx + (r0 + length) * math.cos(a0), cy + (r0 + length) * math.sin(a0)}, c0, c1)
+			quad(sc, {cx + r0 * math.cos(a0), cy + r0 * math.sin(a0)}, {cx + r0 * math.cos(a1), cy + r0 * math.sin(a1)}, {cx + (r0 + length) * math.cos(a1), cy + (r0 + length) * math.sin(a1)}, {cx + (r0 + length) * math.cos(a0), cy + (r0 + length) * math.sin(a0)}, c0, c1)
 			pr := r0 + v.peak[b] * spoke + 3
-			quad(v, {cx + pr * math.cos(a0), cy + pr * math.sin(a0)}, {cx + pr * math.cos(a1), cy + pr * math.sin(a1)}, {cx + (pr + 2) * math.cos(a1), cy + (pr + 2) * math.sin(a1)}, {cx + (pr + 2) * math.cos(a0), cy + (pr + 2) * math.sin(a0)}, {1, 1, 1, 0.8}, {1, 1, 1, 0.8})
+			quad(sc, {cx + pr * math.cos(a0), cy + pr * math.sin(a0)}, {cx + pr * math.cos(a1), cy + pr * math.sin(a1)}, {cx + (pr + 2) * math.cos(a1), cy + (pr + 2) * math.sin(a1)}, {cx + (pr + 2) * math.cos(a0), cy + (pr + 2) * math.sin(a0)}, {1, 1, 1, 0.8}, {1, 1, 1, 0.8})
 		}
 	}
 	// A flat spectrum along the bottom, mirrored.
@@ -366,19 +349,16 @@ visualizer_draw_full :: proc(v: ^Visualizer, renderer: ^sdl.Renderer, w, h: f32)
 	floor_y := h - 6
 	for b in 0 ..< BANDS {
 		bh := v.level[b] * h * 0.12
-		rect(v, f32(b) * slot + 1, floor_y - bh, slot - 2, bh, band_color(v, b, 0.4, 0.5), band_color(v, b, 0.9, 0.7))
+		rect(sc, f32(b) * slot + 1, floor_y - bh, slot - 2, bh, band_color(v, b, 0.4, 0.5), band_color(v, b, 0.9, 0.7))
 	}
-	meters(v, w - 40, h * 0.2, 28, h * 0.6)
-	flush(v, renderer)
+	meters(v, sc, w - 40, h * 0.2, 28, h * 0.6)
 	// The circular scope.
-	clear(&v.points)
 	for i in 0 ..= SCOPE {
 		k := i % SCOPE
 		angle := 2 * math.PI * f32(i) / SCOPE - math.PI / 2
 		r := r0 * (0.8 + 0.35 * clamp(v.scope[k], -1, 1))
-		append(&v.points, sdl.FPoint{cx + r * math.cos(angle), cy + r * math.sin(angle)})
+		v.points[i] = {cx + r * math.cos(angle), cy + r * math.sin(angle)}
 	}
 	c := hsv(v.hue + 0.1, 0.4, 1, 1)
-	sdl.SetRenderDrawColor(renderer, u8(c[0] * 255), u8(c[1] * 255), u8(c[2] * 255), 220)
-	sdl.RenderLines(renderer, raw_data(v.points), i32(len(v.points)))
+	polyline(sc, v.points[:], LINE_WIDTH, {c.r, c.g, c.b, 220.0 / 255})
 }

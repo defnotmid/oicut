@@ -13,6 +13,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# viewer/ runs on oplat (github.com/defnotmid/oplat), imported as deps:oplat/...:
+# from the directory beside oicut, or from $OICUT_DEPS (CI checks it out there).
+deps=${OICUT_DEPS:-..}
 out=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oicut-ci
 mkdir -p "$out"
 exe=
@@ -82,7 +85,7 @@ odin version
 case ${1:-} in
 check)
 	run "layers" layers
-	for p in $(packages); do run "check $p" odin check "$p" -vet -strict-style -no-entry-point; done
+	for p in $(packages); do run "check $p" odin check "$p" -collection:deps="$deps" -vet -strict-style -no-entry-point; done
 	# Native H.264 and H.265 are compiled out by default: check and test those
 	# branches with -define:OICUT_PATENTED=true as well.
 	for p in $(git grep -l OICUT_PATENTED -- '*.odin' ':!tests' | xargs -n1 dirname | sort -u); do

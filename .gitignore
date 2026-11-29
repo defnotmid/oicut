@@ -19,3 +19,6 @@ test_encoded_output.264
 
 # Personal Claude Code settings
 .claude/settings.local.json
+
+# oplat for the viewer, where CI checks it out (.github/ci.sh, OICUT_DEPS).
+/deps/
