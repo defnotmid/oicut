@@ -1,4 +1,4 @@
-package audio
+package oicut_audio
 
 import "core:strconv"
 import "core:strings"

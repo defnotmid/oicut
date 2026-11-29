@@ -1,4 +1,4 @@
-package audio
+package oicut_audio
 
 import flac "./flac"
 import wav "./wav"

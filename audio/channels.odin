@@ -1,4 +1,4 @@
-package audio
+package oicut_audio
 
 // Every codec's channels come out in WAVE order: the speakers sorted as
 // WAVE_FORMAT_EXTENSIBLE numbers them (FL, FR, FC, LFE, BL, BR, FLC, FRC,

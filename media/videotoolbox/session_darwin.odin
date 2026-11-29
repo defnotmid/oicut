@@ -1,5 +1,7 @@
 package media_videotoolbox
 
+import CF "core:sys/darwin/CoreFoundation"
+
 // A VideoToolbox decompression session decoding one picture per call,
 // synchronously, so pictures come back in decode order. The session's
 // address is VideoToolbox's callback context: do not move it while open.
@@ -58,8 +60,8 @@ session_set_format :: proc(s: ^Session, codec: Codec, parameter_sets: [][]u8, bi
 	specification: CFDictionaryRef
 	if require_hardware {
 		keys := [1]rawptr{rawptr(kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder)}
-		values := [1]rawptr{rawptr(kCFBooleanTrue)}
-		specification = CFDictionaryCreate(nil, &keys[0], &values[0], 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+		values := [1]rawptr{rawptr(CF.kBooleanTrue)}
+		specification = CFDictionaryCreate(nil, &keys[0], &values[0], 1, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
 	}
 	defer if specification != nil do CFRelease(CFTypeRef(specification))
 	callback := VTDecompressionOutputCallbackRecord{on_output, s}
@@ -68,7 +70,7 @@ session_set_format :: proc(s: ^Session, codec: Codec, parameter_sets: [][]u8, bi
 	defer CFRelease(CFTypeRef(number))
 	attribute_keys := [1]rawptr{rawptr(kCVPixelBufferPixelFormatTypeKey)}
 	attribute_values := [1]rawptr{rawptr(number)}
-	attributes := CFDictionaryCreate(nil, &attribute_keys[0], &attribute_values[0], 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+	attributes := CFDictionaryCreate(nil, &attribute_keys[0], &attribute_values[0], 1, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
 	defer CFRelease(CFTypeRef(attributes))
 	s.status = VTDecompressionSessionCreate(nil, s.format, specification, attributes, &callback, &s.vt)
 	if s.status != 0 {
@@ -84,7 +86,7 @@ session_decode :: proc(s: ^Session, sample: []u8, f: ^Frame) -> Error {
 	if s.vt == nil || len(sample) == 0 do return .Invalid_Argument
 	block: CMBlockBufferRef
 	// kCFAllocatorNull: the block borrows sample and never frees it.
-	s.status = CMBlockBufferCreateWithMemoryBlock(nil, raw_data(sample), uint(len(sample)), kCFAllocatorNull, nil, 0, uint(len(sample)), 0, &block)
+	s.status = CMBlockBufferCreateWithMemoryBlock(nil, raw_data(sample), uint(len(sample)), CFAllocatorRef(CF.kAllocatorNull), nil, 0, uint(len(sample)), 0, &block)
 	if s.status != 0 do return .Decoder_Error
 	defer CFRelease(CFTypeRef(block))
 	buffer: CMSampleBufferRef

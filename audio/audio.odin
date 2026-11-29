@@ -3,7 +3,7 @@
 // (AAC-LC, PCM, FLAC, MP3, Opus, ALAC, Vorbis) to interleaved f32 at the
 // file's own rate and channel count. Reader reads and seeks; decode reads a
 // whole file in memory. Mixing down and resampling are the caller's.
-package audio
+package oicut_audio
 
 import ogg "../container/ogg"
 import "base:intrinsics"

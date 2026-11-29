@@ -9,6 +9,8 @@ foreign import core_media "system:CoreMedia.framework"
 foreign import core_video "system:CoreVideo.framework"
 foreign import video_toolbox "system:VideoToolbox.framework"
 
+import CF "core:sys/darwin/CoreFoundation"
+
 OSStatus :: i32
 CFIndex :: int
 CFTypeRef :: distinct rawptr
@@ -26,14 +28,8 @@ VTDecompressionSessionRef :: distinct rawptr
 VTCompressionSessionRef :: distinct rawptr
 CVPixelBufferPoolRef :: distinct rawptr
 
-CFDictionaryKeyCallBacks :: struct {
-	version:                                      CFIndex,
-	retain, release, copy_description, equal, hash: rawptr,
-}
-CFDictionaryValueCallBacks :: struct {
-	version:                                CFIndex,
-	retain, release, copy_description, equal: rawptr,
-}
+CFDictionaryKeyCallBacks :: CF.DictionaryKeyCallBacks
+CFDictionaryValueCallBacks :: CF.DictionaryValueCallBacks
 CF_NUMBER_SINT32 :: 3
 CF_NUMBER_FLOAT32 :: 5
 
@@ -79,14 +75,14 @@ VTCompressionOutputCallback :: #type proc "c" (
 	sample_buffer: CMSampleBufferRef,
 )
 
+// The framework variables Odin's own packages also declare are taken from them:
+// kCFAllocatorNull, kCFBooleanTrue and kCFBooleanFalse and the CFType dictionary
+// callbacks from core:sys/darwin/CoreFoundation, kCMSampleAttachmentKey_NotSync
+// from vendor:darwin/CoreMedia. A program linking both (oplat's macOS window
+// does) would declare each twice, and a single-module build (-o:speed) renames the
+// second and then cannot link it. Procedures declared twice link as one.
 @(default_calling_convention = "c")
 foreign core_foundation {
-	kCFAllocatorNull:              CFAllocatorRef
-	kCFBooleanTrue:                CFBooleanRef
-	kCFBooleanFalse:               CFBooleanRef
-	kCFTypeDictionaryKeyCallBacks:   CFDictionaryKeyCallBacks
-	kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks
-
 	CFRetain :: proc(cf: CFTypeRef) -> CFTypeRef ---
 	CFRelease :: proc(cf: CFTypeRef) ---
 	CFArrayGetCount :: proc(array: CFArrayRef) -> CFIndex ---
@@ -96,11 +92,12 @@ foreign core_foundation {
 	CFDictionaryCreate :: proc(allocator: CFAllocatorRef, keys: [^]rawptr, values: [^]rawptr, count: CFIndex, key_callbacks: ^CFDictionaryKeyCallBacks, value_callbacks: ^CFDictionaryValueCallBacks) -> CFDictionaryRef ---
 }
 
+// kCMTimeInvalid is every field zero: a constant here, as vendor:darwin/CoreMedia
+// declares the framework's variable with a Time type of its own (see above).
+kCMTimeInvalid :: CMTime{}
+
 @(default_calling_convention = "c")
 foreign core_media {
-	kCMTimeInvalid:                CMTime
-	kCMSampleAttachmentKey_NotSync: CFStringRef
-
 	CMVideoFormatDescriptionCreateFromH264ParameterSets :: proc(allocator: CFAllocatorRef, parameter_set_count: uint, parameter_set_pointers: [^][^]u8, parameter_set_sizes: [^]uint, nal_unit_header_length: i32, format_description_out: ^CMFormatDescriptionRef) -> OSStatus ---
 	CMVideoFormatDescriptionCreateFromHEVCParameterSets :: proc(allocator: CFAllocatorRef, parameter_set_count: uint, parameter_set_pointers: [^][^]u8, parameter_set_sizes: [^]uint, nal_unit_header_length: i32, extensions: CFDictionaryRef, format_description_out: ^CMFormatDescriptionRef) -> OSStatus ---
 	CMVideoFormatDescriptionGetDimensions :: proc(description: CMFormatDescriptionRef) -> CMVideoDimensions ---

@@ -1,7 +1,9 @@
 package media_videotoolbox
 
 import "core:sync"
+import CF "core:sys/darwin/CoreFoundation"
 import "core:time"
+import CM "vendor:darwin/CoreMedia"
 
 // Pictures in flight, as the Vulkan encoder keeps them: each encode call
 // publishes the picture submitted ENCODE_DEPTH-1 calls earlier and drain
@@ -62,8 +64,8 @@ encoder_create :: proc(e: ^Encoder, config: Encoder_Config) -> Error {
 	specification: CFDictionaryRef
 	if config.require_hardware {
 		keys := [1]rawptr{rawptr(kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder)}
-		values := [1]rawptr{rawptr(kCFBooleanTrue)}
-		specification = CFDictionaryCreate(nil, &keys[0], &values[0], 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+		values := [1]rawptr{rawptr(CF.kBooleanTrue)}
+		specification = CFDictionaryCreate(nil, &keys[0], &values[0], 1, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
 	}
 	defer if specification != nil do CFRelease(CFTypeRef(specification))
 	format := i32(PIXEL_NV12_VIDEO)
@@ -71,7 +73,7 @@ encoder_create :: proc(e: ^Encoder, config: Encoder_Config) -> Error {
 	defer CFRelease(CFTypeRef(number))
 	attribute_keys := [1]rawptr{rawptr(kCVPixelBufferPixelFormatTypeKey)}
 	attribute_values := [1]rawptr{rawptr(number)}
-	attributes := CFDictionaryCreate(nil, &attribute_keys[0], &attribute_values[0], 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+	attributes := CFDictionaryCreate(nil, &attribute_keys[0], &attribute_values[0], 1, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
 	defer CFRelease(CFTypeRef(attributes))
 	codec: u32 = config.codec == .H264 ? CODEC_H264 : CODEC_HEVC
 	e.status = VTCompressionSessionCreate(nil, i32(config.width), i32(config.height), codec, specification, attributes, nil, on_encoded, e, &e.vt)
@@ -81,7 +83,7 @@ encoder_create :: proc(e: ^Encoder, config: Encoder_Config) -> Error {
 	}
 	profile := config.codec == .H264 ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel
 	set_property(e, kVTCompressionPropertyKey_ProfileLevel, rawptr(profile)) or_return
-	set_property(e, kVTCompressionPropertyKey_AllowFrameReordering, rawptr(kCFBooleanFalse)) or_return
+	set_property(e, kVTCompressionPropertyKey_AllowFrameReordering, rawptr(CF.kBooleanFalse)) or_return
 	set_number(e, kVTCompressionPropertyKey_MaxKeyFrameInterval, config.keyframe_interval) or_return
 	// A picture must come back before the depth asks for it (`take_oldest`);
 	// an encoder without the property keeps its own count.
@@ -130,8 +132,8 @@ encoder_encode :: proc(e: ^Encoder, y: []u8, y_stride: int, chroma: Encoder_Chro
 
 	force := e.frames % i64(max(e.config.keyframe_interval, 1)) == 0
 	keys := [1]rawptr{rawptr(kVTEncodeFrameOptionKey_ForceKeyFrame)}
-	values := [1]rawptr{rawptr(force ? kCFBooleanTrue : kCFBooleanFalse)}
-	options := CFDictionaryCreate(nil, &keys[0], &values[0], 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+	values := [1]rawptr{rawptr(force ? CF.kBooleanTrue : CF.kBooleanFalse)}
+	options := CFDictionaryCreate(nil, &keys[0], &values[0], 1, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
 	defer CFRelease(CFTypeRef(options))
 	info: u32
 	if status := VTCompressionSessionEncodeFrame(e.vt, image, picture_time(e.frames), kCMTimeInvalid, options, rawptr(uintptr(e.frames)), &info); status != 0 {
@@ -216,7 +218,7 @@ build_packet :: proc(e: ^Encoder) -> (packet: []u8, keyframe: bool, err: Error) 
 	keyframe = true
 	if attachments := CMSampleBufferGetSampleAttachmentsArray(e.sample, false); attachments != nil && CFArrayGetCount(attachments) > 0 {
 		first := CFDictionaryRef(CFArrayGetValueAtIndex(attachments, 0))
-		keyframe = CFDictionaryGetValue(first, rawptr(kCMSampleAttachmentKey_NotSync)) == nil
+		keyframe = CFDictionaryGetValue(first, rawptr(CM.kSampleAttachmentKey_NotSync)) == nil
 	}
 	if keyframe {
 		format := CMSampleBufferGetFormatDescription(e.sample)
