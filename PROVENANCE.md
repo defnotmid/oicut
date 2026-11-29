@@ -165,6 +165,5 @@ notices are in `demo/LICENSES/`. Its larger inputs are not committed.
 ## Runtime boundaries
 
 - The codec packages use only this repository's code and Odin's `core`/`base` libraries.
-- `media/vulkan` and `video/h264/encoder/compute_device.odin` load the system Vulkan loader at runtime through Odin's `vendor:vulkan` bindings.
+- `media/vulkan` loads the system Vulkan loader at runtime through Odin's `vendor:vulkan` bindings.
 - The viewer uses `vendor:sdl3`.
-- `shaders/build.sh` compiles the Slang shaders to the SPIR-V that is embedded in the code.

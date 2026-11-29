@@ -19,8 +19,6 @@ receive :: proc(frame: media.Video_Frame, user: rawptr) {
 	if media.validate_frame(frame) != .None do os.exit(1)
 	s.frames += 1
 	if !s.write_pixels do return
-	if frame.storage !=
-	   .Host {fmt.eprintln("device frames cannot be saved as CPU YUV"); os.exit(1)}
 	sw, sh := media.chroma_subsampling(frame.chroma)
 	for i in 0 ..< 3 {
 		if i > 0 && frame.chroma == .Monochrome do break
@@ -43,7 +41,7 @@ check :: proc(err: media.Error) {if err != .None {fmt.eprintln(err); os.exit(1)}
 main :: proc() {
 	if len(os.args) < 7 {
 		fmt.eprintln(
-			"usage: media_decode input.264|265 h264|h265 width height bit_depth native|hardware|auto|device [output.yuv]",
+			"usage: media_decode input.264|265 h264|h265 width height bit_depth native|hardware|auto [output.yuv]",
 		)
 		os.exit(2)
 	}
@@ -57,8 +55,6 @@ main :: proc() {
 	case "hardware":
 		config.preference = .Require_Hardware
 	case "auto":
-	case "device":
-		config.preference = .Require_Hardware; config.output_storage = .Device
 	case:
 		os.exit(2)
 	}

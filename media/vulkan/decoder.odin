@@ -3,10 +3,6 @@ package media_vulkan
 @(require) import "core:fmt" // the opt-in OICUT_GPU_TRACE output
 import vk "vendor:vulkan"
 
-Output_Storage :: enum {
-	Host,
-	Device,
-}
 Decoder_Config :: struct {
 	codec:            Codec,
 	width, height:    int,
@@ -16,7 +12,6 @@ Decoder_Config :: struct {
 	max_references:   int,
 	device_index:     int,
 	max_packet_bytes: int,
-	output_storage:   Output_Storage,
 	film_grain:       bool, // AV1: apply film grain to the output
 	shared_context:   ^Context,
 }
@@ -50,29 +45,6 @@ Decode_Picture :: struct {
 	references:        []Decode_Reference,
 	reset:             bool,
 }
-// The surface is borrowed until the next decode call. Decode is complete on
-// return. Applications using another queue must finish their use before that
-// next call; externally retained images require an application-owned copy.
-Surface :: struct {
-	device:                   vk.Device,
-	physical_device:          vk.PhysicalDevice,
-	// Borrowed dispatch and memory-property function remain valid until the
-	// decoder closes. They avoid global tables or a second Vulkan loader.
-	device_api:               ^vk.Device_VTable,
-	get_memory_properties:    vk.ProcGetPhysicalDeviceMemoryProperties,
-	image:                    vk.Image,
-	view:                     vk.ImageView,
-	format:                   vk.Format,
-	usage:                    vk.ImageUsageFlags,
-	layout:                   vk.ImageLayout,
-	queue_family:             u32,
-	compute_queue_family:     u32,
-	compute_queue:            vk.Queue,
-	y_view, uv_view:          vk.ImageView,
-	ready_semaphore:          vk.Semaphore, // timeline wait before using on compute_queue
-	ready_value:              u64,
-	width, height, bit_depth: int,
-}
 // A decoded picture, the one frame type of every hardware frontend. Host
 // planes hold Y', Cb and Cr at the stream's storage width, as
 // media.Video_Frame describes them: bytes at 8 bits, LSB-aligned
@@ -86,7 +58,6 @@ Decoder_Frame :: struct {
 	poc:                       int,
 	planes:                    [3][]u8,
 	strides:                   [3]int,
-	surface:                   Surface,
 }
 H264_Frame :: Decoder_Frame
 H265_Frame :: Decoder_Frame
@@ -106,21 +77,19 @@ append_frame_samples :: proc(dst: ^[dynamic]u8, f: Decoder_Frame) {
 // Slices full planes to start at the frame's crop origin.
 @(private)
 crop_planes :: proc(f: ^Decoder_Frame, planes: [3][]u8) {
-	if len(planes[0]) == 0 do return // device output
 	b := f.storage_bits / 8
 	f.planes[0] = planes[0][f.crop_y * f.strides[0] + f.crop_x * b:]
 	for i in 1 ..= 2 do f.planes[i] = planes[i][(f.crop_y / 2) * f.strides[i] + (f.crop_x / 2) * b:]
 }
-// Host pictures in flight: decode, readback and the caller's work on the
-// previous picture overlap. Device output keeps one, as its surface is
-// borrowed until the next call.
+// Pictures in flight: decode, readback and the caller's work on the
+// previous picture overlap.
 DECODE_DEPTH :: #config(OICUT_DECODE_DEPTH, 3)
 
 // What one picture in flight owns from submission until it is returned.
 @(private)
 Decode_Slot :: struct {
 	output:              Image,
-	bitstream, readback: Buffer, // the bitstream grows on demand; readback is host output only
+	bitstream, readback: Buffer, // the bitstream grows on demand
 	command, transfer:   Command,
 	width, height:       int,
 }
@@ -132,15 +101,12 @@ Decoder :: struct {
 	session:             vk.VideoSessionKHR,
 	parameters:          vk.VideoSessionParametersKHR,
 	session_memory:      [dynamic]vk.DeviceMemory,
-	// Picture k uses slots[k % depth] until it is returned.
+	// Picture k uses slots[k % DECODE_DEPTH] until it is returned.
 	slots:               [DECODE_DEPTH]Decode_Slot,
-	depth:               int,
 	dpb:                 []Image,
-	// Host output timelines: picture k signals k+1 on decoded once decoded
-	// and on read once its readback buffer is written.
+	// Timelines: picture k signals k+1 on decoded once decoded and on read
+	// once its readback buffer is written.
 	decoded, read:       vk.Semaphore,
-	surface_ready:       vk.Semaphore,
-	surface_value:       u64,
 	chroma:              []u8, // 8-bit Cb and Cr deinterleaved; 16-bit, all three planes shifted down
 	bitstream_alignment: int,
 	submitted, returned: int, // pictures submitted / returned
@@ -157,7 +123,6 @@ init_decoder :: proc(dec: ^Decoder, config: Decoder_Config) -> (err: Error) {
 	if config.codec == .H264 && config.bit_depth != 8 do return .Unsupported
 	if config.width <= 0 || config.height <= 0 || config.width > 8192 || config.height > 8192 || config.width % 2 != 0 || config.height % 2 != 0 || (config.bit_depth != 8 && config.bit_depth != 10) || config.dpb_slots < 1 || config.dpb_slots > 17 || config.max_references < 0 || config.max_references >= config.dpb_slots || config.device_index < -1 || config.max_packet_bytes < 0 || config.max_packet_bytes > 1 << 30 do return .Invalid_Argument
 	dec.config = config
-	dec.depth = config.output_storage == .Host ? DECODE_DEPTH : 1
 	defer if err != .None do destroy_decoder(dec)
 	r := Request {
 		codec           = config.codec,
@@ -166,7 +131,6 @@ init_decoder :: proc(dec: ^Decoder, config: Decoder_Config) -> (err: Error) {
 		height          = config.height,
 		bit_depth       = config.bit_depth,
 		profile_idc     = config.profile_idc,
-		require_compute = config.output_storage == .Device,
 		film_grain      = config.film_grain,
 	}
 	dec.request = r
@@ -193,9 +157,7 @@ init_decoder :: proc(dec: ^Decoder, config: Decoder_Config) -> (err: Error) {
 	format :=
 		config.bit_depth == 10 ? vk.Format.G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : vk.Format.G8_B8R8_2PLANE_420_UNORM
 	usage: vk.ImageUsageFlags = {.VIDEO_DECODE_DST_KHR, .TRANSFER_SRC}
-	flags: vk.ImageCreateFlags
-	if config.output_storage == .Device {usage += {.SAMPLED}; flags += {.MUTABLE_FORMAT}}
-	if !supports_format(d, &profiles, format, usage, flags) || !supports_format(d, &profiles, format, {.VIDEO_DECODE_DPB_KHR}) do return .Unsupported
+	if !supports_format(d, &profiles, format, usage) || !supports_format(d, &profiles, format, {.VIDEO_DECODE_DPB_KHR}) do return .Unsupported
 	info := vk.VideoSessionCreateInfoKHR {
 		sType                      = .VIDEO_SESSION_CREATE_INFO_KHR,
 		queueFamilyIndex           = d.queue_family,
@@ -214,22 +176,7 @@ init_decoder :: proc(dec: ^Decoder, config: Decoder_Config) -> (err: Error) {
 	stage = "bind video session memory"
 	bind_video_session_memory(d, dec.session, &dec.session_memory) or_return
 	stage = "allocate output images"
-	for &slot in dec.slots[:dec.depth] {
-		alloc_image(d, &slot.output, aligned, format, usage, profile, flags) or_return
-		if config.output_storage == .Device {
-			view := vk.ImageViewCreateInfo {
-				sType = .IMAGE_VIEW_CREATE_INFO,
-				image = slot.output.handle,
-				viewType = .D2,
-				format = config.bit_depth == 10 ? .R16_UNORM : .R8_UNORM,
-				subresourceRange = {aspectMask = {.PLANE_0}, levelCount = 1, layerCount = 1},
-			}
-			if d.a.CreateImageView(d.handle, &view, nil, &slot.output.y_view) != .SUCCESS do return .Unsupported
-			view.format, view.subresourceRange.aspectMask =
-				config.bit_depth == 10 ? .R16G16_UNORM : .R8G8_UNORM, {.PLANE_1}
-			if d.a.CreateImageView(d.handle, &view, nil, &slot.output.uv_view) != .SUCCESS do return .Unsupported
-		}
-	}
+	for &slot in dec.slots do alloc_image(d, &slot.output, aligned, format, usage, profile) or_return
 	dec.dpb = make([]Image, config.dpb_slots)
 	stage = "allocate DPB images"
 	for &image in dec.dpb {
@@ -238,20 +185,14 @@ init_decoder :: proc(dec: ^Decoder, config: Decoder_Config) -> (err: Error) {
 	dec.bitstream_alignment = max(1, int(caps.minBitstreamBufferSizeAlignment))
 	stage = "allocate command and readback resources"
 	pixel_count := config.width * config.height * 3 / 2
-	for &slot in dec.slots[:dec.depth] {
+	for &slot in dec.slots {
 		alloc_command(d, &slot.command, d.queue_family) or_return
-		if config.output_storage == .Host {
-			alloc_buffer(d, &slot.readback, pixel_count * (config.bit_depth == 10 ? 2 : 1), {.TRANSFER_DST}) or_return
-			alloc_command(d, &slot.transfer, d.transfer_family) or_return
-		}
+		alloc_buffer(d, &slot.readback, pixel_count * (config.bit_depth == 10 ? 2 : 1), {.TRANSFER_DST}) or_return
+		alloc_command(d, &slot.transfer, d.transfer_family) or_return
 	}
-	if config.output_storage == .Host {
-		dec.chroma = make([]u8, pixel_count * (config.bit_depth == 10 ? 2 : 1))
-		alloc_semaphore(d, &dec.decoded, true) or_return
-		alloc_semaphore(d, &dec.read, true) or_return
-	} else {
-		alloc_semaphore(d, &dec.surface_ready, true) or_return
-	}
+	dec.chroma = make([]u8, pixel_count * (config.bit_depth == 10 ? 2 : 1))
+	alloc_semaphore(d, &dec.decoded, true) or_return
+	alloc_semaphore(d, &dec.read, true) or_return
 	dec.initialized = true
 	return .None
 }
@@ -324,9 +265,9 @@ set_decoder_parameters :: proc(dec: ^Decoder, parameters: ^Decode_Parameters) ->
 // responsible for valid syntax, references and display order; `picture` and
 // `packet` are borrowed only until this call returns.
 //
-// Pictures come back in submission order. Device output and the first
-// depth-1 host pictures aside, each call returns the picture submitted
-// depth-1 calls earlier (`ready`); finish_decoder returns the rest. A
+// Pictures come back in submission order. The first DECODE_DEPTH-1 calls
+// aside, each call returns the picture submitted DECODE_DEPTH-1 calls
+// earlier (`ready`); finish_decoder returns the rest. A
 // returned frame's host planes are valid until the next call.
 decode_picture :: proc(
 	dec: ^Decoder,
@@ -365,12 +306,7 @@ decode_picture :: proc(
 	limit := dec.config.max_packet_bytes != 0 ? dec.config.max_packet_bytes : 128 * 1024 * 1024
 	if range > limit do return frame, false, .Output_Overflow
 	d := &dec.device
-	slot := &dec.slots[dec.submitted % dec.depth]
-	if dec.config.output_storage == .Device && !first {
-		// External consumers use the exported compute queue and finish their
-		// submissions before returning the borrowed frame callback.
-		if d.a.QueueWaitIdle(d.transfer_queue) != .SUCCESS do return frame, false, .Driver_Error
-	}
+	slot := &dec.slots[dec.submitted % DECODE_DEPTH]
 	defer if err != .None && err != .Invalid_Argument && err != .Output_Overflow do dec.failed = true
 	// The slot's previous picture has been returned, so its buffers are idle.
 	if range > slot.bitstream.size {
@@ -534,53 +470,6 @@ decode_picture :: proc(
 	}
 	d.a.CmdEndVideoCodingKHR(command, &end)
 	slot.width, slot.height = w, h
-	if dec.config.output_storage == .Device {
-		stage = "submit device picture"
-		image_barrier(
-			d,
-			command,
-			&slot.output,
-			.GENERAL,
-			{.VIDEO_DECODE_KHR},
-			{.ALL_COMMANDS},
-			{.VIDEO_DECODE_WRITE_KHR},
-			{.MEMORY_READ},
-		)
-		dec.surface_value += 1
-		if error := submit_command(d, &slot.command, d.queue, dec.surface_ready, 0, {.ALL_COMMANDS}, dec.surface_value); error != .None do return frame, false, error
-		dec.submitted += 1
-		dec.returned += 1
-		frame = {
-			width = w,
-			height = h,
-			coded_width = w,
-			coded_height = h,
-			bit_depth = dec.config.bit_depth,
-			storage_bits = 16,
-			surface = {
-				device = d.handle,
-				physical_device = d.physical,
-				device_api = d.a,
-				get_memory_properties = d.i.GetPhysicalDeviceMemoryProperties,
-				image = slot.output.handle,
-				view = slot.output.view,
-				usage = {.VIDEO_DECODE_DST_KHR, .TRANSFER_SRC, .SAMPLED},
-				format = dec.config.bit_depth == 10 ? .G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : .G8_B8R8_2PLANE_420_UNORM,
-				layout = .GENERAL,
-				queue_family = d.queue_family,
-				compute_queue_family = d.transfer_family,
-				compute_queue = d.transfer_queue,
-				y_view = slot.output.y_view,
-				uv_view = slot.output.uv_view,
-				ready_semaphore = dec.surface_ready,
-				ready_value = dec.surface_value,
-				width = w,
-				height = h,
-				bit_depth = dec.config.bit_depth,
-			},
-		}
-		return frame, true, .None
-	}
 	k := u64(dec.submitted)
 	stage = "submit host picture"
 	if error := submit_async(d, d.queue, command, {dec.decoded, k + 1}); error != .None do return frame, false, error
@@ -615,7 +504,7 @@ decode_picture :: proc(
 	stage = "submit readback"
 	if error := submit_async(d, d.transfer_queue, transfer, {dec.read, k + 1}, {dec.decoded, k + 1}); error != .None do return frame, false, error
 	dec.submitted += 1
-	if dec.submitted - dec.returned < dec.depth do return frame, false, .None
+	if dec.submitted - dec.returned < DECODE_DEPTH do return frame, false, .None
 	return collect_picture(dec)
 }
 
@@ -636,7 +525,7 @@ finish_decoder :: proc(dec: ^Decoder) -> (frame: Decoder_Frame, ready: bool, err
 collect_picture :: proc(dec: ^Decoder) -> (frame: Decoder_Frame, ready: bool, err: Error) {
 	defer if err != .None do dec.failed = true
 	d := &dec.device
-	slot := &dec.slots[dec.returned % dec.depth]
+	slot := &dec.slots[dec.returned % DECODE_DEPTH]
 	if error := wait_timeline(d, {dec.read, u64(dec.returned + 1)}); error != .None do return frame, false, error
 	if error := sync_buffer(d, &slot.readback, false); error != .None do return frame, false, error
 	dec.returned += 1
@@ -686,7 +575,6 @@ destroy_decoder :: proc(dec: ^Decoder) {
 		d.a.DeviceWaitIdle(d.handle)
 		if dec.decoded != 0 do d.a.DestroySemaphore(d.handle, dec.decoded, nil)
 		if dec.read != 0 do d.a.DestroySemaphore(d.handle, dec.read, nil)
-		if dec.surface_ready != 0 do d.a.DestroySemaphore(d.handle, dec.surface_ready, nil)
 		for &slot in dec.slots {
 			free_command(d, &slot.command)
 			free_command(d, &slot.transfer)

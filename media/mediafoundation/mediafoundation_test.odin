@@ -71,7 +71,6 @@ test_h264_round_trip :: proc(t: ^testing.T) {
 			bit_depth    = 8,
 			storage_bits = 8,
 			chroma       = .YUV420,
-			storage      = .Host,
 			planes       = {{source[:W * H], W}, {source[W * H:][:W * H / 4], W / 2}, {source[W * H * 5 / 4:], W / 2}},
 		}
 		testing.expect_value(t, media.encode_video(&session, frame, {packet = on_packet, user = &c}), media.Error.None)

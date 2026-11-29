@@ -197,7 +197,6 @@ Image :: struct {
 	handle:          vk.Image,
 	memory:          vk.DeviceMemory,
 	view:            vk.ImageView,
-	y_view, uv_view: vk.ImageView,
 	extent:          vk.Extent2D,
 	array_layers:    u32,
 	layout:          vk.ImageLayout,
@@ -267,8 +266,6 @@ alloc_image :: proc(
 
 @(private)
 free_image :: proc(d: ^Device, image: ^Image) {
-	if image.y_view != 0 do d.a.DestroyImageView(d.handle, image.y_view, nil)
-	if image.uv_view != 0 do d.a.DestroyImageView(d.handle, image.uv_view, nil)
 	if image.view != 0 do d.a.DestroyImageView(d.handle, image.view, nil)
 	if image.handle != 0 do d.a.DestroyImage(d.handle, image.handle, nil)
 	if image.memory != 0 do d.a.FreeMemory(d.handle, image.memory, nil)

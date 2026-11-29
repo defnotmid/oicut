@@ -3,7 +3,7 @@
 Native H.264 (AVC) encoding (progressive 8-bit 4:2:0, Baseline, Main and High profiles) and decoding (progressive 4:0:0, 4:2:0, 4:2:2 and 4:4:4, 8 to 10 bits, including lossless transform bypass).
 
 - `h264`: shared frame storage, syntax types, bitstream helpers, tables, transforms, prediction, macroblock neighbours and CPU deblocking.
-- `video/h264/encoder`: Baseline, Main and High profile I/P encoding with CAVLC or CABAC, 4x4 and 8x8 transforms, motion search, rate control, slices on workers, checkpoints for editing, and optional Vulkan compute deblocking.
+- `video/h264/encoder`: Baseline, Main and High profile I/P encoding with CAVLC or CABAC, 4x4 and 8x8 transforms, motion search, rate control, slices on workers, and checkpoints for editing.
 - `video/h264/decoder`: parameter sets, slices, CAVLC and CABAC, the decoded-picture buffer and output order.
 
 The encoder and decoder do not import each other. Hardware H.264 (Vulkan
@@ -56,20 +56,9 @@ Checkpoints pin immutable picture slots; they don't clone images.
 when it is full. `advance_encode_frame` codes a bounded number of macroblocks
 per slice and returns; `cancel_encode_frame` abandons a frame before commit.
 
-### Optional GPU deblocking
-
-`init_compute_device` creates a Vulkan compute device and
-`attach_encoder_compute` attaches it before the first frame. Boundary
-strengths and filtering then run as Slang shaders (`shaders/deblock_*.slang`)
-on one persistent allocation shared between CPU and GPU through buffer device
-addresses, with no per-frame uploads. It is opt-in: it matches the CPU filter
-exactly but is not faster than it on its own. It needs Vulkan 1.2 with buffer
-device addresses (Linux and Windows loaders).
-
 ## Verification
 
 - `odin run tests/test_kernels.odin -file -o:speed`, `tests/test_encoder_kernels.odin`, `tests/test_rd.odin`, `tests/test_state.odin`, `tests/test_checkpoint.odin`, `tests/test_parallel.odin`: scalar oracles for every intra direction, transform and quantizer QP, SAD/SSD, coefficient scans and quarter-sample positions; RD scoring; checkpoint, edit and cancel through 270 frames (frame-number wrap, IDRs, multiple references, rate control); exact parallel reconstruction.
-- `tests/test_compute.odin`: GPU boundary strengths and every filtered pixel against the CPU filter.
 - `bash tests/x264_matrix.sh`, `bash tests/encoder_matrix.sh`, `bash tests/vectors.sh`: x264 streams over the supported features, including High 10 and High 4:2:2 at 8 and 10 bits (and the expected refusals), our encoder's streams, and reference vectors, decoded pixel-identically to FFmpeg.
 
 Speed against x264 `medium` with the same tools (one core, and 16 slices on 16

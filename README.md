@@ -93,8 +93,6 @@ Requirements:
   without one the native codecs are used) or macOS VideoToolbox. Without
   `-define:OICUT_PATENTED=true`, H.264 and H.265 have only these.
 - The viewer uses `vendor:sdl3`: `odin build viewer -o:speed && ./viewer.bin FILE`.
-- The SPIR-V for the compute shaders is committed; `shaders/build.sh`
-  rebuilds it with `slangc`.
 
 Unit tests run with `odin test`, for example `odin test video/vp9/encoder`.
 The `tests/` scripts compare oicut with reference decoders and encoders

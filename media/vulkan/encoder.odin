@@ -57,7 +57,6 @@ Encoder :: struct {
 	uploaded, encoded:   vk.Semaphore,
 	headers:             []u8,
 	packet_buffer:       [dynamic]u8, // borrowed publication; retained until encoder destruction
-	surface_copies:      [dynamic]vk.ImageCopy,
 	encode_caps:         vk.VideoEncodeH264CapabilitiesKHR,
 	h265_caps:           vk.VideoEncodeH265CapabilitiesKHR,
 	initialized, failed: bool,
@@ -67,7 +66,7 @@ Encoder :: struct {
 @(private)
 Encode_Slot :: struct {
 	input:             Image,
-	upload, bitstream: Buffer, // upload is allocated on the slot's first host input
+	upload, bitstream: Buffer, // upload is allocated on the slot's first frame
 	transfer, command: Command,
 }
 
@@ -540,149 +539,6 @@ ensure_upload :: proc(e: ^Encoder, slot: ^Encode_Slot) -> Error {
 	return alloc_buffer(&e.device, &slot.upload, bytes, {.TRANSFER_SRC})
 }
 
-// encode_surface borrows a same-device NV12/P010 surface for this synchronous
-// call. It copies visible planes and clamped edge padding entirely on the GPU;
-// compressed output is an owned host packet. The source layout is unchanged.
-// A timeline readiness wait is optional only when both semaphore/value are 0
-// and the caller has already completed producer work on the exposed queue.
-encode_surface :: proc(
-	e: ^Encoder,
-	source: Surface,
-	crop_x, crop_y: int,
-) -> (
-	packet: []u8,
-	err: Error,
-) {
-	return encode_surface_impl(e, source, crop_x, crop_y, false)
-}
-
-// Same GPU copy and readiness contract as encode_surface; the packet has the
-// borrowed lifetime of encode_frame_borrowed.
-encode_surface_borrowed :: proc(
-	e: ^Encoder,
-	source: Surface,
-	crop_x, crop_y: int,
-) -> (
-	packet: []u8,
-	err: Error,
-) {
-	return encode_surface_impl(e, source, crop_x, crop_y, true)
-}
-
-@(private)
-encode_surface_impl :: proc(
-	e: ^Encoder,
-	source: Surface,
-	crop_x, crop_y: int,
-	borrow_packet: bool,
-) -> (
-	packet: []u8,
-	err: Error,
-) {
-	if error := validate_encode_surface(e, source, crop_x, crop_y); error != .None do return nil, error
-	d := &e.device
-	slot := &e.slots[e.submitted % e.depth]
-	defer if err != .None do e.failed = true
-	if error := begin_command(d, &slot.transfer); error != .None do return nil, error
-	image_barrier(
-		d,
-		slot.transfer.handle,
-		&slot.input,
-		.TRANSFER_DST_OPTIMAL,
-		{.ALL_COMMANDS},
-		{.COPY},
-		{.MEMORY_READ},
-		{.TRANSFER_WRITE},
-	)
-	src_image := Image {
-		handle       = source.image,
-		layout       = source.layout,
-		array_layers = 1,
-	}
-	image_barrier(
-		d,
-		slot.transfer.handle,
-		&src_image,
-		source.layout,
-		{.ALL_COMMANDS},
-		{.COPY},
-		{.MEMORY_WRITE},
-		{.TRANSFER_READ},
-	)
-	clear(&e.surface_copies)
-	for plane in 0 ..< 2 {
-		divisor := 1 << uint(plane)
-		w, h := e.config.width / divisor, e.config.height / divisor
-		x, y := crop_x / divisor, crop_y / divisor
-		pitch, rows := int(slot.input.extent.width) / divisor, int(slot.input.extent.height) / divisor
-		aspect: vk.ImageAspectFlags = plane == 0 ? {.PLANE_0} : {.PLANE_1}
-		region := vk.ImageCopy {
-			srcSubresource = {aspectMask = aspect, layerCount = 1},
-			srcOffset = {i32(x), i32(y), 0},
-			dstSubresource = {aspectMask = aspect, layerCount = 1},
-			extent = {u32(w), u32(h), 1},
-		}
-		append(&e.surface_copies, region)
-		// Copy from valid source edges, never undefined coded-picture padding.
-		for col in w ..< pitch {
-			r := region
-			r.srcOffset.x, r.dstOffset.x, r.extent.width = i32(x + w - 1), i32(col), 1
-			append(&e.surface_copies, r)
-		}
-		for row in h ..< rows {
-			r := region
-			r.srcOffset.y, r.dstOffset.y, r.extent.height = i32(y + h - 1), i32(row), 1
-			append(&e.surface_copies, r)
-			for col in w ..< pitch {
-				corner := r
-				corner.srcOffset.x, corner.dstOffset.x, corner.extent.width =
-					i32(x + w - 1), i32(col), 1
-				append(&e.surface_copies, corner)
-			}
-		}
-	}
-	d.a.CmdCopyImage(
-		slot.transfer.handle,
-		source.image,
-		source.layout,
-		slot.input.handle,
-		.TRANSFER_DST_OPTIMAL,
-		u32(len(e.surface_copies)),
-		raw_data(e.surface_copies[:]),
-	)
-	image_barrier(
-		d,
-		slot.transfer.handle,
-		&slot.input,
-		.VIDEO_ENCODE_SRC_KHR,
-		{.COPY},
-		{.ALL_COMMANDS},
-		{.TRANSFER_WRITE},
-		{.MEMORY_READ},
-	)
-	uploaded := Timeline_Point{e.uploaded, u64(e.submitted + 1)}
-	if error := submit_async(d, d.transfer_queue, slot.transfer.handle, uploaded, {source.ready_semaphore, source.ready_value}); error != .None do return nil, error
-	// The source is borrowed for this call only: release it once copied.
-	if error := wait_timeline(d, uploaded); error != .None do return nil, error
-	return encode_ready_frame(e, borrow_packet)
-}
-
-@(private)
-validate_encode_surface :: proc(e: ^Encoder, source: Surface, crop_x, crop_y: int) -> Error {
-	if e == nil || !e.initialized || e.failed || e.device.handle == nil do return .Invalid_Argument
-	if source.device != e.device.handle do return .Unsupported
-	limit := min(int(max(i32)), int(e.device.properties.limits.maxImageDimension2D))
-	if source.image == 0 || source.width <= 0 || source.height <= 0 || source.width > limit || source.height > limit || source.width % 2 != 0 || source.height % 2 != 0 || crop_x < 0 || crop_y < 0 || crop_x % 2 != 0 || crop_y % 2 != 0 do return .Invalid_Argument
-	for slot in e.slots[:e.depth] do if source.image == slot.input.handle do return .Invalid_Argument
-	if crop_x > source.width || crop_y > source.height || e.config.width > source.width - crop_x || e.config.height > source.height - crop_y do return .Invalid_Argument
-	if (source.ready_semaphore == 0) != (source.ready_value == 0) do return .Invalid_Argument
-	if source.bit_depth != e.config.bit_depth || source.compute_queue_family != e.device.transfer_family do return .Unsupported
-	expected :=
-		e.config.bit_depth == 10 ? vk.Format.G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 : vk.Format.G8_B8R8_2PLANE_420_UNORM
-	if source.format != expected || .TRANSFER_SRC not_in source.usage || (source.layout != .GENERAL && source.layout != .TRANSFER_SRC_OPTIMAL) do return .Unsupported
-	return .None
-}
-
 @(private)
 encode_uploaded_frame :: proc(
 	e: ^Encoder,
@@ -1079,7 +935,6 @@ destroy_encoder :: proc(e: ^Encoder) {
 	delete(e.session_memory)
 	delete(e.headers)
 	delete(e.packet_buffer)
-	delete(e.surface_copies)
 	destroy_device(d)
 	e^ = {}
 }

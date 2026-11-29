@@ -10,7 +10,6 @@ H265_Decoder_Config :: struct {
 	width, height, bit_depth: int, // zero accepts the stream's value
 	profile_idc:              int, // zero accepts the native parser's source profile
 	max_packet_bytes:         int, // zero admits up to 128 MiB per coded picture
-	output_storage:           Output_Storage,
 }
 H265_Receiver :: proc(frame: H265_Frame, user: rawptr)
 
@@ -24,7 +23,7 @@ H265_Queued_Frame :: struct {
 // A submitted picture until the hardware returns it.
 @(private)
 H265_Pending :: struct {
-	frame: H265_Frame, // without planes or surface
+	frame: H265_Frame, // without planes
 	id:    i64,
 }
 // A picture in the decoded picture buffer as C.5.2 models it in decode
@@ -216,18 +215,12 @@ h265_ensure_backend :: proc(
 	   (d.config.bit_depth != 0 && d.config.bit_depth != depth) ||
 	   (d.config.profile_idc != 0 &&
 			   d.config.profile_idc != int(s.ptl.profile_idc)) {return .Unsupported}
-	// A borrowed output surface cannot wait through later readbacks for B
-	// picture reordering. Host output owns those delayed pictures explicitly.
-	if d.config.output_storage == .Device && s.max_num_reorder_pics != 0 do return .Unsupported
 	if d.backend.initialized &&
 	   (d.backend.config.width != w ||
 			   d.backend.config.height != h ||
 			   d.backend.config.bit_depth != depth ||
 			   d.backend.config.profile_idc != int(s.ptl.profile_idc) ||
 			   d.backend.config.dpb_slots != slots) {
-		// Device consumers may retain pipelines on the exported VkDevice for
-		// the decoder's lifetime. Require a new decoder for resource changes.
-		if d.config.output_storage == .Device do return .Unsupported
 		if !reset do return .Unsupported
 		destroy_decoder(&d.backend)
 		d.parameters_dirty = true
@@ -245,7 +238,6 @@ h265_ensure_backend :: proc(
 			max_references   = slots - 1,
 			device_index     = d.config.device_index,
 			max_packet_bytes = limit,
-			output_storage   = d.config.output_storage,
 			shared_context   = d.config.shared_context,
 		}
 		if err := init_decoder(&d.backend, config); err != .None do return err
@@ -451,7 +443,7 @@ h265_receive :: proc(d: ^H265_Decoder, decoded: Decoder_Frame, receiver: H265_Re
 	p := d.in_flight[0]
 	ordered_remove(&d.in_flight, 0)
 	frame := p.frame
-	frame.surface, frame.storage_bits, frame.strides = decoded.surface, decoded.storage_bits, decoded.strides
+	frame.storage_bits, frame.strides = decoded.storage_bits, decoded.strides
 	crop_planes(&frame, decoded.planes)
 	if len(d.display) > 0 && d.display[0] == p.id {
 		ordered_remove(&d.display, 0)
@@ -465,7 +457,6 @@ h265_receive :: proc(d: ^H265_Decoder, decoded: Decoder_Frame, receiver: H265_Re
 	}
 	for plane, i in decoded.planes do q.planes[i] = slice.clone(plane)
 	crop_planes(&q.frame, q.planes)
-	q.frame.surface = {} // the queued host copy has no retained device surface
 	append(&d.held, q)
 }
 

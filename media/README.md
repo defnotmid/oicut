@@ -124,10 +124,10 @@ Use one submitting owner per pool; do not run concurrent or nested codec calls
 through the same pool. Native decoders and AAC do not use this binding for
 within-stream parallelism.
 
-Host video input is planar Y/U/V, with byte strides and explicit `storage_bits`.
-Native HEVC host output uses bytes for 8-bit video and 16-bit storage for deeper
-video; Vulkan HEVC host output uses 16-bit storage even for 8-bit video; native
-AVC uses bytes. Decoder outputs are cropped views. Callbacks borrow
+Video input is planar Y/U/V, with byte strides and explicit `storage_bits`.
+Native HEVC output uses bytes for 8-bit video and 16-bit storage for deeper
+video; Vulkan HEVC output uses 16-bit storage even for 8-bit video; native AVC
+uses bytes. Decoder outputs are cropped views. Callbacks borrow
 frame/packet/sample storage only until they return; copy data you need to retain.
 Native HEVC promptly releases display pictures while preserving DPB references.
 Native HEVC borrows aligned 16-bit input with positive even byte strides and
@@ -149,54 +149,20 @@ three pictures in flight: the first two calls publish nothing, each later call
 publishes the picture two calls back, and drain publishes the rest. Both
 publication modes retain the common callback-only lifetime.
 
-For GPU image processing, set `output_storage=.Device` before opening. During
-the video callback, `vulkan.surface(frame)` returns the typed `vulkan.Surface`:
-its Vulkan device, dispatch table, compute queue, sampled Y/UV views and a
-readiness timeline semaphore/value. Wait on that timeline in the submitted
-compute work and complete it before returning. Preserve the exported image
-layout. With a provider-owned device, destroy consumer Vulkan objects before
-closing the decoder. Its device/dispatch stay stable until close; a shared
-Context keeps them alive until Context destruction. The picture is borrowed only
-for the callback. Device output currently requires no display reordering and refuses
-resource reconfiguration. Host output supports reordered frames. An H.264 SPS
-without a bitstream-restriction reorder bound implies the full DPB as reorder
-depth; when the container shows presentation order equals decode order (no
-composition offsets), set `Config.no_reordering` on the decoder so pictures are
-output as they complete and Device output is admitted. Encoders refuse it.
+An H.264 SPS without a bitstream-restriction reorder bound implies the full DPB
+as reorder depth; when the container shows presentation order equals decode
+order (no composition offsets), set `Config.no_reordering` on the decoder so
+pictures are output as they complete. Encoders refuse it.
 
-For multiple sessions and external compute, initialize a stable `vulkan.Context`
+To share one GPU among several sessions, initialize a stable `vulkan.Context`
 with the required decode/encode `vulkan.Request` list, then supply
 `vulkan.provider(&shared)` to `media.open`. Probing and opening use that Context's
 physical device and dispatch; they do not select another GPU. `Provider.user`
 is the borrowed binding passed to both provider callbacks. The common `Config`
 stays independent of backend types. Lazy decoder frontends retain the Context
 before the first SPS; `vulkan.destroy_context` returns `Busy` while sessions hold
-it. Close every bound session and destroy external Vulkan objects before
-destroying the Context. `vulkan.context_descriptor` exports the shared device,
-dispatch, memory query and compute queue for caller-owned processing resources.
-Serialize common API calls and external submissions on these queues.
-
-Vulkan encoding also accepts `storage=.Device` with a same-device NV12/P010
-`vulkan.Surface` in `frame.surface`. Match the encoder's bit depth, provide accurate
-image extents and even visible crop coordinates, and preserve the declared
-`GENERAL` or `TRANSFER_SRC_OPTIMAL` layout. The image needs `TRANSFER_SRC` usage
-and must be accessible on the exported compute queue family. A decoder surface or a
-generic caller-owned transfer image can supply it; video image usage/profile
-metadata is not required for the input. Supply a timeline readiness semaphore
-and positive value for pending producer work, or leave both zero after completing
-the producer on that queue. Encoding copies visible samples and clamped edge
-padding entirely on the GPU, then borrows the compressed host packet to the
-callback. Native encoding refuses Device input before consuming codec state.
-
-The public [shader-consumer gate](../tests/media_surface.odin) uses this API
-and the exported dispatch to sample decoded pictures; downloading its results
-is only pixel verification. The [shared-device gate](../tests/media_pipeline.odin)
-compares direct resident decode/encode with host upload on the same GPU. The
-[compute-producer gate](../tests/media_compute_pipeline.odin) packs sampled
-planes with Slang into a device-local transfer buffer, copies them to a generic
-caller-owned image and passes it to Device encoding. Its resident branch has no
-pixel download/upload; it compares the resulting bitstream and decoded pixels
-against the same-GPU host path. These gates use no private GPU resource helpers.
+it. Close every bound session before destroying the Context. Serialize common
+API calls on its sessions.
 
 ProRes, VP9, AV1 (a temporal unit) and FLAC take one container sample per
 packet with `Framing.Frame`; AV1's `av1C` configuration OBUs may be sent
@@ -297,13 +263,6 @@ odin build tests/media_gpu.odin -file -o:speed -define:OICUT_PATENTED=true -out:
 /tmp/oicut-media-gpu --hardware /tmp/oicut-media h264 8 15 37
 ffmpeg -v error -i /tmp/oicut-media.264 -f rawvideo -pix_fmt yuv420p -y /tmp/oicut-media-reference.yuv
 cmp /tmp/oicut-media.yuv /tmp/oicut-media-reference.yuv
-odin build tests/media_surface.odin -file -o:speed -out:/tmp/oicut-media-surface
-/tmp/oicut-media-surface /tmp/oicut-media.264 h264 320 240 8 /tmp/oicut-media-shader.yuv
-cmp /tmp/oicut-media-shader.yuv /tmp/oicut-media-reference.yuv
-odin build tests/media_pipeline.odin -file -o:speed -out:/tmp/oicut-media-pipeline
-/tmp/oicut-media-pipeline /tmp/oicut-media.264 h264 320 240 8 /tmp/oicut-media-pipeline
-odin build tests/media_compute_pipeline.odin -file -o:speed -out:/tmp/oicut-media-compute-pipeline
-/tmp/oicut-media-compute-pipeline /tmp/oicut-media.264 h264 320 240 8 /tmp/oicut-media-compute
 ```
 
 `media_gpu` also accepts `h265`, depth 8/10, GOP/frame count and optional width/

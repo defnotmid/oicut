@@ -183,22 +183,6 @@ h264_declared_format_admission :: proc(t: ^testing.T) {
 	p: avc.Picture_Parameter_Set
 	testing.expect_value(t, h264_ensure_backend(&d, &s, &p, true), Error.Unsupported)
 	testing.expect(t, !d.backend.initialized)
-	// Exported consumer resources use this VkDevice through session close.
-	// A changing SPS cannot destroy/recreate it underneath those resources.
-	d.config.profile_idc = 0
-	d.config.output_storage = .Device
-	d.backend.initialized = true
-	d.backend.config = {
-		width       = 16,
-		height      = 16,
-		profile_idc = 66,
-		dpb_slots   = 2,
-	}
-	s.width, s.macroblock_columns = 32, 2
-	testing.expect_value(t, h264_ensure_backend(&d, &s, &p, true), Error.Unsupported)
-	testing.expect(t, d.backend.initialized && d.backend.config.width == 16)
-	// This unit admission test allocated no device resources.
-	d.backend.initialized = false
 }
 
 when #config(OICUT_GPU_AVC_TEST, false) {

@@ -24,7 +24,6 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 	if config.operation == .Encode {
 		if depth != 8 do return .Unsupported
 	} else {
-		if config.output_storage != .Host do return .Unsupported
 		if depth != 8 && (config.codec == .H264 || depth != 10) do return .Unsupported
 	}
 	return platform_probe(config)

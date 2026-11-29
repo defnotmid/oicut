@@ -18,12 +18,7 @@ Error :: enum {
 	Checkpoint_Output_Unavailable,
 	Checkpoint_Reference_Overwritten,
 	Checkpoint_Unavailable,
-	Unsupported_Platform,
-	Unsupported_Device,
-	Vulkan_Unavailable,
-	Memory_Placement_Unavailable,
 	Allocation_Failed,
-	Driver_Error,
 }
 
 error_description :: proc(err: Error) -> string {
@@ -37,7 +32,7 @@ error_description :: proc(err: Error) -> string {
 	case .Invalid_State:
 		return "operation is invalid in the current encoder state"
 	case .Busy:
-		return "encoder or compute work is already active"
+		return "the encoder is already initialized or a frame is active"
 	case .First_Frame_Must_Be_IDR:
 		return "the first frame must be IDR"
 	case .Output_Required:
@@ -60,18 +55,8 @@ error_description :: proc(err: Error) -> string {
 		return "checkpoint reference was overwritten"
 	case .Checkpoint_Unavailable:
 		return "no retained checkpoint precedes the edited frame"
-	case .Unsupported_Platform:
-		return "Vulkan compute is unsupported on this platform"
-	case .Unsupported_Device:
-		return "GPU lacks the required compute features"
-	case .Vulkan_Unavailable:
-		return "Vulkan loader or physical device is unavailable"
-	case .Memory_Placement_Unavailable:
-		return "requested coherent mapped memory placement is unavailable"
 	case .Allocation_Failed:
 		return "encoder resource allocation failed"
-	case .Driver_Error:
-		return "Vulkan compute driver operation failed"
 	}
 	return "unknown encoder error"
 }

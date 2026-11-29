@@ -39,8 +39,7 @@ receive :: proc(frame: media.Video_Frame, user: rawptr) {
 	if frame.width != j.width ||
 	   frame.height != j.height ||
 	   frame.bit_depth != 8 ||
-	   frame.chroma != .YUV420 ||
-	   frame.storage != .Host {
+	   frame.chroma != .YUV420 {
 		j.err = .Invalid_Input; return
 	}
 	if !j.verify do return

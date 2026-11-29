@@ -221,7 +221,6 @@ av1_ensure_backend :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header, receiver: AV1_
 			max_references   = av1.REFS_PER_FRAME,
 			device_index     = d.config.device_index,
 			max_packet_bytes = limit,
-			output_storage   = .Host,
 			shared_context   = d.config.shared_context,
 			film_grain       = grain,
 		}

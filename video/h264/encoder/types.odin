@@ -62,7 +62,7 @@ Encoder_State :: struct {
 	frames_coded:       int,
 	source:             h264.YUV_Buffer, // frame being coded, macroblock aligned with replicated edges
 	macroblocks:        #soa[]h264.Macroblock,
-	pictures:           []Encoder_Picture, // references + retained checkpoint slots + two writable/in-flight slots
+	pictures:           []Encoder_Picture, // references + retained checkpoint slots + one writable slot
 	curr:               ^Encoder_Picture,
 	refs:               [4]^Encoder_Picture, // most recent first
 	num_refs:           int,
@@ -79,7 +79,6 @@ Encoder_State :: struct {
 	checkpoint_serial:  u64,
 	epoch:              u64,
 	output_stream:      ^[dynamic]u8, // caller-owned stream; checkpoints belong to this history
-	compute:            ^Compute_State,
 }
 
 Encoder_Phase :: enum {
@@ -99,7 +98,6 @@ Encoder_Frame :: struct {
 	idr_pic_id:      u32,
 	qp:              i32,
 	num_slices:      int,
-	compute_started: bool,
 }
 
 Encoder_Checkpoint :: struct {

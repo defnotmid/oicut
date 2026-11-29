@@ -21,7 +21,6 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 		if depth != 8 || config.alpha do return .Unsupported
 		return ODIN_OS == .Darwin ? .None : .Unavailable // open admits the hardware encoder
 	}
-	if config.output_storage != .Host do return .Unsupported
 	if config.codec == .H264 {
 		if depth != 8 do return .Unsupported
 		if config.profile_idc != 0 && config.profile_idc != 66 && config.profile_idc != 77 && config.profile_idc != 100 do return .Unsupported
@@ -92,7 +91,6 @@ receive :: proc(frame: Frame, user: rawptr) {
 		storage_bits = frame.storage_bits,
 		chroma       = .YUV420,
 		poc          = frame.poc,
-		storage      = .Host,
 	}
 	for i in 0 ..< 3 do out.planes[i] = {frame.planes[i], frame.strides[i]}
 	receiver.video(out, receiver.user)
@@ -176,7 +174,7 @@ drain_encoder :: proc(session: ^media.Session, receiver: media.Receiver) -> medi
 @(private)
 encode_videotoolbox :: proc(session: ^media.Session, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
 	s := (^State)(session.state)
-	if frame.storage != .Host || frame.storage_bits != 8 do return .Unsupported
+	if frame.storage_bits != 8 do return .Unsupported
 	chroma := Encoder_Chroma {
 		planes      = {frame.planes[1].data, frame.planes[2].data},
 		strides     = {frame.planes[1].stride, frame.planes[2].stride},

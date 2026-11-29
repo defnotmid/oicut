@@ -39,10 +39,10 @@ init_encoder :: proc(
 	if state.macroblocks.type == nil || len(state.macroblocks) != state.macroblock_count do return .Allocation_Failed
 	state.source = h264.alloc_yuv_buffer(coded_w, coded_h, allocator)
 	if raw_data(state.source.memory) == nil {state.source = {}; return .Allocation_Failed}
-	// Active references, retained checkpoints, one canceled GPU slot and one writer.
+	// Active references, retained checkpoints and one writer.
 	state.pictures = make(
 		[]Encoder_Picture,
-		state.config.num_ref_frames * (state.config.checkpoint_capacity + 1) + 2,
+		state.config.num_ref_frames * (state.config.checkpoint_capacity + 1) + 1,
 		allocator,
 	)
 	if raw_data(state.pictures) == nil {state.pictures = nil; return .Allocation_Failed}
@@ -101,9 +101,9 @@ encoder_config_error :: proc(config: Encoder_Config) -> Error {
 	uv_bytes := uv_stride * uv_rows
 	if uv_bytes > max(int) / 2 || luma_bytes > max(int) - 2 * uv_bytes do return .Invalid_Config
 	refs := clamp(config.num_ref_frames, 1, 4)
-	if max(config.checkpoint_capacity, 0) > (max(int) - 2) / refs - 1 do return .Invalid_Config
+	if max(config.checkpoint_capacity, 0) > (max(int) - 1) / refs - 1 do return .Invalid_Config
 	if max(config.checkpoint_capacity, 0) > max(int) / size_of(Encoder_Checkpoint) do return .Invalid_Config
-	if refs * (max(config.checkpoint_capacity, 0) + 1) + 2 > max(int) / size_of(Encoder_Picture) do return .Invalid_Config
+	if refs * (max(config.checkpoint_capacity, 0) + 1) + 1 > max(int) / size_of(Encoder_Picture) do return .Invalid_Config
 	return .None
 }
 
@@ -113,8 +113,6 @@ destroy_encoder :: proc(state: ^Encoder_State) {
 	// The context override must be in this procedure's scope. An override in
 	// the conditional scope ends before the owned plain slices are deleted.
 	context.allocator = allocator
-	if state.compute !=
-	   nil {compute_allocator := state.compute.allocator; destroy_compute(state.compute); free(state.compute, compute_allocator)}
 	delete(state.macroblocks)
 	h264.free_yuv_buffer(&state.source)
 	for &pic in state.pictures {
@@ -442,14 +440,6 @@ complete_encode_frame_work :: proc(state: ^Encoder_State, pool: ^common.Work_Poo
 		ready, err := advance_encode_frame(state, state.macroblock_count, pool)
 		if err != .None {cancel_encode_frame(state); return err}
 		if ready do break
-		// Deblocking on the GPU: sleep until its submission retires.
-		if state.compute != nil && state.frame.phase == .Filtering {
-			if err = wait_compute(state.compute); err != .None {
-				state.error_detail = state.compute.error_detail
-				cancel_encode_frame(state)
-				return err
-			}
-		}
 	}
 	return .None
 }
@@ -472,7 +462,6 @@ begin_encode_frame :: proc(
 	candidate: ^Encoder_Picture
 	for &pic in state.pictures {
 		used := pic.pins > 0
-		if c := state.compute; c != nil && c.active && c.slot == pic.slot do used = true
 		for r in 0 ..< state.num_refs do if state.refs[r] == &pic do used = true
 		if !used {
 			candidate = &pic
@@ -562,37 +551,7 @@ advance_encode_frame :: proc(
 		return false, .None
 	}
 	if !state.config.disable_deblocking {
-		if c := state.compute; c != nil {
-			if !state.frame.compute_started {
-				if retired, e := advance_compute(c); e != .None || !retired {
-					state.error_detail = c.error_detail
-					return false, e
-				}
-				if e := begin_compute_deblock(
-					c,
-					state.macroblocks,
-					state.curr.slot,
-					state.curr.generation,
-					{0, 0},
-				); e != .None {
-					state.error_detail = c.error_detail
-					return false, e
-				}
-				state.frame.compute_started = true
-			}
-			if done, e := advance_compute(c); e != .None || !done {
-				state.error_detail = c.error_detail
-				return false, e
-			}
-		} else {
-			h264.deblock_picture(
-				state.macroblocks,
-				&state.curr.buf,
-				state.macroblock_columns,
-				state.macroblock_rows,
-				{0, 0},
-			)
-		}
+		h264.deblock_picture(state.macroblocks, &state.curr.buf, state.macroblock_columns, state.macroblock_rows, {0, 0})
 	}
 	h264.expand_picture(&state.curr.buf)
 	if pool != nil {
@@ -674,7 +633,6 @@ promote_committed_frame :: proc(state: ^Encoder_State) {
 }
 
 cancel_encode_frame :: proc(state: ^Encoder_State) -> Error {
-	if state.compute != nil do cancel_compute(state.compute)
 	if state.frame.phase == .Idle do return .None
 	state.epoch += 1
 	state.frame = {}

@@ -30,13 +30,12 @@ Operation :: enum {
 	Encode,
 }
 Request :: struct {
-	codec:           Codec,
-	operation:       Operation,
-	width, height:   int,
-	bit_depth:       int,
-	profile_idc:     int, // AV1: 0, Main
-	require_compute: bool, // resident output needs a usable compute queue
-	film_grain:      bool, // AV1: the decoder applies film grain to its output
+	codec:         Codec,
+	operation:     Operation,
+	width, height: int,
+	bit_depth:     int,
+	profile_idc:   int, // AV1: 0, Main
+	film_grain:    bool, // AV1: the decoder applies film grain to its output
 }
 Capability :: struct {
 	device_index:                                 int,
@@ -493,20 +492,8 @@ operational_resources_supported :: proc(
 	c: Decode_Capabilities
 	chain_decode_capabilities(&c, r.codec)
 	if d.i.GetPhysicalDeviceVideoCapabilitiesKHR(physical, &profile.info, &c.caps) != .SUCCESS || .DPB_AND_OUTPUT_DISTINCT not_in c.decode.flags || .SEPARATE_REFERENCE_IMAGES not_in c.caps.flags do return false
-	usage: vk.ImageUsageFlags = {.VIDEO_DECODE_DST_KHR, .TRANSFER_SRC}
-	flags: vk.ImageCreateFlags
-	if r.require_compute {
-		usage += {.SAMPLED}
-		flags += {.MUTABLE_FORMAT}
-		if d.i.GetPhysicalDeviceFormatProperties == nil do return false
-		for plane in ([2]vk.Format{r.bit_depth == 10 ? .R16_UNORM : .R8_UNORM, r.bit_depth == 10 ? .R16G16_UNORM : .R8G8_UNORM}) {
-			p: vk.FormatProperties
-			d.i.GetPhysicalDeviceFormatProperties(physical, plane, &p)
-			if .SAMPLED_IMAGE not_in p.optimalTilingFeatures do return false
-		}
-	}
 	return(
-		supports_physical_format(d, physical, &profiles, format, usage, flags) &&
+		supports_physical_format(d, physical, &profiles, format, {.VIDEO_DECODE_DST_KHR, .TRANSFER_SRC}) &&
 		supports_physical_format(d, physical, &profiles, format, {.VIDEO_DECODE_DPB_KHR}) \
 	)
 }
@@ -554,6 +541,5 @@ video_queue :: proc(
 		if compute < 0 && .COMPUTE in q.queueFamilyProperties.queueFlags do compute = i
 	}
 	if compute >= 0 do transfer = compute
-	else if r.require_compute do transfer = -1
 	return
 }

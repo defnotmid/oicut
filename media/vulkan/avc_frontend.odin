@@ -11,7 +11,6 @@ H264_Decoder_Config :: struct {
 	width, height, bit_depth: int, // zero accepts the stream's value
 	profile_idc:              int, // zero accepts the stream's profile
 	max_packet_bytes:         int, // zero admits up to 128 MiB per coded picture
-	output_storage:           Output_Storage,
 	no_reordering:            bool, // the caller asserts the stream has no reordered pictures
 }
 H264_Receiver :: proc(frame: H264_Frame, user: rawptr)
@@ -120,7 +119,7 @@ h264_receive :: proc(d: ^H264_Decoder, decoded: Decoder_Frame, receiver: H264_Re
 	h264_emit(d, receiver, user) // held pictures due before this one
 	q := d.in_flight[0]
 	ordered_remove(&d.in_flight, 0)
-	q.frame.surface, q.frame.storage_bits, q.frame.strides = decoded.surface, decoded.storage_bits, decoded.strides
+	q.frame.storage_bits, q.frame.strides = decoded.storage_bits, decoded.strides
 	if len(d.display) > 0 && d.display[0].pic_id == q.pic_id {
 		crop_planes(&q.frame, decoded.planes)
 		q.frame.poc = int(d.display[0].poc)
@@ -129,11 +128,8 @@ h264_receive :: proc(d: ^H264_Decoder, decoded: Decoder_Frame, receiver: H264_Re
 		return
 	}
 	if !h264_awaited(d, q.pic_id) do return
-	if d.config.output_storage == .Host {
-		for plane, k in decoded.planes do q.planes[k] = slice.clone(plane)
-		crop_planes(&q.frame, q.planes)
-		q.frame.surface = {}
-	}
+	for plane, k in decoded.planes do q.planes[k] = slice.clone(plane)
+	crop_planes(&q.frame, q.planes)
 	append(&d.held, q)
 }
 
@@ -188,13 +184,11 @@ h264_ensure_backend :: proc(
 	   (d.config.width != 0 && d.config.width != s.width) ||
 	   (d.config.height != 0 && d.config.height != s.height) ||
 	   (d.config.profile_idc != 0 && d.config.profile_idc != int(s.profile)) {return .Unsupported}
-	if d.config.output_storage == .Device && d.syntax.max_reorder != 0 do return .Unsupported
 	if d.backend.initialized &&
 	   (d.backend.config.width != w ||
 			   d.backend.config.height != h ||
 			   d.backend.config.profile_idc != int(s.profile) ||
 			   d.backend.config.dpb_slots != slots) {
-		if d.config.output_storage == .Device do return .Unsupported
 		if !reset do return .Unsupported
 		if err := h264_drain_backend(d, receiver, user); err != .None do return err
 		destroy_decoder(&d.backend)
@@ -213,7 +207,6 @@ h264_ensure_backend :: proc(
 			max_references   = slots - 1,
 			device_index     = d.config.device_index,
 			max_packet_bytes = limit,
-			output_storage   = d.config.output_storage,
 			shared_context   = d.config.shared_context,
 		}
 		if err := init_decoder(&d.backend, config); err != .None do return err
@@ -382,7 +375,6 @@ decode_h264_nal :: proc(
 		avcd.activate_sequence_parameter_set_metadata(state, s)
 		if s.max_reference_frames > 16 || state.dpb_size > 16 do return .Unsupported
 		if header.slice_type == .B && state.max_reorder == 0 && !state.no_reordering do state.max_reorder = state.dpb_size
-		if d.config.output_storage == .Device && state.max_reorder != 0 do return .Unsupported
 		if _, reason := avcd.start_picture_metadata(state, s, &header); reason != .None do return .Unsupported
 		state.current_sequence_parameter_set_id = state.active_sequence_parameter_set_id
 		state.current_picture_parameter_set_id = state.active_picture_parameter_set_id

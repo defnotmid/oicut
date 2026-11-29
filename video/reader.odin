@@ -666,7 +666,7 @@ on_frame :: proc(f: media.Video_Frame, user: rawptr) {
 		r.video.color = c
 		r.color_from_frames = false
 	}
-	if pts < r.want_from || f.storage != .Host do return
+	if pts < r.want_from do return
 	color := r.video.color
 	// Matrix 0, H.273's identity, marks G, B, R planes (VP9 sRGB).
 	if f.color.primaries != 0 && f.color.matrix_coeffs == 0 do color.matrix_coeffs = 0

@@ -373,7 +373,6 @@ copy_frame :: proc(s: ^State, base: [^]u8, pitch: int, receiver: media.Receiver)
 		storage_bits = 8 * bytes,
 		chroma       = .YUV420,
 		poc          = s.frames,
-		storage      = .Host,
 		planes       = {{s.planes[0][:], w * bytes}, {s.planes[1][:], cw * bytes}, {s.planes[2][:], cw * bytes}},
 	}
 	s.frames += 1
@@ -461,7 +460,7 @@ fill_nv12 :: proc(dst: []u8, user: rawptr) {
 @(private)
 encode_session :: proc(session: ^media.Session, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
 	s := (^State)(session.state)
-	if frame.storage != .Host || frame.storage_bits != 8 || frame.chroma != .YUV420 do return .Unsupported
+	if frame.storage_bits != 8 || frame.chroma != .YUV420 do return .Unsupported
 	if frame.width != s.width || frame.height != s.height do return .Invalid_Input
 	com()
 	frame := frame

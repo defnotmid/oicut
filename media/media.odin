@@ -63,10 +63,6 @@ Chroma :: enum {
 	YUV444,
 	Monochrome,
 }
-Storage :: enum {
-	Host,
-	Device,
-}
 Framing :: enum {
 	Annex_B,
 	NAL,
@@ -112,8 +108,7 @@ Config :: struct {
 	profile_idc:                     int, // decode: indexed source profile for hardware admission; 0 is unspecified
 	// decode: the container shows presentation order equals decode order
 	// (no reordered samples). H.264 then outputs each picture as soon as it
-	// completes even when the SPS declares no reorder bound, which device
-	// output requires.
+	// completes even when the SPS declares no reorder bound.
 	no_reordering:                   bool,
 	chroma:                          Chroma,
 	// encode: colour description written to the SPS VUI, so players convert
@@ -121,7 +116,6 @@ Config :: struct {
 	color:                           Color,
 	// encode: nominal frame rate for level selection; zero means unspecified.
 	frame_rate_num, frame_rate_den:  int,
-	output_storage:                  Storage, // decode: Host views or provider-native Device surfaces
 	qp:                              i32,
 	gop_size:                        int, // 0 uses the provider default; 1 requests all-intra encoding.
 	sample_rate, channels, bit_rate: int,
@@ -158,7 +152,6 @@ Video_Frame :: struct {
 	// Video's own layout) and planes[2] is unused.
 	chroma_interleaved:                        bool,
 	poc:                                       int,
-	storage:                                   Storage,
 	// Alpha with the luma plane's size, depth and storage; empty without
 	// alpha (decode: ProRes 4444, VP9 with an alpha stream, HEVC with an
 	// auxiliary alpha layer, decoded natively).
@@ -170,9 +163,6 @@ Video_Frame :: struct {
 	// zero primaries when it has none. Matrix 0 (identity) marks RGB
 	// stored as G, B, R planes.
 	color:                                     Color,
-	// Device surfaces are interpreted by the selected provider, never as CPU
-	// pointers. A provider must document synchronization and borrowing rules.
-	surface:                                   rawptr,
 }
 Audio_Frame :: struct {
 	samples:                                    []f32, // interleaved; exactly samples_per_channel*channels values
@@ -423,7 +413,6 @@ chroma_subsampling :: proc(chroma: Chroma) -> (int, int) {
 
 validate_frame :: proc(frame: Video_Frame) -> Error {
 	if frame.width <= 0 || frame.height <= 0 do return .Invalid_Input
-	if frame.storage == .Device do return frame.surface != nil ? .None : .Invalid_Input
 	if frame.storage_bits != 8 && frame.storage_bits != 16 do return .Invalid_Input
 	if frame.bit_depth <= 0 || frame.bit_depth > frame.storage_bits do return .Invalid_Input
 	if frame.chroma_interleaved && frame.chroma != .YUV420 do return .Invalid_Input

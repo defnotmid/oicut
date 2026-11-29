@@ -94,9 +94,6 @@ borrowed_encode_invalid_inputs_return_no_packet_without_loading :: proc(t: ^test
 	testing.expect(t, packet == nil)
 	packet, error = encode_frame16_borrowed(&e, {}, {}, {})
 	testing.expect_value(t, error, Error.Invalid_Argument)
-	testing.expect(t, packet == nil)
-	packet, error = encode_surface_borrowed(&e, {}, 0, 0)
-	testing.expect_value(t, error, Error.Invalid_Argument)
 	testing.expect(
 		t,
 		packet == nil && raw_data(e.packet_buffer) == nil && !e.initialized && !e.failed,

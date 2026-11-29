@@ -392,43 +392,6 @@ must_not_probe :: proc(config: media.Config, user: rawptr) -> media.Error {panic
 	)}
 
 @(test)
-test_native_device_input_is_rejected_before_consumption :: proc(t: ^testing.T) {
-	cfg := media.default_config(OICUT_NATIVE_H264 ? .H264 : .VP9, .Encode)
-	cfg.width, cfg.height, cfg.preference = 16, 16, .Native
-	session: media.Session
-	testing.expect_value(
-		t,
-		media.open(&session, cfg, []media.Provider{provider()}),
-		media.Error.None,
-	)
-	defer media.close(&session)
-	// This is deliberately not a Vulkan descriptor: native must reject it
-	// before interpreting provider-specific storage or advancing the encoder.
-	dummy: u8
-	frame := media.Video_Frame {
-		width     = 16,
-		height    = 16,
-		bit_depth = 8,
-		chroma    = .YUV420,
-		storage   = .Device,
-		surface   = &dummy,
-	}
-	testing.expect_value(t, media.encode_video(&session, frame, {}), media.Error.Unsupported)
-	when OICUT_NATIVE_H264 {
-		testing.expect(t, !session.failed && ((^State)(session.state)).avc_encoder.frames_coded == 0)
-	}
-	buffers: [3][1024]u8
-	testing.expect_value(
-		t,
-		media.encode_video(&session, test_video_input(cfg, 0, &buffers), {}),
-		media.Error.None,
-	)
-	when OICUT_NATIVE_H264 {
-		testing.expect(t, ((^State)(session.state)).avc_encoder.frames_coded == 1)
-	}
-}
-
-@(test)
 test_selection_fallback_and_owned_allocator :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)

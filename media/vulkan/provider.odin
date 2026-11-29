@@ -39,7 +39,7 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 	if config.alpha do return .Unsupported // single-layer sessions
 	if config.chroma != .YUV420 || config.codec != .H264 && config.codec != .H265 && config.codec != .AV1 do return .Unsupported
 	// AV1 shows hidden frames again from host copies.
-	if config.codec == .AV1 && (config.operation != .Decode || config.output_storage != .Host || config.profile_idc != 0) do return .Unsupported
+	if config.codec == .AV1 && (config.operation != .Decode || config.profile_idc != 0) do return .Unsupported
 	depth := config.bit_depth == 0 ? 8 : config.bit_depth
 	if depth != 8 && depth != 10 || config.codec == .H264 && depth != 8 do return .Unsupported
 	codec: Codec
@@ -64,7 +64,6 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 			height = config.height,
 			bit_depth = depth,
 			profile_idc = config.profile_idc,
-			require_compute = config.operation == .Decode && config.output_storage == .Device,
 		},
 		(^Context)(user),
 	)
@@ -131,7 +130,6 @@ open_vulkan :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 				bit_depth = config.bit_depth == 0 ? 8 : config.bit_depth,
 				profile_idc = config.profile_idc,
 				device_index = -1,
-				output_storage = config.output_storage == .Host ? .Host : .Device,
 				shared_context = shared,
 			},
 		); err != .None {free(s); return map_error(err)}
@@ -144,7 +142,6 @@ open_vulkan :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 				bit_depth = config.bit_depth == 0 ? 8 : config.bit_depth,
 				profile_idc = config.profile_idc,
 				device_index = -1,
-				output_storage = config.output_storage == .Host ? .Host : .Device,
 				shared_context = shared,
 				no_reordering = config.no_reordering,
 			},
@@ -167,14 +164,7 @@ encode_video_vulkan :: proc(
 	s := (^State)(session.state)
 	packet: []u8
 	err: Error
-	if frame.storage == .Device {
-		packet, err = encode_surface_borrowed(
-			&s.encoder,
-			(^Surface)(frame.surface)^,
-			frame.crop_x,
-			frame.crop_y,
-		)
-	} else if frame.chroma_interleaved {
+	if frame.chroma_interleaved {
 		if frame.storage_bits != 8 do return .Unsupported
 		packet, err = encode_frame_borrowed(&s.encoder, {frame.planes[0].data, frame.planes[0].stride}, {frame.planes[1].data, frame.planes[1].stride})
 	} else if frame.storage_bits == 8 {
@@ -227,27 +217,18 @@ drain_vulkan :: proc(session: ^media.Session, receiver: media.Receiver) -> media
 			if receiver.packet != nil do receiver.packet({data = packet, framing = .Annex_B}, receiver.user)
 		}
 	}
-	sink := Decode_Sink {
-		receiver = receiver,
-		storage  = session.config.output_storage,
-	}
+	sink := receiver // the decoders take its address as their callback data
 	if session.config.codec == .H264 do return map_error(flush_h264_decoder(&state.avc_decoder, receive_video, &sink))
 	if session.config.codec == .AV1 do return map_error(flush_av1_decoder(&state.av1_decoder, receive_video, &sink))
 	return map_error(flush_h265_decoder(&state.decoder, receive_video, &sink))
-}
-
-@(private)
-Decode_Sink :: struct {
-	receiver: media.Receiver,
-	storage:  media.Storage,
 }
 
 // One callback for every hardware decoder: they share Decoder_Frame,
 // whose host planes already have media.Video_Frame's shape.
 @(private)
 receive_video :: proc(decoded: Decoder_Frame, user: rawptr) {
-	sink := (^Decode_Sink)(user)
-	if sink.receiver.video == nil do return
+	receiver := (^media.Receiver)(user)
+	if receiver.video == nil do return
 	frame := media.Video_Frame {
 		width        = decoded.width,
 		height       = decoded.height,
@@ -259,31 +240,16 @@ receive_video :: proc(decoded: Decoder_Frame, user: rawptr) {
 		storage_bits = decoded.storage_bits,
 		chroma       = .YUV420,
 		poc          = decoded.poc,
-		storage      = sink.storage,
 	}
-	surface := decoded.surface
-	if frame.storage == .Device {
-		frame.surface = &surface
-	} else {
-		// Each plane runs from the crop origin to the end of its last visible
-		// row; chroma of an odd size (AV1) covers the last luma row and column.
-		b := decoded.storage_bits / 8
-		for i in 0 ..< 3 {
-			sub := i == 0 ? 1 : 2
-			rows, row_bytes := (decoded.height + sub - 1) / sub, (decoded.width + sub - 1) / sub * b
-			frame.planes[i] = {decoded.planes[i][:(rows - 1) * decoded.strides[i] + row_bytes], decoded.strides[i]}
-		}
+	// Each plane runs from the crop origin to the end of its last visible
+	// row; chroma of an odd size (AV1) covers the last luma row and column.
+	b := decoded.storage_bits / 8
+	for i in 0 ..< 3 {
+		sub := i == 0 ? 1 : 2
+		rows, row_bytes := (decoded.height + sub - 1) / sub, (decoded.width + sub - 1) / sub * b
+		frame.planes[i] = {decoded.planes[i][:(rows - 1) * decoded.strides[i] + row_bytes], decoded.strides[i]}
 	}
-	sink.receiver.video(frame, sink.receiver.user)
-}
-
-// A typed surface is valid only during the frame callback. It is decode-ready;
-// wait on ready_semaphore/ready_value on compute_queue before shader access.
-// Complete consumer work on that queue before returning. Images remain owned
-// by the codec and must not be destroyed or retained as unleased frame handles.
-surface :: proc(frame: media.Video_Frame) -> ^Surface {
-	if frame.storage != .Device do return nil
-	return (^Surface)(frame.surface)
+	receiver.video(frame, receiver.user)
 }
 
 @(private)
@@ -293,10 +259,7 @@ decode_vulkan :: proc(
 	receiver: media.Receiver,
 ) -> media.Error {
 	state := (^State)(session.state)
-	sink := Decode_Sink {
-		receiver = receiver,
-		storage  = session.config.output_storage,
-	}
+	sink := receiver // the decoders take its address as their callback data
 	if session.config.codec == .AV1 {
 		if packet.framing != .Frame do return .Invalid_Input
 		e := decode_av1_temporal_unit(&state.av1_decoder, packet.data, receive_video, &sink)

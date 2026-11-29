@@ -110,7 +110,6 @@ options_error :: proc(config: media.Config, options: Options) -> media.Error {
 
 probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 	if err := media.validate_config(config); err != .None do return err
-	if config.operation == .Decode && config.output_storage != .Host do return .Unsupported
 	depth := config.bit_depth == 0 ? 8 : config.bit_depth
 	switch config.codec {
 	case .H264:
@@ -790,12 +789,6 @@ map_avc_encoder_error :: proc(session: ^media.Session, err: avce.Error) -> media
 		return .Invalid_Input
 	case .Busy:
 		return .Busy
-	case .Unsupported_Platform, .Unsupported_Device, .Memory_Placement_Unavailable:
-		return .Unsupported
-	case .Vulkan_Unavailable:
-		return .Unavailable
-	case .Driver_Error:
-		return .Driver_Error
 	case:
 		return .Codec_Error
 	}
@@ -808,7 +801,6 @@ encode_video_native :: proc(
 	receiver: media.Receiver,
 ) -> media.Error {
 	s := (^State)(session.state)
-	if frame.storage != .Host do return .Unsupported
 	frame := frame
 	if frame.chroma_interleaved do split_chroma(s, &frame) or_return
 	if s.vp9_encoders[0] != nil do return encode_vp9(session, s, frame, receiver)

@@ -336,7 +336,6 @@ open_codec_context :: proc(config: media.Config) -> (ctx: rawptr, pix_fmt: c.int
 	depth := config.bit_depth == 0 ? 8 : config.bit_depth
 	if config.codec == .H264 && depth != 8 && depth != 10 do return nil, -1, .Unsupported
 	if config.codec == .H265 && depth != 8 && depth != 10 && depth != 12 do return nil, -1, .Unsupported
-	if config.operation == .Decode && config.output_storage != .Host do return nil, -1, .Unsupported
 	// Decoders take sides up to level 6 (16888); encoders up to 8192.
 	limit := config.operation == .Encode ? 8192 : 16888
 	if config.width > limit || config.height > limit do return nil, -1, .Unsupported
@@ -736,7 +735,6 @@ h264_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 			coded_height = sps.macroblock_rows * 16,
 			crop_x       = int(sps.crop_left) * sub_x,
 			crop_y       = int(sps.crop_top) * sub_y,
-			storage      = .Host,
 			color        = color,
 		},
 	})
@@ -954,7 +952,6 @@ h265_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 			crop_x       = int(sps.conf_win_left) * sub_x,
 			crop_y       = int(sps.conf_win_top) * sub_y,
 			poc          = int(poc),
-			storage      = .Host,
 			color        = color,
 		},
 	})
@@ -1113,7 +1110,6 @@ emit_encoded_packets :: proc(session: ^media.Session, s: ^State, receiver: media
 @(private)
 encode_avcodec :: proc(session: ^media.Session, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
 	s := (^State)(session.state)
-	if frame.storage != .Host do return .Unsupported
 	expected_storage := frame.bit_depth > 8 ? 16 : 8
 	if frame.storage_bits != expected_storage do return .Unsupported
 	api, _ := ensure_api()

@@ -90,13 +90,6 @@ context_rejects_unsupported_profiles_before_loading :: proc(t: ^testing.T) {
 @(test)
 context_uninitialized_consumers_reject_without_retaining :: proc(t: ^testing.T) {
 	c: Context
-	descriptor := context_descriptor(&c)
-	testing.expect(
-		t,
-		descriptor.device == nil &&
-		descriptor.device_api == nil &&
-		descriptor.compute_queue == nil,
-	)
 	list, error := probe_capabilities(
 		{codec = .H264, operation = .Decode, width = 384, height = 240, bit_depth = 8},
 		&c,
@@ -193,7 +186,6 @@ context_moved_owner_is_refused_without_touching_original :: proc(t: ^testing.T) 
 	moved := c
 	testing.expect_value(t, retain_context(&moved), Error.Invalid_Argument)
 	testing.expect_value(t, destroy_context(&moved), Error.Invalid_Argument)
-	testing.expect(t, context_descriptor(&moved).device_api == nil)
 	testing.expect(t, c.initialized && c.self == &c && c.device.a == &c.device.api && c.holds == 0)
 	testing.expect_value(t, destroy_context(&c), Error.None)
 }

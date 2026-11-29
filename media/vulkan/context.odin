@@ -9,8 +9,7 @@ Context_Config :: struct {
 }
 
 // A Context owns one loader, device and dispatch table. Keep it at a stable
-// address; sessions and exported descriptors borrow that owner. Calls and
-// external queue submission have one serialized submitting owner.
+// address; sessions borrow that owner. Calls have one serialized owner.
 Context :: struct {
 	device:       Device,
 	requests:     []Request,
@@ -20,16 +19,6 @@ Context :: struct {
 	self:         ^Context,
 	initialized:  bool,
 	allocator:    mem.Allocator,
-}
-
-Context_Descriptor :: struct {
-	device:                vk.Device,
-	physical_device:       vk.PhysicalDevice,
-	device_api:            ^vk.Device_VTable,
-	get_memory_properties: vk.ProcGetPhysicalDeviceMemoryProperties,
-	compute_queue:         vk.Queue,
-	compute_queue_family:  u32,
-	device_index:          int,
 }
 
 @(private)
@@ -84,15 +73,12 @@ init_context :: proc(c: ^Context, config: Context_Config) -> (err: Error) {
 		compatible := true
 		for requested in c.requests {
 			r := requested
-			// A shared context is also a compute owner; never export a
-			// transfer-only queue under the compute-queue contract.
-			r.require_compute = true
 			if _, _, _, error := query_capability(d, physical, r);
 			   error != .None {compatible = false; break}
 			if !operational_resources_supported(d, physical, requested) {compatible = false; break}
-			video, compute, status := video_queue(d, physical, r)
-			if video < 0 || compute < 0 {compatible = false; break}
-			transfer = compute
+			video, transfer_index, status := video_queue(d, physical, r)
+			if video < 0 || transfer_index < 0 {compatible = false; break}
+			transfer = transfer_index
 			found := false
 			for route in routes do if route.codec == r.codec && route.operation == r.operation {found = true; break}
 			if !found do append(&routes, Context_Route{codec = r.codec, operation = r.operation, queue_family = u32(video), query_status = status})
@@ -147,20 +133,6 @@ destroy_context :: proc(c: ^Context) -> Error {
 	delete(c.requests)
 	c^ = {}
 	return .None
-}
-
-context_descriptor :: proc(c: ^Context) -> Context_Descriptor {
-	if c == nil || !c.initialized || c.self != c do return {}
-	d := &c.device
-	return {
-		device = d.handle,
-		physical_device = d.physical,
-		device_api = d.a,
-		get_memory_properties = d.i.GetPhysicalDeviceMemoryProperties,
-		compute_queue = d.transfer_queue,
-		compute_queue_family = d.transfer_family,
-		device_index = c.device_index,
-	}
 }
 
 @(private)

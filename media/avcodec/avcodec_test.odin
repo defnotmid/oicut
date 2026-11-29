@@ -86,7 +86,6 @@ test_avcodec_round_trip_h264_and_h265 :: proc(t: ^testing.T) {
 				storage_bits = 8,
 				chroma       = .YUV420,
 				planes       = {{y_plane, 64}, {u_plane, 32}, {v_plane, 32}},
-				storage      = .Host,
 			}
 			testing.expect_value(t, media.encode_video(&encoder, vf, {packet = on_test_packet, user = &sink}), media.Error.None)
 		}
