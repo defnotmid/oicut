@@ -83,9 +83,9 @@ Device :: struct {
 // One Vulkan instance serves the process: the loader is opened once, the
 // instance created once, and neither is released. With the Khronos loader
 // (1.4.363), a vkCreateInstance on one thread while another thread was in
-// vkEnumerateInstanceExtensionProperties (SDL creating its GPU device) made
-// the loader call a null driver entry; each probe used to create and destroy
-// its own instance.
+// vkEnumerateInstanceExtensionProperties (another library creating its Vulkan
+// device) made the loader call a null driver entry; each probe used to create
+// and destroy its own instance.
 @(private)
 Shared_Instance :: struct {
 	once:              sync.Once,

@@ -5,10 +5,11 @@
 //   odin build viewer -collection:deps=.. -o:speed && ./viewer.bin [--native] [--fps N] FILE
 //
 // It runs on oplat (window/, gpu/ and audio/), from the directory beside
-// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.8.
+// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.9.
 //
 // Space pause, Left/Right seek 5 s (step a frame when paused), Home restart,
-// Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit.
+// Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit. The
+// letters are the keyboard layout's, wherever they sit.
 package viewer
 
 import common "../common"
@@ -22,7 +23,6 @@ import "core:time"
 import "deps:oplat/audio"
 import win "deps:oplat/window"
 
-DEFAULT_PATH :: "third_party/openh264/res/BA_MW_D.264"
 SEEK_SECONDS :: 5
 
 // Playback time from the wall clock; audio pulls it into line when present.
@@ -56,7 +56,7 @@ Player :: struct {
 }
 
 main :: proc() {
-	path := DEFAULT_PATH
+	path: string
 	preference := media.Preference.Automatic
 	raw_fps := 30.0
 	args := os.args[1:]
@@ -70,12 +70,15 @@ main :: proc() {
 				raw_fps = strconv.parse_f64(args[i]) or_else 30
 			}
 		case "-h", "--help":
-			fmt.println("usage: viewer [--native] [--fps N] FILE")
-			fmt.println("plays .mp4 .mov .m4a .webm .mkv .wav .flac .mp3 .opus .ogg, raw .264/.h264/.265/.hevc and .aac")
+			usage()
 			return
 		case:
 			path = args[i]
 		}
+	}
+	if path == "" {
+		usage()
+		os.exit(2)
 	}
 
 	pool: common.Static_Pool
@@ -136,7 +139,7 @@ main :: proc() {
 			case .Key_Down:
 				t := clock_now(&p.clock)
 				step := 1 / max(s.fps, 1)
-				#partial switch ev.key {
+				#partial switch ev.layout_key {
 				case .Escape, .Q:
 					running = false
 				case .Space:
@@ -192,6 +195,11 @@ main :: proc() {
 		screen_end(sc)
 		free_all(context.temp_allocator)
 	}
+}
+
+usage :: proc() {
+	fmt.println("usage: viewer [--native] [--fps N] FILE")
+	fmt.println("plays .mp4 .mov .m4a .webm .mkv .wav .flac .mp3 .opus .ogg, raw .264/.h264/.265/.hevc and .aac")
 }
 
 set_paused :: proc(p: ^Player, paused: bool) {

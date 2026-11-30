@@ -5,7 +5,7 @@
 #   bash viewer/shaders/build.sh   # oksl from ../oksl, or $OKSL_REPO
 set -euo pipefail
 cd "$(dirname "$0")"
-tag=v0.1.16
+tag=v0.1.20
 repo=$(realpath "${OKSL_REPO:-../../../oksl}")
 out=../../.work/oksl-$tag
 rm -rf "${out:?}"
