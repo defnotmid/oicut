@@ -47,7 +47,15 @@ video.destroy(&w)
   `Invalid_Config`.
 - **Frame rate:** `fps_num/fps_den` is exact; 30000/1001 is stored as 1001
   ticks of a 30000 Hz track. The timescale is the numerator doubled up to at
-  least 10 kHz (30/1 becomes 15360). Frames are constant-rate.
+  least 10 kHz (30/1 becomes 15360). A frame follows the one before by a
+  frame at this rate, unless `write_frame`, `write_i420` or `write_nv12` is
+  given its own time (`seconds`, from the start of the file, such as a
+  capture time): then a late or dropped frame leaves the frames after it on
+  time. A time is rounded to the timescale, and in WebM then down to the
+  millisecond, and must be at least one such step after the frame before
+  (`Invalid_Input` otherwise, with nothing written). The last frame lasts a
+  frame at the rate. A first frame after 0 starts the track there (MP4 with
+  an empty edit).
 - **Quality:** `qp` is a constant quantizer, 1..51, default 23. `gop` is the
   keyframe interval in frames; 0 means about one second. Hardware and native
   encoders produce different bitstreams at the same QP, so equal QP does not
@@ -264,8 +272,8 @@ video.close_reader(&r)
   with alpha returns it.
 - **Rotation:** frames are returned unrotated, as stored. Apply
   `Video_Info.rotation` (clockwise degrees) yourself.
-- **Variable frame rate:** reading is pts-based and handles VFR. Writing is
-  constant-rate.
+- **Variable frame rate:** reading is pts-based and handles VFR, and writing
+  takes each frame's time when given one (Frame rate above).
 - **Sample-rate conversion and channel mixing:** decoded PCM keeps the
   file's rate and channel layout. Resample and mix it (for example with
   fframes' Kaiser-sinc mixer) before writing at one standard rate.

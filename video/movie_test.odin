@@ -703,3 +703,74 @@ test_movie_chapters_round_trip :: proc(t: ^testing.T) {
 }
 
 
+
+// Frames written at their own times, as a capture's are (a late start, a
+// dropped frame's gap), read back at those times, and the frame after them
+// without a time follows at the configured rate. A time no later than the
+// frame before, NaN or negative, or in WebM within its millisecond, is
+// refused, and the writer goes on.
+@(private = "file")
+timed_round_trip :: proc(t: ^testing.T, codec: Video_Codec) {
+	W, H, FPS :: 64, 48, 30
+	times := [?]f64{0.012, 0.045, 0.080, 0.300, 0.333, 0.5, 1.25, 1.2834}
+	m: mp4.Memory_Stream
+	defer delete(m.data)
+	config := default_writer_config(W, H, FPS, 1)
+	config.codec, config.preference = codec, .Native
+	w: Writer
+	testing.expect_value(t, create_stream(&w, mp4.memory_stream(&m), config), Error.None)
+	rgba := make([]u8, W * H * 4)
+	defer delete(rgba)
+	for s, i in times {
+		fill_gradient(rgba, W, H, i)
+		testing.expect_value(t, write_frame(&w, rgba, W * 4, s), Error.None)
+		if i != 2 do continue
+		testing.expect_value(t, write_frame(&w, rgba, W * 4, s), Error.Invalid_Input)
+		testing.expect_value(t, write_frame(&w, rgba, W * 4, s - 0.01), Error.Invalid_Input)
+		testing.expect_value(t, write_frame(&w, rgba, W * 4, math.nan_f64()), Error.Invalid_Input)
+		testing.expect_value(t, write_frame(&w, rgba, W * 4, -1.0), Error.Invalid_Input)
+		if codec == .VP9 do testing.expect_value(t, write_frame(&w, rgba, W * 4, s + 0.0005), Error.Invalid_Input)
+	}
+	testing.expect_value(t, write_frame(&w, rgba, W * 4), Error.None)
+	testing.expect_value(t, finish(&w), Error.None)
+	destroy(&w)
+
+	expected: [len(times) + 1]f64
+	for s, i in times do expected[i] = s
+	expected[len(times)] = times[len(times) - 1] + 1.0 / FPS
+	// MP4 rounds to its clock (30 Hz doubled to 15360 Hz); WebM then keeps the
+	// millisecond below.
+	tolerance := (codec == .VP9 ? 1e-3 : 0) + 0.5 / 15360 + 1e-9
+	r: Reader
+	testing.expect_value(t, open_reader_stream(&r, mp4.memory_stream(&m), {preference = .Native}), Error.None)
+	defer close_reader(&r)
+	testing.expect_value(t, r.video.frame_count, len(expected))
+	end := expected[len(expected) - 1] + 1.0 / FPS
+	testing.expectf(t, abs(r.video.duration - end) < tolerance, "duration %v, want %v", r.video.duration, end)
+	for want, i in expected {
+		f, err := next_frame(&r)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, f.index, i)
+		testing.expectf(t, abs(f.time - want) < tolerance, "frame %d at %v, want %v", i, f.time, want)
+	}
+	// Inside the dropped frame's gap, the frame before it shows.
+	held, err := frame_at(&r, 0.2)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, held.index, 2)
+}
+
+@(test)
+test_timed_frames_av1 :: proc(t: ^testing.T) {
+	timed_round_trip(t, .AV1)
+}
+
+@(test)
+test_timed_frames_vp9 :: proc(t: ^testing.T) {
+	timed_round_trip(t, .VP9)
+}
+
+@(test)
+test_timed_frames_h26x :: proc(t: ^testing.T) {
+	when native.OICUT_NATIVE_H264 do timed_round_trip(t, .H264)
+	when native.OICUT_NATIVE_H265 do timed_round_trip(t, .H265)
+}

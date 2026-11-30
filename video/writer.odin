@@ -4,6 +4,7 @@ import aac "../audio/aac"
 import audio "../audio"
 import "../common"
 import "core:io"
+import "core:math"
 import mp4 "../container/mp4"
 import hevce "./h265/encoder"
 import media "../media"
@@ -33,7 +34,10 @@ BT709_LIMITED :: media.Color{1, 1, 1, false}
 
 Writer_Config :: struct {
 	width, height:         int, // even, 16..8192
-	fps_num, fps_den:      int, // exact rational rate, for example 30/1 or 30000/1001
+	// Exact rational rate, for example 30/1 or 30000/1001: a frame written
+	// without a time of its own follows the one before by a frame at this
+	// rate, and the last frame lasts one.
+	fps_num, fps_den:      int,
 	codec:                 Video_Codec,
 	qp:                    int, // 1..51 constant quantizer, lower is better; 0 selects 23
 	gop:                   int, // frames from one keyframe to the next; 0 selects about one second
@@ -75,9 +79,15 @@ Writer :: struct {
 	video_track:    int,
 	audio_track:    int,
 	timescale:      u32,
-	frame_duration: i64,
+	frame_duration: i64, // ticks, at the configured rate
 	frames:         i64, // frames submitted
-	samples:        i64, // video samples started in the file
+	last_ticks:     i64, // the last submitted frame's time
+	// Each submitted frame's time in ticks, until its sample is written: the
+	// encoders return pictures in submission order, so times[time_head] is
+	// the next sample's.
+	times:          [dynamic]i64,
+	time_head:      int,
+	samples:        i64, // video samples written to the file
 	picture:        bool, // the open video sample already holds a picture
 	planes:         [3][]u8,
 	alpha_plane:    []u8, // with transparency: full-range alpha, luma-sized
@@ -353,12 +363,23 @@ open_frames :: proc(w: ^Writer) {
 }
 
 // Encodes one frame of tightly or loosely packed RGBA8 (stride in bytes).
-write_frame :: proc(w: ^Writer, rgba: []u8, stride: int) -> Error {
+//
+// `seconds` is when the frame shows, from the start of the file (the clock
+// its audio starts on), such as the time it was captured: a frame late or
+// dropped then leaves the frames after it on time. Without it, a frame
+// follows the one before by a frame at the configured rate, the first at 0.
+// It is rounded to the file's clock, 1/timescale (the frame rate's numerator
+// doubled to at least 10 kHz), and in WebM then down to the millisecond, its
+// blocks' resolution, and must be at least one such step after the frame
+// before. Otherwise the call returns .Invalid_Input, writes nothing and
+// leaves the writer usable.
+write_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64) = nil) -> Error {
 	if w == nil || !w.open do return .Closed
 	if !w.has_video do return .Invalid_Config
 	if w.err != .None do return w.err
 	c := &w.config
 	if stride < c.width * 4 || len(rgba) < (c.height - 1) * stride + c.width * 4 do return .Invalid_Input
+	ticks := frame_ticks(w, seconds) or_return
 	strides := [3]int{c.width, c.width / 2, c.width / 2}
 	if c.transparency != .None {
 		rgba_to_i420a(rgba, stride, c.width, c.height, w.planes, strides, w.alpha_plane, c.width, &w.coefficients, c.alpha, c.transparency, &w.alpha_scratch)
@@ -374,28 +395,30 @@ write_frame :: proc(w: ^Writer, rgba: []u8, stride: int) -> Error {
 		planes       = {{w.planes[0], strides[0]}, {w.planes[1], strides[1]}, {w.planes[2], strides[2]}},
 		alpha        = {w.alpha_plane, c.width},
 	}
-	return encode_planes(w, frame)
+	return encode_planes(w, frame, ticks)
 }
 
 // Encodes one frame already in 8-bit 4:2:0 BT.709 limited range, for callers
 // that convert on the GPU or elsewhere: I420 (Y, U, V) or NV12 (Y and
 // interleaved UV, Vulkan Video's own layout, which uploads row by row). A
 // transparent video also takes its full-range alpha plane, with colour
-// stored as `transparency` says (rgba_to_i420a is the reference).
-write_i420 :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, alpha: []u8 = nil, alpha_stride := 0) -> Error {
-	return write_converted(w, planes, strides, false, alpha, alpha_stride)
+// stored as `transparency` says (rgba_to_i420a is the reference). `seconds`
+// is as write_frame's.
+write_i420 :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, alpha: []u8 = nil, alpha_stride := 0, seconds: Maybe(f64) = nil) -> Error {
+	return write_converted(w, planes, strides, false, alpha, alpha_stride, seconds)
 }
 
-write_nv12 :: proc(w: ^Writer, planes: [2][]u8, strides: [2]int, alpha: []u8 = nil, alpha_stride := 0) -> Error {
-	return write_converted(w, {planes[0], planes[1], nil}, {strides[0], strides[1], 0}, true, alpha, alpha_stride)
+write_nv12 :: proc(w: ^Writer, planes: [2][]u8, strides: [2]int, alpha: []u8 = nil, alpha_stride := 0, seconds: Maybe(f64) = nil) -> Error {
+	return write_converted(w, {planes[0], planes[1], nil}, {strides[0], strides[1], 0}, true, alpha, alpha_stride, seconds)
 }
 
 @(private)
-write_converted :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, interleaved: bool, alpha: []u8, alpha_stride: int) -> Error {
+write_converted :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, interleaved: bool, alpha: []u8, alpha_stride: int, seconds: Maybe(f64)) -> Error {
 	if w == nil || !w.open do return .Closed
 	if !w.has_video do return .Invalid_Config
 	if w.err != .None do return w.err
 	if (w.config.transparency != .None) != (len(alpha) > 0) do return .Invalid_Input
+	ticks := frame_ticks(w, seconds) or_return
 	frame := media.Video_Frame {
 		width              = w.config.width,
 		height             = w.config.height,
@@ -406,18 +429,62 @@ write_converted :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, interleave
 		chroma_interleaved = interleaved,
 		alpha              = {alpha, alpha_stride},
 	}
-	return encode_planes(w, frame)
+	return encode_planes(w, frame, ticks)
+}
+
+// When the next frame shows, in ticks (write_frame says how).
+@(private)
+frame_ticks :: proc(w: ^Writer, seconds: Maybe(f64)) -> (ticks: i64, err: Error) {
+	ticks = w.frames == 0 ? 0 : w.last_ticks + w.frame_duration
+	if s, ok := seconds.?; ok {
+		// Not NaN or negative, and far from overflowing ticks or nanoseconds.
+		if !(s >= 0 && s * f64(w.timescale) < 1 << 52) do return 0, .Invalid_Input
+		ticks = i64(math.round(s * f64(w.timescale)))
+	}
+	if w.frames == 0 do return ticks, .None
+	if ticks <= w.last_ticks do return 0, .Invalid_Input
+	if w.config.codec == .VP9 {
+		if ticks_ns(w, ticks) / 1_000_000 <= ticks_ns(w, w.last_ticks) / 1_000_000 do return 0, .Invalid_Input
+	} else if ticks - w.last_ticks > i64(max(u32)) {
+		return 0, .Invalid_Input // MP4 stores the gap in 32 bits
+	}
+	return ticks, .None
 }
 
 @(private)
-encode_planes :: proc(w: ^Writer, frame: media.Video_Frame) -> Error {
+encode_planes :: proc(w: ^Writer, frame: media.Video_Frame, ticks: i64) -> Error {
+	// Before encoding: an encoder may return the picture during the call.
+	if _, e := append(&w.times, ticks); e != nil do return .Out_Of_Memory
 	if e := media.encode_video(&w.video, frame, {packet = on_video_packet, user = w}); e != .None {
 		w.error_detail = w.video.error_detail
 		w.err = media_error(e)
 		return w.err
 	}
 	w.frames += 1
+	w.last_ticks = ticks
 	return w.err
+}
+
+// The next sample's time, given with its frame.
+@(private)
+sample_ticks :: proc(w: ^Writer) -> (ticks: i64, ok: bool) {
+	if w.time_head == len(w.times) {
+		w.error_detail = "encoder access units do not match submitted frames"
+		w.err = .Codec_Error
+		return 0, false
+	}
+	return w.times[w.time_head], true
+}
+
+// A sample is written, and its time no longer needed.
+@(private)
+sample_written :: proc(w: ^Writer) {
+	w.samples += 1
+	w.time_head += 1
+	if w.time_head == len(w.times) {
+		clear(&w.times)
+		w.time_head = 0
+	}
 }
 
 @(private)
@@ -429,7 +496,8 @@ on_video_packet :: proc(packet: media.Packet, user: rawptr) {
 		return
 	}
 	if w.config.codec == .AV1 {
-		pts := w.samples * w.frame_duration
+		pts, ok := sample_ticks(w)
+		if !ok do return
 		if w.queue_head < len(w.queued) && audio_before(w, w.queued[w.queue_head].pts, pts, 0) {
 			flush_audio(w, pts, INTERLEAVE_SECONDS)
 		}
@@ -437,7 +505,7 @@ on_video_packet :: proc(packet: media.Packet, user: rawptr) {
 			w.err = mp4_error(e)
 			return
 		}
-		w.samples += 1
+		sample_written(w)
 		return
 	}
 	codec: mp4.Codec = w.config.codec == .H264 ? .H264 : .H265
@@ -460,7 +528,8 @@ on_video_packet :: proc(packet: media.Packet, user: rawptr) {
 add_video_nal :: proc(w: ^Writer, codec: mp4.Codec, nal: []u8) {
 	if mp4.starts_access_unit(codec, nal, w.picture) do close_video_sample(w)
 	if !mp4.sample_open(&w.mux) {
-		pts := w.samples * w.frame_duration
+		pts, ok := sample_ticks(w)
+		if !ok do return
 		if w.queue_head < len(w.queued) && audio_before(w, w.queued[w.queue_head].pts, pts, 0) {
 			flush_audio(w, pts, INTERLEAVE_SECONDS)
 		}
@@ -478,7 +547,7 @@ add_video_nal :: proc(w: ^Writer, codec: mp4.Codec, nal: []u8) {
 close_video_sample :: proc(w: ^Writer) {
 	if !mp4.sample_open(&w.mux) do return
 	if e := mp4.end_sample(&w.mux, false); e != .None {w.err = mp4_error(e); return}
-	w.samples += 1
+	sample_written(w)
 	w.picture = false
 }
 
@@ -631,6 +700,7 @@ destroy :: proc(w: ^Writer) {
 	delete(w.pcm)
 	delete(w.queue)
 	delete(w.queued)
+	delete(w.times)
 	w^ = {}
 }
 
@@ -640,19 +710,22 @@ video_backend :: proc(w: ^Writer) -> (media.Backend, string) {
 }
 
 // A VP9 frame (with its alpha frame) is one WebM block, timed in
-// nanoseconds from the exact frame rate.
+// nanoseconds; it lasts until the next frame where that is already known,
+// else a frame at the configured rate.
 @(private)
 add_vp9_packet :: proc(w: ^Writer, packet: media.Packet) {
+	ticks, ok := sample_ticks(w)
+	if !ok do return
 	// The audio up to this frame first, so clusters keep time order.
-	ticks := w.samples * w.frame_duration
 	if w.queue_head < len(w.queued) && audio_before(w, w.queued[w.queue_head].pts, ticks, 0) do flush_audio(w, ticks, 0)
 	if w.err != .None do return
-	pts, next := frame_time_ns(w, w.samples), frame_time_ns(w, w.samples + 1)
-	if e := webm.write_sample(&w.webm, packet.data, pts, packet.keyframe, packet.alpha, next - pts); e != .None {
+	next := w.time_head + 1 < len(w.times) ? w.times[w.time_head + 1] : ticks + w.frame_duration
+	pts := ticks_ns(w, ticks)
+	if e := webm.write_sample(&w.webm, packet.data, pts, packet.keyframe, packet.alpha, ticks_ns(w, next) - pts); e != .None {
 		w.err = container_error(e)
 		return
 	}
-	w.samples += 1
+	sample_written(w)
 }
 
 // Samples at 48 kHz in nanoseconds.
@@ -679,7 +752,10 @@ finish_opus :: proc(w: ^Writer) -> Error {
 	return .None
 }
 
+// Video ticks in nanoseconds, rounded down. At the configured rate this is
+// the exact rate's frame times: the timescale is its numerator times a power
+// of two, and a frame that many ticks of the denominator.
 @(private)
-frame_time_ns :: proc(w: ^Writer, frame: i64) -> i64 {
-	return i64(i128(frame) * i128(w.config.fps_den) * 1_000_000_000 / i128(w.config.fps_num))
+ticks_ns :: proc(w: ^Writer, ticks: i64) -> i64 {
+	return i64(i128(ticks) * 1_000_000_000 / i128(w.timescale))
 }
