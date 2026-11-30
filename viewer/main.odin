@@ -5,7 +5,7 @@
 //   odin build viewer -collection:deps=.. -o:speed && ./viewer.bin [--native] [--fps N] FILE
 //
 // It runs on oplat (window/, gpu/ and audio/), from the directory beside
-// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.7.
+// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.8.
 //
 // Space pause, Left/Right seek 5 s (step a frame when paused), Home restart,
 // Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit.
@@ -157,6 +157,7 @@ main :: proc() {
 					audio_set_gain(&p.audio, p.audio.gain - 0.1)
 				case .M:
 					p.audio.muted = !p.audio.muted
+					audio_set_gain(&p.audio, p.audio.gain)
 				case .V:
 					show_visualizer = !show_visualizer
 				case .I:

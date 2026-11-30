@@ -24,7 +24,7 @@ Audio :: struct {
 	ended:          bool,
 	muted:          bool,
 	gain:           f32,
-	// The last read, gain applied, of which chunk[sent:][:pending] frames
+	// The last read, of which chunk[sent:][:pending] frames
 	// are still to go: the stream takes what fits in its buffer.
 	chunk:          []f32,
 	sent, pending:  int,
@@ -65,15 +65,17 @@ audio_set_paused :: proc(a: ^Audio, paused: bool) {
 	if a.stream != 0 do audio.set_paused(a.stream, paused)
 }
 
-// The stream has no gain of its own: it applies to audio read from now on,
-// so a change is heard once the buffer before it (QUEUE_MS) has played.
+// The stream's own volume, 0 to 1, heard at once; muting sets it to 0.
 audio_set_gain :: proc(a: ^Audio, gain: f32) {
-	a.gain = clamp(gain, 0, 2)
+	a.gain = clamp(gain, 0, 1)
+	if a.stream != 0 do audio.set_volume(a.stream, a.muted ? 0 : a.gain)
 }
 
-// Frames the device has played since the reset.
+// Frames heard since the reset: what the stream took, less what it still
+// holds and what is on its way to the speaker.
 audio_played :: proc(a: ^Audio) -> i64 {
-	return a.stream == 0 ? 0 : max(a.fed - i64(audio.queued_frames(a.stream)), 0)
+	if a.stream == 0 do return 0
+	return max(a.fed - i64(audio.queued_frames(a.stream)) - i64(audio.latency_frames(a.stream)), 0)
 }
 
 audio_time :: proc(a: ^Audio) -> f64 {
@@ -109,8 +111,6 @@ audio_pump :: proc(a: ^Audio, s: ^Source) {
 				for k := 1; k < ch; k += 2 do r += frame[k]
 				a.left[at], a.right[at] = l / f32((ch + 1) / 2), r / f32(ch / 2)
 			}
-			gain := a.muted ? 0 : a.gain
-			if gain != 1 do for &x in a.chunk[:n * ch] do x *= gain
 			a.read += i64(n)
 			a.sent, a.pending = 0, n
 		}
