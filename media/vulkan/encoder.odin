@@ -96,9 +96,11 @@ init_encoder :: proc(e: ^Encoder, config: Config) -> (err: Error) {
 		false,
 	) {fmt.eprintln("Vulkan encoder:", string(cstring(raw_data(e.device.properties.deviceName[:]))), "DPB capability", caps.flags)}
 	e.encode_caps = h264_caps
-	if .DISABLED not_in encode_caps.rateControlModes || caps.maxDpbSlots < 1 do return .Unsupported
+	// Every picture is set up in a DPB slot, so even an all-intra session
+	// declares one active reference: Vulkan takes both counts zero or neither.
+	if .DISABLED not_in encode_caps.rateControlModes || caps.maxDpbSlots < 1 || caps.maxActiveReferencePictures < 1 do return .Unsupported
 	if config.codec == .H264 && (config.qp < int(h264_caps.minQp) || config.qp > int(h264_caps.maxQp) || h264_caps.requiresGopRemainingFrames) do return .Unsupported
-	if e.config.gop_size > 1 && (caps.maxDpbSlots < 2 || caps.maxActiveReferencePictures < 1 || (config.codec == .H264 && h264_caps.maxPPictureL0ReferenceCount < 1)) do return .Unsupported
+	if e.config.gop_size > 1 && (caps.maxDpbSlots < 2 || (config.codec == .H264 && h264_caps.maxPPictureL0ReferenceCount < 1)) do return .Unsupported
 	feedback: vk.VideoEncodeFeedbackFlagsKHR = {.BITSTREAM_BUFFER_OFFSET, .BITSTREAM_BYTES_WRITTEN}
 	if encode_caps.supportedEncodeFeedbackFlags & feedback != feedback do return .Unsupported
 	profile264 := vk.VideoEncodeH264ProfileInfoKHR {
@@ -153,7 +155,7 @@ init_encoder :: proc(e: ^Encoder, config: Config) -> (err: Error) {
 		maxCodedExtent             = extent,
 		referencePictureFormat     = format,
 		maxDpbSlots                = e.config.gop_size > 1 ? 2 : 1,
-		maxActiveReferencePictures = e.config.gop_size > 1 ? 1 : 0,
+		maxActiveReferencePictures = 1,
 		pStdHeaderVersion          = &caps.stdHeaderVersion,
 	}
 	if e.device.a.CreateVideoSessionKHR(e.device.handle, &info, nil, &e.session) != .SUCCESS do return .Driver_Error
@@ -676,29 +678,29 @@ encode_ready_frame :: proc(e: ^Encoder, borrow_packet: bool) -> (packet: []u8, e
 		{sType = .VIDEO_REFERENCE_SLOT_INFO_KHR, slotIndex = -1, pPictureResource = &dpb},
 		previous_slot,
 	}
+	// Each IDR's scope resets the session and then disables its rate control
+	// (each slice has its constant QP). Pictures run in submission order, so
+	// every scope after the first begins with rate control disabled, and
+	// Vulkan requires its begin to say so.
+	rate := vk.VideoEncodeRateControlInfoKHR {
+		sType           = .VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
+		rateControlMode = {.DISABLED},
+	}
 	begin := vk.VideoBeginCodingInfoKHR {
 		sType                  = .VIDEO_BEGIN_CODING_INFO_KHR,
+		pNext                  = e.submitted > 0 ? &rate : nil,
 		videoSession           = e.session,
 		videoSessionParameters = e.parameters,
 		referenceSlotCount     = idr ? 1 : 2,
 		pReferenceSlots        = raw_data(bound[:]),
 	}
 	d.a.CmdBeginVideoCodingKHR(slot.command.handle, &begin)
-	reset := vk.VideoCodingControlInfoKHR {
-		sType = .VIDEO_CODING_CONTROL_INFO_KHR,
-		flags = {.RESET},
-	}
-	if idr do d.a.CmdControlVideoCodingKHR(slot.command.handle, &reset)
-	rate := vk.VideoEncodeRateControlInfoKHR {
-		sType           = .VIDEO_ENCODE_RATE_CONTROL_INFO_KHR,
-		rateControlMode = {.DISABLED},
-	}
 	control := vk.VideoCodingControlInfoKHR {
 		sType = .VIDEO_CODING_CONTROL_INFO_KHR,
 		pNext = &rate,
-		flags = {.ENCODE_RATE_CONTROL},
+		flags = {.RESET, .ENCODE_RATE_CONTROL},
 	}
-	d.a.CmdControlVideoCodingKHR(slot.command.handle, &control)
+	if idr do d.a.CmdControlVideoCodingKHR(slot.command.handle, &control)
 	list264: vk.VideoEncodeH264ReferenceListsInfo
 	list265: vk.VideoEncodeH265ReferenceListsInfo
 	for &entry in list264.RefPicList0 do entry = 0xff
