@@ -17,7 +17,7 @@ env:
   ODIN_RELEASE: dev-2026-11a
   # viewer/ runs on oplat, which each job checks out at this tag into deps/oplat
   # for -collection:deps (.github/ci.sh).
-  OPLAT_REF: v0.1.10
+  OPLAT_REF: v0.1.11
   OICUT_DEPS: deps
 
 defaults:
