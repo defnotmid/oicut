@@ -60,6 +60,8 @@ test_loop_filter_frame :: proc(t: ^testing.T) {
 		planes,
 		strides,
 		grid,
+		grid.tx_size_y,
+		grid.mi_size,
 		&hdr,
 		3,
 		1,

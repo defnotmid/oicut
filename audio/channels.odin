@@ -2,7 +2,7 @@ package oicut_audio
 
 // Every codec's channels come out in WAVE order: the speakers sorted as
 // WAVE_FORMAT_EXTENSIBLE numbers them (FL, FR, FC, LFE, BL, BR, FLC, FRC,
-// BC, SL, SR), as WAV, FLAC, ALAC, FFmpeg and miniaudio give them. AAC
+// BC, SL, SR), as WAV, FLAC, ALAC and FFmpeg give them. AAC
 // stores front, side, back, then LFE; Vorbis and Opus (mapping family 1)
 // their own order. channel_order gives, for each WAVE-order channel, the
 // codec's channel it comes from; reorder is false where they agree.

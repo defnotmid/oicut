@@ -308,9 +308,9 @@ forward_dst4_vec :: proc(
 forward_transform :: proc(
 	enc: ^Encoder,
 	size: int,
-	src: []i16,
+	#no_alias src: []i16,
 	src_stride: int,
-	dst: []i16,
+	#no_alias dst: []i16,
 	bit_depth: int,
 ) {
 	switch size {

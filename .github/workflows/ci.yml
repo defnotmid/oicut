@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  ODIN_RELEASE: dev-2026-11a
+  ODIN_RELEASE: dev-2026-12
   # viewer/ runs on oplat, which each job checks out at this tag into deps/oplat
   # for -collection:deps (.github/ci.sh).
   OPLAT_REF: v0.1.12
@@ -40,12 +40,10 @@ jobs:
           curl -fsSL "https://github.com/odin-lang/Odin/releases/download/$ODIN_RELEASE/odin-linux-amd64-$ODIN_RELEASE.tar.gz" |
             tar xz --strip-components=1 -C "$RUNNER_TEMP/odin"
           echo "$RUNNER_TEMP/odin" >> "$GITHUB_PATH"
-      # The image and audio comparison programs link stb_image and miniaudio
-      # (development oracles); Odin's Linux release ships their sources only.
-      - name: Build Odin's vendor stb and miniaudio
-        run: |
-          (cd "$RUNNER_TEMP/odin/vendor/stb/src" && bash build_stb.sh)
-          (cd "$RUNNER_TEMP/odin/vendor/miniaudio/src" && bash build_miniaudio.sh)
+      # The image comparison programs link stb_image (a development oracle);
+      # Odin's Linux release ships its sources only.
+      - name: Build Odin's vendor stb
+        run: (cd "$RUNNER_TEMP/odin/vendor/stb/src" && bash build_stb.sh)
       - run: bash .github/ci.sh check --programs
       - run: bash .github/ci.sh test
 

@@ -418,7 +418,7 @@ mixed_subbands :: proc(g: ^Granule) -> int {
 }
 
 @(private)
-mid_side :: proc(left, right: []f32) #no_bounds_check {
+mid_side :: proc(#no_alias left, right: []f32) #no_bounds_check {
 	for i in 0 ..< len(left) {
 		a, b := left[i], right[i]
 		left[i], right[i] = a + b, a - b

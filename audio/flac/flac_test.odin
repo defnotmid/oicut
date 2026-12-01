@@ -24,7 +24,7 @@ EXAMPLE_3 ::
 decode_file :: proc(t: ^testing.T, text: string) -> (info: Stream_Info, samples: [MAX_CHANNELS][dynamic]i32) {
 	data, ok := hex.decode(transmute([]u8)text)
 	defer delete(data)
-	testing.expect(t, ok)
+	testing.expect_value(t, ok, nil)
 	seeks: #soa[dynamic]Seek_Point
 	defer delete(seeks)
 	audio: int

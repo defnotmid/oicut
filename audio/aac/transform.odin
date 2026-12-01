@@ -319,7 +319,7 @@ pack_dct :: #force_inline proc(
 // Pairing u[2j] with u[N-1-2j], rotated by exp(-i*pi*(j+1/8)/N),
 // produces DCT-IV[2j] in the real part and DCT-IV[N-1-2j] in the
 // negative imaginary part after the same rotation of the forward FFT.
-mdct :: proc(t: ^Transform, input, spectrum: []f64) #no_bounds_check {
+mdct :: proc(t: ^Transform, #no_alias input, spectrum: []f64) #no_bounds_check {
 	n := len(spectrum)
 	assert((n == t.frame_length || n == t.frame_length / 8) && len(input) == 2 * n)
 	m := n / 2
@@ -430,7 +430,7 @@ unfold_dct :: proc(t: ^Transform, n: int, output: []f64) #no_bounds_check {
 	}
 }
 
-imdct :: proc(t: ^Transform, spectrum, output: []f64) #no_bounds_check {
+imdct :: proc(t: ^Transform, #no_alias spectrum, output: []f64) #no_bounds_check {
 	n := len(spectrum)
 	assert((n == t.frame_length || n == t.frame_length / 8) && len(output) == 2 * n)
 	m := n / 2

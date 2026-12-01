@@ -498,7 +498,7 @@ parse_segment :: proc(r: ^Reader, segment: Element) -> Error {
 			if k > 0 && s.pts < samples[k - 1].pts do in_order = false
 		}
 		if !in_order {
-			sort_by_pts(t.presentation, t.samples.pts[:len(samples)])
+			sort_by_pts(t.presentation, t.samples.pts)
 		}
 		// Frames without a stated duration last until the next presented one.
 		for k in 0 ..< len(samples) {

@@ -55,7 +55,7 @@ plane_t :: #force_inline proc(b: []u8, $T: typeid) -> []T #no_bounds_check {
 }
 
 // Per-4x4 cell state stored in an `#soa` slice (`Encoder.tile_cells`) so
-// `skip[:cells]` is a contiguous `[]bool` slice passed directly to CDEF.
+// `skip` is a contiguous `[]bool` slice passed directly to CDEF.
 @(private)
 Tile_Cell :: struct {
 	skip:           bool,
@@ -528,7 +528,7 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	filter_frame(e)
 
 	non_skip := 0
-	for s in e.tile_cells.skip[:cells] {
+	for s in e.tile_cells.skip {
 		if !s do non_skip += 1
 	}
 	e.last_non_skip_cells = non_skip
@@ -619,7 +619,6 @@ encode_tiles :: proc(data: rawptr, first, end: int) {
 filter_frame :: proc(e: ^Encoder) {
 	h := &e.header
 	s := &e.seq
-	cells := e.mi_rows * e.mi_cols
 	sub_x := uint(e.ss_x)
 	sub_y := uint(e.ss_y)
 	num_planes := e.mono_chrome ? 1 : 3
@@ -632,15 +631,15 @@ filter_frame :: proc(e: ^Encoder) {
 				e.mono_chrome ? nil : plane_t(e.planes[1], u16),
 				e.mono_chrome ? nil : plane_t(e.planes[2], u16),
 			}
-			av1.loop_filter_frame(p16, e.strides, e.lf_cells[:cells], h, num_planes, sub_x, sub_y, e.bit_depth)
+			av1.loop_filter_frame(p16, e.strides, e.lf_cells, e.lf_cells.tx_size_y, e.lf_cells.mi_size, h, num_planes, sub_x, sub_y, e.bit_depth)
 		} else {
-			av1.loop_filter_frame(e.planes, e.strides, e.lf_cells[:cells], h, num_planes, sub_x, sub_y, e.bit_depth)
+			av1.loop_filter_frame(e.planes, e.strides, e.lf_cells, e.lf_cells.tx_size_y, e.lf_cells.mi_size, h, num_planes, sub_x, sub_y, e.bit_depth)
 		}
 	}
 
 	// 2. CDEF (Section 7.15).
 	if !h.coded_lossless && s.enable_cdef && !h.allow_intrabc {
-		skips := e.tile_cells.skip[:cells]
+		skips := e.tile_cells.skip
 		if e.bit_depth > 8 {
 			p16 := [3][]u16{
 				plane_t(e.planes[0], u16),

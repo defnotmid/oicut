@@ -1,6 +1,7 @@
 package flac
 
 import "base:intrinsics"
+import "core:simd"
 import common "../../common"
 
 // Frame decoding (section 9). Each subframe decodes into its channel's own
@@ -229,13 +230,40 @@ read_rice :: proc(r: ^Bit_Reader, out: []$T, k: uint) #no_bounds_check {
 }
 
 // The residuals in out[order:] become samples: residual + prediction.
+// Orders 1 and 2 are prefix sums, 8 samples at a time: order 1's samples sum
+// the residuals, and order 2's the differences x[i] - x[i - 1], which sum
+// the residuals. They add in T: no shift follows, so T's wrap is the same
+// as A's sum cast to T.
 @(private)
 restore_fixed :: proc(out: []$T, order: int, $A: typeid) #no_bounds_check {
+	V :: #simd[8]T
 	switch order {
 	case 1:
-		for i in 1 ..< len(out) do out[i] = T(A(out[i]) + A(out[i - 1]))
+		x := out[0]
+		i := 1
+		for ; i + 8 <= len(out); i += 8 {
+			v := simd.scan_add(intrinsics.unaligned_load((^V)(&out[i]))) + V(x)
+			intrinsics.unaligned_store((^V)(&out[i]), v)
+			x = simd.extract(v, 7)
+		}
+		for ; i < len(out); i += 1 {
+			x += out[i]
+			out[i] = x
+		}
 	case 2:
-		for i in 2 ..< len(out) do out[i] = T(A(out[i]) + 2 * A(out[i - 1]) - A(out[i - 2]))
+		x, d := out[1], out[1] - out[0]
+		i := 2
+		for ; i + 8 <= len(out); i += 8 {
+			dv := simd.scan_add(intrinsics.unaligned_load((^V)(&out[i]))) + V(d)
+			v := simd.scan_add(dv) + V(x)
+			intrinsics.unaligned_store((^V)(&out[i]), v)
+			d, x = simd.extract(dv, 7), simd.extract(v, 7)
+		}
+		for ; i < len(out); i += 1 {
+			d += out[i]
+			x += d
+			out[i] = x
+		}
 	case 3:
 		for i in 3 ..< len(out) do out[i] = T(A(out[i]) + 3 * (A(out[i - 1]) - A(out[i - 2])) + A(out[i - 3]))
 	case 4:

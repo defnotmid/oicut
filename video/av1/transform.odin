@@ -483,7 +483,7 @@ inverse_transform_2d :: proc(block: []i32, tx_size, tx_type: int, lossless: bool
 
 // 7.13.3: 2-D inverse transform from `src` (`dequant_buf`) into `dst` (`itx_buf`),
 // zeroing only the active `active_h x active_w` entries of `src` as they are read.
-inverse_transform_2d_clear :: proc "contextless" (dst, src: []i32, tx_size, tx_type, bit_depth, max_r, max_c: int) #no_bounds_check {
+inverse_transform_2d_clear :: proc "contextless" (#no_alias dst, src: []i32, tx_size, tx_type, bit_depth, max_r, max_c: int) #no_bounds_check {
 	if bit_depth > 10 {
 		itx_2d_lanes(dst, src, true, tx_size, tx_type, bit_depth, max_r, max_c, i64)
 	} else {
@@ -525,7 +525,7 @@ transpose4_lanes :: #force_inline proc "contextless" (m: [4]$V/#simd[$L]$E) -> [
 }
 
 @(private)
-itx_row_group :: proc "contextless" (dst, src: []i32, $log2_w: uint, $MAX_IN: int, $E: typeid, $L: int, y0, w, active_w: int, rect_scale: bool, row_kind: Tx_1D, row_shift, row_clamp, col_clamp: uint) #no_bounds_check {
+itx_row_group :: proc "contextless" (#no_alias dst, src: []i32, $log2_w: uint, $MAX_IN: int, $E: typeid, $L: int, y0, w, active_w: int, rect_scale: bool, row_kind: Tx_1D, row_shift, row_clamp, col_clamp: uint) #no_bounds_check {
 	W0 :: 1 << log2_w
 	V :: #simd[L]E
 	V4 :: #simd[4]E
@@ -661,7 +661,7 @@ itx_col_group :: proc "contextless" (block: []i32, $log2_h: uint, $MAX_IN: int, 
 }
 
 @(private)
-itx_row_dispatch :: #force_inline proc "contextless" (dst, src: []i32, $E: typeid, $L: int, log2_w, y0, w, active_w: int, rect_scale: bool, row_kind: Tx_1D, row_shift, row_clamp, col_clamp: uint) #no_bounds_check {
+itx_row_dispatch :: #force_inline proc "contextless" (#no_alias dst, src: []i32, $E: typeid, $L: int, log2_w, y0, w, active_w: int, rect_scale: bool, row_kind: Tx_1D, row_shift, row_clamp, col_clamp: uint) #no_bounds_check {
 	if active_w == 4 {
 		switch log2_w {
 		case 2: itx_row_group(dst, src, 2, 4, E, L, y0, w, 4, rect_scale, row_kind, row_shift, row_clamp, col_clamp)
@@ -705,7 +705,7 @@ itx_col_dispatch :: #force_inline proc "contextless" (block: []i32, $E: typeid, 
 }
 
 @(private)
-itx_2d_lanes :: proc "contextless" (dst, src: []i32, clear_src: bool, tx_size, tx_type, bit_depth, max_r, max_c: int, $E: typeid) #no_bounds_check {
+itx_2d_lanes :: proc "contextless" (#no_alias dst, src: []i32, clear_src: bool, tx_size, tx_type, bit_depth, max_r, max_c: int, $E: typeid) #no_bounds_check {
 	log2_w := int(TX_WIDTH_LOG2[tx_size])
 	log2_h := int(TX_HEIGHT_LOG2[tx_size])
 	w := 1 << uint(log2_w)

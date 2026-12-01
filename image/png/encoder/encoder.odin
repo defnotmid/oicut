@@ -117,7 +117,7 @@ CHUNK :: 1 << 18
 // PNG filter type 4: each byte minus whichever of left, up and up-left is
 // nearest to left + up - up-left.
 @(private)
-filter_paeth :: proc "contextless" (dst, cur, prev: []u8) {
+filter_paeth :: proc "contextless" (#no_alias dst, cur, prev: []u8) {
 	dst[0] = 4
 	for i in 0 ..< 4 {
 		dst[1 + i] = cur[i] - prev[i]
@@ -133,7 +133,7 @@ filter_paeth :: proc "contextless" (dst, cur, prev: []u8) {
 // Straight colour from premultiplied: alpha 0 and 255 pass through, and
 // otherwise each of R, G and B becomes min((c * 255 + a / 2) / a, 255).
 @(private)
-unpremultiply_row :: proc "contextless" (dst, src: []u8) {
+unpremultiply_row :: proc "contextless" (#no_alias dst, src: []u8) {
 	for i := 0; i < len(src); i += 4 {
 		a := u32(src[i + 3])
 		if a == 0 || a == 255 {

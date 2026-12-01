@@ -156,6 +156,7 @@ Decoder :: struct {
 
 @(private)
 start :: proc(d: ^Decoder, allocator: runtime.Allocator) -> Error {
+	d.arena_state.flags = {.Single_Thread} // one decode, one thread
 	if virtual.arena_init_growing(&d.arena_state) != nil do return .Out_Of_Memory
 	d.arena = virtual.arena_allocator(&d.arena_state)
 	d.segments.allocator, d.refs.allocator = d.arena, d.arena

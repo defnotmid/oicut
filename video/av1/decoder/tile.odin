@@ -629,7 +629,7 @@ fill_row_u64 :: #force_inline proc "contextless" (dst: [^]u64, n: int, val: u64)
 
 @(private)
 fill_boundary_u8 :: #force_inline proc "contextless" (
-	grid: [^]u8,
+	grid: []u8,
 	mi_row, mi_col, mi_cols, end_y, end_x: int,
 	val: u8,
 ) #no_bounds_check {
@@ -680,16 +680,16 @@ populate_block_grids :: proc(t: ^Tile_State, is_compound, var_tx: bool) #no_boun
 	mi_cols := h.mi_cols
 
 	// 1. Mode info & tile-local syntax grids (`d.mi_cells`, `d.tile_cells`).
-	mi_mvs := ([^]u64)(d.mi_cells.mvs)
-	mi_refs := ([^]u16)(d.mi_cells.ref_frames)
-	mi_sizes := d.mi_cells.mi_size
-	mi_ymodes := d.mi_cells.y_mode
-	mi_inters := ([^]u8)(d.mi_cells.is_inter)
-	tc_skips := ([^]u8)(d.tile_cells.skip)
-	tc_inter_tx := d.tile_cells.inter_tx_size
+	mi_mvs := ([^]u64)(raw_data(d.mi_cells.mvs))
+	mi_refs := ([^]u16)(raw_data(d.mi_cells.ref_frames))
+	mi_sizes := raw_data(d.mi_cells.mi_size)
+	mi_ymodes := raw_data(d.mi_cells.y_mode)
+	mi_inters := ([^]u8)(raw_data(d.mi_cells.is_inter))
+	tc_skips := ([^]u8)(raw_data(d.tile_cells.skip))
+	tc_inter_tx := raw_data(d.tile_cells.inter_tx_size)
 
 	if is_inter {
-		tc_filters := ([^]u16)(d.tile_cells.interp_filters)
+		tc_filters := ([^]u16)(raw_data(d.tile_cells.interp_filters))
 		flt_u16 := transmute(u16)t.interp_filter
 		for y in 0 ..< end_y {
 			row_base := (t.mi_row + y) * mi_cols + t.mi_col
@@ -732,11 +732,11 @@ populate_block_grids :: proc(t: ^Tile_State, is_compound, var_tx: bool) #no_boun
 		fill_boundary_u8(d.tile_cells.skip_mode, t.mi_row, t.mi_col, mi_cols, end_y, end_x, t.skip_mode)
 	}
 	if h.allow_screen_content_tools {
-		tc_pal_sizes := ([^]u16)(d.tile_cells.palette_sizes)
+		tc_pal_sizes := ([^]u16)(raw_data(d.tile_cells.palette_sizes))
 		ps_u16 := transmute(u16)([2]u8{t.palette_size_y, t.palette_size_uv})
 		fill_boundary_u16(tc_pal_sizes, t.mi_row, t.mi_col, mi_cols, end_y, end_x, ps_u16)
 		if ps_u16 != 0 && end_y > 0 && end_x > 0 {
-			tc_pal_colors := d.tile_cells.palette_colors
+			tc_pal_colors := raw_data(d.tile_cells.palette_colors)
 			pal_cols := [2][av1.PALETTE_COLORS]u16{t.palette_colors_y, t.palette_colors_u}
 			bot_base := (t.mi_row + end_y - 1) * mi_cols + t.mi_col
 			for x in 0 ..< end_x {
@@ -754,9 +754,9 @@ populate_block_grids :: proc(t: ^Tile_State, is_compound, var_tx: bool) #no_boun
 		mi_size_chunk := (t.bw4 > 16 || t.bh4 > 16) ? av1.BLOCK_64X64 : t.mi_size
 		uv_tx := u8(av1.get_uv_tx_size(mi_size_chunk, 1, int(t.tx_size), t.lossless, t.s.color.subsampling_x, t.s.color.subsampling_y))
 		skip_inter_u8 := u8(skip && is_inter)
-		lf_levels := ([^]u32)(d.lf_cells.levels)
-		lf_tx_uv := d.lf_cells.tx_size_uv
-		lf_skip_inter := ([^]u8)(d.lf_cells.skip_inter)
+		lf_levels := ([^]u32)(raw_data(d.lf_cells.levels))
+		lf_tx_uv := raw_data(d.lf_cells.tx_size_uv)
+		lf_skip_inter := ([^]u8)(raw_data(d.lf_cells.skip_inter))
 		for y in 0 ..< end_y {
 			row_base := (t.mi_row + y) * mi_cols + t.mi_col
 			fill_row_u32(&lf_levels[row_base], end_x, levels_u32)

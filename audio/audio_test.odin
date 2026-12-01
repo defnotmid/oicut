@@ -135,7 +135,7 @@ FLAC_EXAMPLE ::
 flac_reads_match_interleave :: proc(t: ^testing.T) {
 	data, ok := hex.decode(transmute([]u8)string(FLAC_EXAMPLE))
 	defer delete(data)
-	testing.expect(t, ok)
+	testing.expect_value(t, ok, nil)
 	info, audio_at, me := flac.parse_metadata(data)
 	testing.expect_value(t, me, flac.Error.None)
 	d: flac.Decoder
@@ -220,7 +220,7 @@ flac_loops :: proc(t: ^testing.T) {
 		"bf0358fd03128baa9a"
 	original, ok := hex.decode(transmute([]u8)string(EXAMPLE_1))
 	defer delete(original)
-	testing.expect(t, ok)
+	testing.expect_value(t, ok, nil)
 	with :: proc(original: []u8, blocks: ..[]u8) -> [dynamic]u8 {
 		out: [dynamic]u8
 		if len(blocks) == 0 {append(&out, ..original); return out}

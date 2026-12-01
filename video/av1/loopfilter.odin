@@ -99,6 +99,7 @@ loop_filter_frame :: proc(
 	planes: [3][]$T,
 	strides: [3]int,
 	cells: #soa[]LF_Cell,
+	tx_size_y, mi_sizes: []u8, // LoopfilterTxSizes[0] and MiSizes: the decoder's own grids, the encoder's cells columns
 	h: ^Frame_Header,
 	num_planes: int,
 	sub_x, sub_y: uint,
@@ -111,7 +112,7 @@ loop_filter_frame :: proc(
 	col_limit := min(h.mi_cols, (h.frame_width + MI_SIZE - 1) >> MI_SIZE_LOG2)
 
 	lf_levels := cells.levels
-	lf_mi_sizes := cells.mi_size
+	lf_mi_sizes := mi_sizes
 	lf_skip_inter := cells.skip_inter
 
 	for plane in 0 ..< num_planes {
@@ -122,7 +123,7 @@ loop_filter_frame :: proc(
 		col_step := 1 << sx
 		p_slice := planes[plane]
 		stride := strides[plane]
-		lf_tx := plane == 0 ? cells.tx_size_y : cells.tx_size_uv
+		lf_tx := plane == 0 ? tx_size_y : cells.tx_size_uv
 		max_fsize := plane == 0 ? 16 : 8
 
 		// Pass 0: Vertical edges (dx = 1, dy = 0).

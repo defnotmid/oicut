@@ -42,22 +42,23 @@ cdef_direction :: proc "contextless" (
 		a0, a1, a2, a3, a4, a5, a6, a7: V8,
 		v_w_lo, v_w_hi: I8,
 	) -> i32 {
-		z := V8(0)
+		// Row k is summed k lanes further along a 15-lane diagonal: lanes
+		// 0-7 of it land in lo, lanes 8-14 in hi.
 		lo := a0 +
-			simd.shuffle(z, a1, 7, 8, 9, 10, 11, 12, 13, 14) +
-			simd.shuffle(z, a2, 6, 7, 8, 9, 10, 11, 12, 13) +
-			simd.shuffle(z, a3, 5, 6, 7, 8, 9, 10, 11, 12) +
-			simd.shuffle(z, a4, 4, 5, 6, 7, 8, 9, 10, 11) +
-			simd.shuffle(z, a5, 3, 4, 5, 6, 7, 8, 9, 10) +
-			simd.shuffle(z, a6, 2, 3, 4, 5, 6, 7, 8, 9) +
-			simd.shuffle(z, a7, 1, 2, 3, 4, 5, 6, 7, 8)
-		hi := simd.shuffle(a1, z, 7, 8, 9, 10, 11, 12, 13, 14) +
-			simd.shuffle(a2, z, 6, 7, 8, 9, 10, 11, 12, 13) +
-			simd.shuffle(a3, z, 5, 6, 7, 8, 9, 10, 11, 12) +
-			simd.shuffle(a4, z, 4, 5, 6, 7, 8, 9, 10, 11) +
-			simd.shuffle(a5, z, 3, 4, 5, 6, 7, 8, 9, 10) +
-			simd.shuffle(a6, z, 2, 3, 4, 5, 6, 7, 8, 9) +
-			simd.shuffle(a7, z, 1, 2, 3, 4, 5, 6, 7, 8)
+			simd.lanes_shift_right(a1, 1) +
+			simd.lanes_shift_right(a2, 2) +
+			simd.lanes_shift_right(a3, 3) +
+			simd.lanes_shift_right(a4, 4) +
+			simd.lanes_shift_right(a5, 5) +
+			simd.lanes_shift_right(a6, 6) +
+			simd.lanes_shift_right(a7, 7)
+		hi := simd.lanes_shift_left(a1, 7) +
+			simd.lanes_shift_left(a2, 6) +
+			simd.lanes_shift_left(a3, 5) +
+			simd.lanes_shift_left(a4, 4) +
+			simd.lanes_shift_left(a5, 3) +
+			simd.lanes_shift_left(a6, 2) +
+			simd.lanes_shift_left(a7, 1)
 		lo32 := I8(lo)
 		hi32 := I8(hi)
 		return simd.reduce_add_ordered(lo32 * lo32 * v_w_lo + hi32 * hi32 * v_w_hi)
@@ -67,14 +68,8 @@ cdef_direction :: proc "contextless" (
 		b0, b1, b2, b3: V8,
 		v_w_lo, v_w_hi: I8,
 	) -> i32 {
-		z := V8(0)
-		lo := b0 +
-			simd.shuffle(z, b1, 7, 8, 9, 10, 11, 12, 13, 14) +
-			simd.shuffle(z, b2, 6, 7, 8, 9, 10, 11, 12, 13) +
-			simd.shuffle(z, b3, 5, 6, 7, 8, 9, 10, 11, 12)
-		hi := simd.shuffle(b1, z, 7, 8, 9, 10, 11, 12, 13, 14) +
-			simd.shuffle(b2, z, 6, 7, 8, 9, 10, 11, 12, 13) +
-			simd.shuffle(b3, z, 5, 6, 7, 8, 9, 10, 11, 12)
+		lo := b0 + simd.lanes_shift_right(b1, 1) + simd.lanes_shift_right(b2, 2) + simd.lanes_shift_right(b3, 3)
+		hi := simd.lanes_shift_left(b1, 7) + simd.lanes_shift_left(b2, 6) + simd.lanes_shift_left(b3, 5)
 		lo32 := I8(lo)
 		hi32 := I8(hi)
 		return simd.reduce_add_ordered(lo32 * lo32 * v_w_lo + hi32 * hi32 * v_w_hi)

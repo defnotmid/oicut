@@ -38,7 +38,7 @@ main :: proc() {
 		for g in GENERATORS do fmt.eprintfln("  %-5s %-13s > %s", g.name, g.input == "" ? "SPEC.txt" : "[third_party]", g.output)
 		os.exit(2)
 	}
-	arena: virtual.Arena
+	arena := virtual.Arena{flags = {.Single_Thread}}
 	if virtual.arena_init_growing(&arena) != nil do fail("out of memory")
 	context.allocator = virtual.arena_allocator(&arena)
 	defer virtual.arena_destroy(&arena)

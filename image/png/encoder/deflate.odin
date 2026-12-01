@@ -1,5 +1,6 @@
 package png_encoder
 
+import "core:hash"
 import "core:slice"
 
 // A zlib stream (RFC 1950) of deflate data (RFC 1951) for PNG writing, in
@@ -25,13 +26,12 @@ Deflate :: struct {
 	lit_freq: [286]u32,
 	// The previous byte, or -1 before the first.
 	prev:     i32,
-	adler_a:  u32,
-	adler_b:  u32,
+	adler:    u32,
 }
 
 @(private)
 deflate_init :: proc(d: ^Deflate, reserve: int, allocator := context.allocator) {
-	d^ = {reserve = reserve, prev = -1, adler_a = 1}
+	d^ = {reserve = reserve, prev = -1, adler = 1}
 	d.out = make([dynamic]u8, reserve, 1 << 16, allocator)
 	d.syms = make([]u16, DEFLATE_BLOCK, allocator)
 	append(&d.out, 0x78, 0x01) // deflate, 32 KB window, fastest
@@ -45,7 +45,7 @@ deflate_destroy :: proc(d: ^Deflate) {
 
 @(private)
 deflate_write :: proc(d: ^Deflate, data: []u8) {
-	deflate_adler(d, data)
+	d.adler = hash.adler32(data, d.adler)
 	n := len(data)
 	for i := 0; i < n; {
 		b := data[i]
@@ -85,25 +85,7 @@ deflate_finish :: proc(d: ^Deflate) {
 		d.bits >>= 8
 		d.nbits = d.nbits - 8 if d.nbits > 8 else 0
 	}
-	adler := d.adler_b << 16 | d.adler_a
-	append(&d.out, u8(adler >> 24), u8(adler >> 16), u8(adler >> 8), u8(adler))
-}
-
-@(private = "file")
-deflate_adler :: proc "contextless" (d: ^Deflate, data: []u8) {
-	a, b := d.adler_a, d.adler_b
-	for rest := data; len(rest) > 0; {
-		// 5552 bytes keep the sums within 32 bits before the modulo.
-		k := min(len(rest), 5552)
-		for v in rest[:k] {
-			a += u32(v)
-			b += a
-		}
-		a %= 65521
-		b %= 65521
-		rest = rest[k:]
-	}
-	d.adler_a, d.adler_b = a, b
+	append(&d.out, u8(d.adler >> 24), u8(d.adler >> 16), u8(d.adler >> 8), u8(d.adler))
 }
 
 @(private = "file")

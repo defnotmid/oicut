@@ -86,7 +86,7 @@ basis_for :: #force_inline proc(size: int) -> []i32 {
 
 // Forward transform of one square TU. `src` is the residual with the given
 // stride, `dst` the coefficients in row-major order.
-forward_transform :: proc(size: int, src: []i16, src_stride: int, dst: []i16, bit_depth: int) {
+forward_transform :: proc(size: int, #no_alias src: []i16, src_stride: int, #no_alias dst: []i16, bit_depth: int) {
 	forward_dct_n(basis_for(size), size, bit_depth, src, src_stride, dst)
 }
 

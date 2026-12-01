@@ -12,7 +12,7 @@ ALPHA_VPS :: "40010c11ffff01600000030090000003000003003c959815bf3c18000107043838
 vps_declares_alpha_layer :: proc(t: ^testing.T) {
 	bytes, ok := hex.decode(transmute([]u8)string(ALPHA_VPS))
 	defer delete(bytes)
-	testing.expect(t, ok)
+	testing.expect_value(t, ok, nil)
 	nal, nal_ok := parse_nal(bytes)
 	testing.expect(t, nal_ok)
 	defer destroy_nal(&nal)

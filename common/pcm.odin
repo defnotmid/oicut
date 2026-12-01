@@ -182,6 +182,7 @@ kept_channels :: proc(stored, wanted: int) -> int {
 // Converts interleaved PCM in `format`, `channels` per frame, into `out` as
 // i16 or f32 (see to_i16 and to_f32), keeping the first `keep` channels of
 // each frame. Returns the frames converted: as many as both data and out hold.
+// `data` and `out` must not overlap.
 convert_pcm :: proc(data: []u8, format: Sample_Format, channels: int, out: []$D, keep: int) -> (frames: int) where D == i16 || D == f32 {
 	if channels < 1 || keep < 1 || keep > channels do return 0
 	switch format {
@@ -204,7 +205,7 @@ convert_pcm :: proc(data: []u8, format: Sample_Format, channels: int, out: []$D,
 }
 
 @(private)
-convert_frames :: proc(data: []u8, $S: typeid, channels: int, out: []$D, keep: int) -> (frames: int) #no_bounds_check {
+convert_frames :: proc(#no_alias data: []u8, $S: typeid, channels: int, #no_alias out: []$D, keep: int) -> (frames: int) #no_bounds_check {
 	stride := size_of(S) * channels
 	frames = min(len(data) / stride, len(out) / keep)
 	for f in 0 ..< frames {

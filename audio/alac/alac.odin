@@ -269,7 +269,7 @@ decode_frame :: proc(d: ^Decoder, packet: []u8) -> (f: Frame, err: Error) {
 }
 
 @(private)
-unmix_stereo :: proc(u, v: []i32, mix_res: i32, mix_bits: uint) #no_bounds_check {
+unmix_stereo :: proc(#no_alias u, v: []i32, mix_res: i32, mix_bits: uint) #no_bounds_check {
 	n := len(u)
 	i := 0
 	mr := simd.i32x8(mix_res)

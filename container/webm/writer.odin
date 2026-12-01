@@ -62,7 +62,11 @@ create_stream :: proc(w: ^Writer, stream: io.Stream, config: Writer_Config) -> E
 		extra += len(c.title) + 64
 	}
 	if .Write_At not_in io.query(stream) do return .Invalid_Argument
-	w^ = {stream = stream, config = config, cluster_start = -1, initialized = true}
+	// The header below takes the caller's slices; the writer keeps only the
+	// scalars, so it never holds memory it does not own.
+	kept := config
+	kept.codec_private, kept.chapters, kept.audio_private = nil, nil, nil
+	w^ = {stream = stream, config = kept, cluster_start = -1, initialized = true}
 	if reserve(&w.scratch, 512 + extra) != nil {destroy(w); return .Out_Of_Memory}
 	b := &w.scratch
 	ebml := writer_begin(b, 0x1A45DFA3)

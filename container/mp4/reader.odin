@@ -1046,7 +1046,7 @@ finalize_track :: proc(t: ^Track) -> Error {
 	if err != nil do return .Out_Of_Memory
 	t.presentation = presentation
 	for i in 0 ..< count do presentation[i] = i32(i)
-	if !t.no_reordering do sort_presentation(presentation, t.samples.pts[:count]) or_return
+	if !t.no_reordering do sort_presentation(presentation, t.samples.pts) or_return
 	return .None
 }
 

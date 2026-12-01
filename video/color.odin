@@ -295,7 +295,7 @@ alpha_row :: #force_inline proc(a: ^Alpha_Scale, row: int, out: [][4]u8, width: 
 // Full-resolution chroma, eight pixels per step: each lane converts one
 // pixel, writes alpha and premultiplies with the scalar path's arithmetic.
 @(private)
-yuv444_to_rgba :: proc(planes: [3][]u8, strides: [3]int, width, height: int, c: ^Yuv_To_Rgb, dst: []u8, dst_stride: int, a: ^Alpha_Scale, $T: typeid) #no_bounds_check {
+yuv444_to_rgba :: proc(planes: [3][]u8, strides: [3]int, width, height: int, c: ^Yuv_To_Rgb, #no_alias dst: []u8, dst_stride: int, a: ^Alpha_Scale, $T: typeid) #no_bounds_check {
 	V :: #simd[8]i32
 	U :: #simd[8]u32
 	load :: #force_inline proc(p: [^]T) -> V {return V(intrinsics.unaligned_load((^#simd[8]T)(p)))}
@@ -335,7 +335,7 @@ yuv444_to_rgba :: proc(planes: [3][]u8, strides: [3]int, width, height: int, c: 
 }
 
 // RGB stored as G, B, R planes (H.273 matrix 0, VP9 sRGB) to RGBA8.
-gbr_to_rgba :: proc(planes: [3][]u8, strides: [3]int, width, height, storage_bits, bit_depth: int, alpha: Alpha_Plane, dst: []u8, dst_stride: int) {
+gbr_to_rgba :: proc(planes: [3][]u8, strides: [3]int, width, height, storage_bits, bit_depth: int, alpha: Alpha_Plane, #no_alias dst: []u8, dst_stride: int) {
 	a := alpha_scale(alpha, bit_depth)
 	if storage_bits == 8 {
 		gbr_rows(planes, strides, width, height, &a, dst, dst_stride, u8)
@@ -345,7 +345,7 @@ gbr_to_rgba :: proc(planes: [3][]u8, strides: [3]int, width, height, storage_bit
 }
 
 @(private)
-gbr_rows :: proc(planes: [3][]u8, strides: [3]int, width, height: int, a: ^Alpha_Scale, dst: []u8, dst_stride: int, $T: typeid) #no_bounds_check {
+gbr_rows :: proc(planes: [3][]u8, strides: [3]int, width, height: int, a: ^Alpha_Scale, #no_alias dst: []u8, dst_stride: int, $T: typeid) #no_bounds_check {
 	for row in 0 ..< height {
 		g := ([^]T)(raw_data(planes[0][row * strides[0]:]))
 		b := ([^]T)(raw_data(planes[1][row * strides[1]:]))

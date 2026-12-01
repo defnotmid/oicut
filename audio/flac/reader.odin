@@ -99,7 +99,7 @@ seek :: proc(r: ^Reader, sample: i64) -> Error {
 	if r == nil || r.stream.procedure == nil do return .Closed
 	lo, hi := r.audio, r.size
 	// The last seek point at or before the target, if it checks out.
-	points := r.seek_table.sample[:len(r.seek_table)]
+	points := r.seek_table.sample
 	best := -1
 	for lo, hi := 0, len(points); lo < hi; {
 		mid := (lo + hi) / 2

@@ -68,7 +68,7 @@ destroy_transform :: proc(t: ^Transform, allocator: mem.Allocator) {
 // spectrum (n / 2 coefficients) to n time samples:
 // out[j] = sum_k X[k] cos(pi / M (j + 1/2 + M / 2)(k + 1/2)), unscaled.
 @(private)
-imdct :: proc(t: ^Transform, spectrum, out: []f32) #no_bounds_check {
+imdct :: proc(t: ^Transform, #no_alias spectrum, out: []f32) #no_bounds_check {
 	m, h := t.n / 2, t.n / 4
 	re, im := t.work[0], t.work[1]
 	// Pre-twiddle, in bit-reversed order for the FFT.

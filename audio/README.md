@@ -78,12 +78,6 @@ bytes of a stream can claim far more.
 
 ## Verification
 
-**Against miniaudio**, which the suite used before
-(`tests/audio_facade_compare.odin`):
-- **WAV and FLAC:** identical.
-- **MP3 and Vorbis:** compared by SNR after aligning the outputs, with the
-  frame counts reported.
-
 **Each codec's own gate:**
 - `tests/vorbis_check.sh`: libvorbis.
 - `tests/wav_check.sh`, `flac_check.sh`, `mp3_check.sh`, `opus_check.sh`,

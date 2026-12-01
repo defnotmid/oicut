@@ -13,7 +13,7 @@ import "core:simd"
 @(private)
 decode_tile :: proc(d: ^Decoder, t: int, samples: []$T, info: Info) -> Error {
 	if len(d.tiles[t].parts) == 0 do return .None
-	arena: virtual.Arena
+	arena := virtual.Arena{flags = {.Single_Thread}} // this tile's, on this thread
 	if virtual.arena_init_growing(&arena) != nil do return .Out_Of_Memory
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
@@ -141,7 +141,7 @@ decode_blocks :: proc(s: ^Tile_State, c: int, coeffs: []i32, scratch: ^[dynamic]
 }
 
 @(private)
-copy_block :: #force_inline proc "contextless" (src: []i32, coeffs: []i32, floats: []f32, x0, y0, bw, bh, w: int, reversible: bool, step: f32) #no_bounds_check {
+copy_block :: #force_inline proc "contextless" (#no_alias src: []i32, coeffs: []i32, floats: []f32, x0, y0, bw, bh, w: int, reversible: bool, step: f32) #no_bounds_check {
 	if reversible {
 		for y in 0 ..< bh {
 			srow := src[y * bw:]
@@ -290,7 +290,7 @@ U8 :: #simd[LANES]u32
 // When `scaled` is true (f32 9/7), low-pass samples are scaled by K and
 // high-pass samples by OpenJPEG's two_invK while loading.
 @(private)
-gather :: proc(v: []$E, base, along, across, count, n, sn, cas: int, p: []#simd[LANES]E, $scaled: bool) #no_bounds_check {
+gather :: proc(#no_alias v: []$E, base, along, across, count, n, sn, cas: int, #no_alias p: []#simd[LANES]E, $scaled: bool) #no_bounds_check {
 	V :: #simd[LANES]E
 	assert(count >= 1 && count <= LANES && base >= 0 && base + (count - 1) * across + (n - 1) * along < len(v) && len(p) >= n + 2)
 	scale_lo :: V(E(1.230174105)) when scaled else V(1)
@@ -365,7 +365,7 @@ gather :: proc(v: []$E, base, along, across, count, n, sn, cas: int, p: []#simd[
 
 // The reconstructed lines back, sample k from p[k + 1].
 @(private)
-scatter :: proc(v: []$E, base, along, across, count, n: int, p: []#simd[LANES]E) #no_bounds_check {
+scatter :: proc(#no_alias v: []$E, base, along, across, count, n: int, #no_alias p: []#simd[LANES]E) #no_bounds_check {
 	V :: #simd[LANES]E
 	if across == 1 && count == LANES {
 		for k in 0 ..< n do intrinsics.unaligned_store((^V)(&v[base + k * along]), p[k + 1])
@@ -399,7 +399,7 @@ mirror :: #force_inline proc "contextless" (p: []$V, n: int) #no_bounds_check {
 
 // The 5/3 inverse (F.3.8.1, lifting) of `count` lines, in place.
 @(private)
-idwt53 :: proc(v: []i32, base, along, across, count, n, sn, cas: int, line: []I8) #no_bounds_check {
+idwt53 :: proc(#no_alias v: []i32, base, along, across, count, n, sn, cas: int, #no_alias line: []I8) #no_bounds_check {
 	if n <= 0 do return
 	if n == 1 {
 		if cas == 1 do for j in 0 ..< count do v[base + j * across] /= 2
@@ -419,7 +419,7 @@ idwt53 :: proc(v: []i32, base, along, across, count, n, sn, cas: int, line: []I8
 // low-pass times K, the high-pass times 1.625732422 (its "two_invK"), then
 // the four lifting steps, each w + (left + right) * c.
 @(private)
-idwt97 :: proc(v: []f32, base, along, across, count, n, sn, cas: int, line: []F8) #no_bounds_check {
+idwt97 :: proc(#no_alias v: []f32, base, along, across, count, n, sn, cas: int, #no_alias line: []F8) #no_bounds_check {
 	dn := n - sn
 	if cas == 0 && !(dn > 0 || sn > 1) do return
 	if cas == 1 && !(sn > 0 || dn > 1) do return

@@ -46,7 +46,7 @@ Frame_Buffer :: struct {
 }
 
 // Per-4x4 mode cell fields used during tile decoding and post-processing.
-// Stored in a frame-wide `#soa` slice (`Decoder.tile_cells`) so `skip[:cells]`
+// Stored in a frame-wide `#soa` slice (`Decoder.tile_cells`) so `skip`
 // is a contiguous `[]bool` slice passed directly to CDEF without copying.
 Tile_Cell :: struct {
 	skip:           bool,
@@ -568,7 +568,7 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 	}
 
 	if !h.frame_is_intra || h.allow_intrabc {
-		mem.set(d.mi_cells.ref_frames, 0xFF, cells * size_of([2]i8))
+		mem.set(raw_data(d.mi_cells.ref_frames), 0xFF, cells * size_of([2]i8))
 	}
 
 	// Previous segment IDs from primary_ref_frame when resolution matches (6.8.2).
@@ -780,19 +780,16 @@ decode_frame_wrapup :: proc(d: ^Decoder, h: ^av1.Frame_Header) {
 
 	// 1. Deblocking loop filter in place on `d.cur` (section 7.14).
 	if !h.all_lossless && (h.loop_filter_level[0] != 0 || h.loop_filter_level[1] != 0) {
-		lf_slice := d.lf_cells[:cells]
-		lf_slice.tx_size_y = d.tile_cells.inter_tx_size
-		lf_slice.mi_size = d.mi_cells.mi_size
 		if c.bit_depth > 8 {
 			av1.loop_filter_frame(
 				planes_u16(d.cur), strides_of(d.cur),
-				lf_slice,
+				d.lf_cells[:], d.tile_cells.inter_tx_size, d.mi_cells.mi_size,
 				h, num_planes, sub_x, sub_y, int(c.bit_depth),
 			)
 		} else {
 			av1.loop_filter_frame(
 				planes_u8(d.cur), strides_of(d.cur),
-				lf_slice,
+				d.lf_cells[:], d.tile_cells.inter_tx_size, d.mi_cells.mi_size,
 				h, num_planes, sub_x, sub_y, int(c.bit_depth),
 			)
 		}
@@ -816,7 +813,7 @@ decode_frame_wrapup :: proc(d: ^Decoder, h: ^av1.Frame_Header) {
 		}
 	}
 	if has_cdef {
-		skips := d.tile_cells.skip[:cells]
+		skips := d.tile_cells.skip
 		sb64_cols := (h.mi_cols + 15) >> 4
 		if c.bit_depth > 8 {
 			av1.cdef_frame(

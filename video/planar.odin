@@ -32,8 +32,9 @@ Planar :: struct {
 }
 
 // The reader's conversion of a planar frame to RGBA8 (width x height x 4
-// bytes), including tone mapping for HDR. On `pool` it runs in bands.
-planar_to_rgba :: proc(p: Planar, dst: []u8, premultiplied := false, pool: ^common.Work_Pool = nil) {
+// bytes), including tone mapping for HDR. On `pool` it runs in bands. `dst`
+// must not overlap the planes.
+planar_to_rgba :: proc(p: Planar, #no_alias dst: []u8, premultiplied := false, pool: ^common.Work_Pool = nil) {
 	job := Convert_Job {
 		frame = {
 			width = p.width,
@@ -163,7 +164,7 @@ planar_layout :: proc(f: media.Video_Frame, color: media.Color, buffer: []u8) ->
 // storage of 8-bit samples (Vulkan Video's output) narrows to bytes.
 @(private)
 copy_planar_band :: proc(f: ^media.Video_Frame, p: ^Planar, y0, rows: int) {
-	copy_rows :: proc(src: media.Plane, dst: []u8, dst_stride, first, count, samples, src_bits, dst_bits: int) {
+	copy_rows :: proc(src: media.Plane, #no_alias dst: []u8, dst_stride, first, count, samples, src_bits, dst_bits: int) {
 		for y in first ..< first + count {
 			from := src.data[y * src.stride:]
 			to := dst[y * dst_stride:][:samples * dst_bits / 8]

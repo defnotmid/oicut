@@ -138,7 +138,7 @@ nearest_straight :: #force_inline proc "contextless" (p, a, target: u32) -> u32 
 // pixels with their summed coverage, capped at opaque, so one visible pixel
 // covers its parent and colour stays local.
 @(private)
-downsample :: proc(src: []Pixel, size: [2]int, dst: []Pixel) #no_bounds_check {
+downsample :: proc(#no_alias src: []Pixel, size: [2]int, #no_alias dst: []Pixel) #no_bounds_check {
 	half := (size + 1) / 2
 	for y in 0 ..< half.y {
 		r0, r1 := 2 * y * size.x, min(2 * y + 1, size.y - 1) * size.x
@@ -153,7 +153,7 @@ downsample :: proc(src: []Pixel, size: [2]int, dst: []Pixel) #no_bounds_check {
 // Doubles an image to `size` bilinearly into dst: each pixel weighs the
 // four nearest source pixels 9, 3, 3 and 1 of 16.
 @(private)
-upsample :: proc(src: []Pixel, size: [2]int, dst: []Pixel) #no_bounds_check {
+upsample :: proc(#no_alias src: []Pixel, size: [2]int, #no_alias dst: []Pixel) #no_bounds_check {
 	half := (size + 1) / 2
 	// Along an axis: the source pixel under n and its neighbour toward n.
 	near :: #force_inline proc "contextless" (n, count: int) -> [2]int {
