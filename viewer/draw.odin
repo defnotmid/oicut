@@ -113,6 +113,10 @@ screen_init :: proc(sc: ^Screen, display, surface: rawptr, video_w, video_h: int
 	for a, i in mu.default_atlas_alpha do texels[i] = {a, a, a, a}
 	r := &sc.slots[0].recorder
 	gpu.begin(r)
+	// Both textures start here: the atlas's first use is the copy below, the
+	// video's the first frame's upload, in a recorder submitted after this one.
+	gpu.texture_init(r, sc.atlas)
+	if sc.video != 0 do gpu.texture_init(r, sc.video)
 	gpu.copy_buffer_to_texture(r, gpu.slab_gpu(d, upload), sc.atlas)
 	gpu.barrier(r, {.Copy}, {.Fragment})
 	gpu.wait(d, gpu.submit(r))
