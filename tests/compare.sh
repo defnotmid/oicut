@@ -345,9 +345,10 @@ decode_jpeg() {
 	done
 }
 
-# oicut/image against stb_image 2.27 (Odin's vendor:stb), which it replaced
-# suite-wide: the same files through both, the best of five each; lossless
-# formats must be identical (tests/image_compare.odin).
+# oicut/image against stb_image as Odin vendors it (vendor:stb, its version
+# read from the toolchain), which it replaced suite-wide: the same files
+# through both, the best of five each; lossless formats must be identical
+# (tests/image_compare.odin).
 STB=(
 	"png_rgb8.png|png-rgb8|PNG, 8-bit RGB, 1920×1080"
 	"png-rgba8-1080p.png|png-rgba8|PNG, 8-bit RGBA, 1920×1080"
@@ -360,13 +361,14 @@ STB=(
 )
 
 decode_stb() {
-	local spec file id label line
+	local spec file id label line against
+	against="stb_image $(sed -n '1s/.*stb_image - v\([0-9.]*\).*/\1/p' "$(odin root)/vendor/stb/src/stb_image.h") (Odin vendor:stb)"
 	for spec in "${STB[@]}"; do
 		IFS='|' read -r file id label <<<"$spec"
 		line=$(pinned "$BIN/image_compare" "$IN/image/$file" | grep "^${file%.*}")
 		if [[ $line == *FAIL* ]]; then echo "$line" >&2; return 1; fi
 		record "decode/stb/$id" "$label" "$(echo "$line" | sed -n 's/.*; \([0-9.]*\) ms (stb.*/\1/p')" \
-			"$(echo "$line" | sed -n 's/.*(stb \([0-9.]*\)).*/\1/p')" ms "stb_image 2.27 (Odin vendor:stb)"
+			"$(echo "$line" | sed -n 's/.*(stb \([0-9.]*\)).*/\1/p')" ms "$against"
 	done
 }
 

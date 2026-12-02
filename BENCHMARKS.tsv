@@ -1,119 +1,119 @@
 id	label	oicut	reference	unit	ratio	against	date	revision	machine	load	basis
-decode/aac	AAC-LC, 128 kb/s stereo, 320 s	141.850	79.611	ms	1.78	FFmpeg n9.0.2 aac	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.21	320.635000s
-decode/webp-lossy	WebP lossy, 1920×1080	9.284	7.220	ms	1.29	libwebp 1.6.0	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.54	
-decode/vorbis	Vorbis, quality 5 stereo, 320 s (best of several)	183.67	273.59	ms	0.67	libvorbis 1.3.7	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	320.635000s
-encode/vp9-animation/bd-rate	VP9, a 320x180 synthetic animation (gradient, moving rectangle, text-like strokes), 30 frames, one core, q 60 to 180 against cq-level 36 to 60	20.06		% BD-rate		libvpx 1.17.0	2026-10-29	4a0b9949+6f3940	AMD Ryzen 9 9900X3D	2.16	
-encode/vp9-animation/lossless	VP9, a 320x180 synthetic animation (gradient, moving rectangle, text-like strokes), 30 frames, one core, lossless	21490	19235	bytes	1.12	libvpx 1.17.0	2026-10-29	4a0b9949+6f3940	AMD Ryzen 9 9900X3D	2.16	
-alpha/transparent/fps-1t	fframes transparent.mov, 640×360 ProRes 4444, 1 thread, frames through RGBA	695.8		fps			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.28	30fps
-alpha/transparent/seek-1t	fframes transparent.mov, 640×360 ProRes 4444, 1 thread, random frame_at seek	1.36		ms			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.28	
-alpha/transparent/fps-8t	fframes transparent.mov, 640×360 ProRes 4444, 8 threads, frames through RGBA	3514.5		fps			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.28	30fps
-alpha/transparent/seek-8t	fframes transparent.mov, 640×360 ProRes 4444, 8 threads, random frame_at seek	0.33		ms			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.28	
-decode/prores-422hq-16t	ProRes 422 HQ, 1080p, 16 threads	173.874	139.380	ms	1.25	FFmpeg n9.0.2 prores	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.23	6.480000s
-decode/prores-4444-16t	ProRes 4444, 10-bit, 16 threads	246.049	251.460	ms	0.98	FFmpeg n9.0.2 prores	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.21	6.480000s
-decode/flac-24-96	FLAC, 24-bit 96 kHz stereo, level 8	223.615	275.484	ms	0.81	FFmpeg n9.0.2 flac	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.54	320.635000s
-decode/opus-voip16	Opus speech (libopus voip), 16 kb/s mono	235.183	166.979	ms	1.41	FFmpeg n9.0.2 opus	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.46	320.641500s
-decode/opus-voip16-libopus	Opus speech (libopus voip), 16 kb/s mono	235.394	226.342	ms	1.04	libopus 1.6.1	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.46	320.641500s
-decode/opus-voip32	Opus speech (libopus voip), 32 kb/s stereo	359.767	251.822	ms	1.43	FFmpeg n9.0.2 opus	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.50	320.641500s
-decode/opus-voip32-libopus	Opus speech (libopus voip), 32 kb/s stereo	360.365	372.724	ms	0.97	libopus 1.6.1	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.54	320.641500s
-decode/jpeg-420	JPEG baseline 4:2:0, quality 85, 1920×1080	2.70	2.74	ms	0.99	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-420/x86-64-v3	JPEG baseline 4:2:0, quality 85, 1920×1080, oicut built for x86-64-v3	3.34	2.73	ms	1.22	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-420/default	JPEG baseline 4:2:0, quality 85, 1920×1080, oicut built for default	4.18	2.73	ms	1.53	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-444	JPEG baseline 4:4:4, quality 92, 1920×1080	3.99	3.97	ms	1.01	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-444/x86-64-v3	JPEG baseline 4:4:4, quality 92, 1920×1080, oicut built for x86-64-v3	4.70	3.96	ms	1.19	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-444/default	JPEG baseline 4:4:4, quality 92, 1920×1080, oicut built for default	5.59	3.97	ms	1.41	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-progressive	JPEG progressive 4:2:0, quality 85, 1920×1080	8.14	7.49	ms	1.09	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-progressive/x86-64-v3	JPEG progressive 4:2:0, quality 85, 1920×1080, oicut built for x86-64-v3	8.65	7.69	ms	1.12	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/jpeg-progressive/default	JPEG progressive 4:2:0, quality 85, 1920×1080, oicut built for default	9.26	7.51	ms	1.23	libjpeg-turbo 3.1.2	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/stb/png-rgb8	PNG, 8-bit RGB, 1920×1080	30.34	33.45	ms	0.91	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/stb/png-rgba8	PNG, 8-bit RGBA, 1920×1080	34.88	29.17	ms	1.20	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
-decode/stb/gif	GIF, 256 colours, 1920×1080	5.88	10.13	ms	0.58	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
-decode/stb/jpeg-420	JPEG baseline 4:2:0, 1920×1080	2.77	4.27	ms	0.65	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
-decode/stb/jpeg-progressive	JPEG progressive 4:2:0, 1920×1080	8.20	12.35	ms	0.66	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
+decode/aac	AAC-LC, 128 kb/s stereo, 320 s	151.979	81.096	ms	1.87	FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.89	320.635000s
+decode/webp-lossy	WebP lossy, 1920×1080	9.468	7.755	ms	1.22	libwebp 1.6.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.01	
+decode/vorbis	Vorbis, quality 5 stereo, 320 s (best of several)	190.60	279.93	ms	0.68	libvorbis 1.3.7	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.20	320.635000s
+encode/vp9-animation/bd-rate	VP9, a 320x180 synthetic animation (gradient, moving rectangle, text-like strokes), 30 frames, one core, q 60 to 180 against cq-level 36 to 60	19.34		% BD-rate		libvpx 1.17.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.16	
+encode/vp9-animation/lossless	VP9, a 320x180 synthetic animation (gradient, moving rectangle, text-like strokes), 30 frames, one core, lossless	21490	19235	bytes	1.12	libvpx 1.17.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.16	
+alpha/transparent/fps-1t	fframes transparent.mov, 640×360 ProRes 4444, 1 thread, frames through RGBA	701.7		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.00	30fps
+alpha/transparent/seek-1t	fframes transparent.mov, 640×360 ProRes 4444, 1 thread, random frame_at seek	1.36		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.00	
+alpha/transparent/fps-8t	fframes transparent.mov, 640×360 ProRes 4444, 8 threads, frames through RGBA	3445.3		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.25	30fps
+alpha/transparent/seek-8t	fframes transparent.mov, 640×360 ProRes 4444, 8 threads, random frame_at seek	0.34		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.25	
+decode/prores-422hq-16t	ProRes 422 HQ, 1080p, 16 threads	183.603	143.828	ms	1.28	FFmpeg n9.0.2 prores	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.09	6.480000s
+decode/prores-4444-16t	ProRes 4444, 10-bit, 16 threads	254.427	267.256	ms	0.95	FFmpeg n9.0.2 prores	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.89	6.480000s
+decode/flac-24-96	FLAC, 24-bit 96 kHz stereo, level 8	232.992	283.644	ms	0.82	FFmpeg n9.0.2 flac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.54	320.635000s
+decode/opus-voip16	Opus speech (libopus voip), 16 kb/s mono	247.184	170.506	ms	1.45	FFmpeg n9.0.2 opus	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.10	320.641500s
+decode/opus-voip16-libopus	Opus speech (libopus voip), 16 kb/s mono	249.251	229.722	ms	1.09	libopus 1.6.1	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.10	320.641500s
+decode/opus-voip32	Opus speech (libopus voip), 32 kb/s stereo	380.861	258.089	ms	1.48	FFmpeg n9.0.2 opus	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.01	320.641500s
+decode/opus-voip32-libopus	Opus speech (libopus voip), 32 kb/s stereo	376.947	382.703	ms	0.98	libopus 1.6.1	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.01	320.641500s
+decode/jpeg-420	JPEG baseline 4:2:0, quality 85, 1920×1080	2.74	2.75	ms	1.00	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.09	
+decode/jpeg-420/x86-64-v3	JPEG baseline 4:2:0, quality 85, 1920×1080, oicut built for x86-64-v3	3.29	2.72	ms	1.21	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.09	
+decode/jpeg-420/default	JPEG baseline 4:2:0, quality 85, 1920×1080, oicut built for default	4.19	2.74	ms	1.53	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/jpeg-444	JPEG baseline 4:4:4, quality 92, 1920×1080	3.98	4.03	ms	0.99	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/jpeg-444/x86-64-v3	JPEG baseline 4:4:4, quality 92, 1920×1080, oicut built for x86-64-v3	4.75	4.02	ms	1.18	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/jpeg-444/default	JPEG baseline 4:4:4, quality 92, 1920×1080, oicut built for default	5.64	4.02	ms	1.40	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/jpeg-progressive	JPEG progressive 4:2:0, quality 85, 1920×1080	7.98	7.65	ms	1.04	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/jpeg-progressive/x86-64-v3	JPEG progressive 4:2:0, quality 85, 1920×1080, oicut built for x86-64-v3	9.19	7.98	ms	1.15	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/jpeg-progressive/default	JPEG progressive 4:2:0, quality 85, 1920×1080, oicut built for default	9.89	7.83	ms	1.26	libjpeg-turbo 3.1.2	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/stb/png-rgb8	PNG, 8-bit RGB, 1920×1080	17.60	19.05	ms	0.92	stb_image 2.34 (Odin vendor:stb)	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/stb/png-rgba8	PNG, 8-bit RGBA, 1920×1080	19.75	20.69	ms	0.95	stb_image 2.34 (Odin vendor:stb)	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/stb/gif	GIF, 256 colours, 1920×1080	5.62	10.76	ms	0.52	stb_image 2.34 (Odin vendor:stb)	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/stb/jpeg-420	JPEG baseline 4:2:0, 1920×1080	2.71	4.72	ms	0.57	stb_image 2.34 (Odin vendor:stb)	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
+decode/stb/jpeg-progressive	JPEG progressive 4:2:0, 1920×1080	8.59	12.70	ms	0.68	stb_image 2.34 (Odin vendor:stb)	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.00	
 decode/stb/hdr-ffmpeg	Radiance HDR, RLE scanlines (FFmpeg), 1920×1080	5.71	13.84	ms	0.41	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
 decode/stb/hdr-wide	Radiance HDR, flat 32768×3 scanlines (FFmpeg)	0.04	0.60	ms	0.07	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
-gpu/decode-h264/depth1	1080p H.264, B-frames, 162 frames, video.Reader planar, 1 picture in flight	2.75		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.56	25fps
-gpu/decode-h264/depth3	1080p H.264, B-frames, 162 frames, video.Reader planar, 3 pictures in flight	1.81		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.52	25fps
-gpu/decode-h264/ffmpeg-vulkan	1080p H.264, B-frames, 162 frames, three pictures in flight against FFmpeg's Vulkan Video, frames downloaded	1.81	2.157	ms/frame	0.84	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.39	25fps
-gpu/decode-h265/depth1	1080p H.265, 162 frames, video.Reader planar, 1 picture in flight	2.46		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.52	25fps
-gpu/decode-h265/depth3	1080p H.265, 162 frames, video.Reader planar, 3 pictures in flight	1.40		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.72	25fps
-gpu/decode-h265/ffmpeg-vulkan	1080p H.265, 162 frames, three pictures in flight against FFmpeg's Vulkan Video, frames downloaded	1.40	1.873	ms/frame	0.75	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.58	25fps
-gpu/decode-av1/depth1	720p 10-bit AV1 (SVT-AV1), 162 frames, video.Reader planar, 1 picture in flight	1.91		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.54	25fps
-gpu/decode-av1/depth3	720p 10-bit AV1 (SVT-AV1), 162 frames, video.Reader planar, 3 pictures in flight	1.12		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.57	25fps
-gpu/decode-av1/ffmpeg-vulkan	720p 10-bit AV1 (SVT-AV1), 162 frames, three pictures in flight against FFmpeg's Vulkan Video, frames downloaded	1.12	1.539	ms/frame	0.73	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.57	25fps
-gpu/decode-av1/dav1d-1t	720p 10-bit AV1 (SVT-AV1), 162 frames, three pictures in flight against dav1d on one core	1.12	2.585	ms/frame	0.43	dav1d 1.5.4	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.53	25fps
-gpu/decode-av1/dav1d-all	720p 10-bit AV1 (SVT-AV1), 162 frames, three pictures in flight against dav1d on every core	1.12	1.118	ms/frame	1.00	dav1d 1.5.4	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.53	25fps
-gpu/encode-h264/depth1	H.264, 900 1080p I420 frames through video.Writer, 1 picture in flight	2.548		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.33	30fps
-gpu/encode-h264/depth3	H.264, 900 1080p I420 frames through video.Writer, 3 pictures in flight	2.012		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.20	30fps
-gpu/encode-h264/ffmpeg-vulkan	H.264, 900 1080p frames, three pictures in flight against FFmpeg's Vulkan Video encoder	2.012	1.820	ms/frame	1.11	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.34	30fps
-gpu/encode-h264/ffmpeg-vulkan-bytes	H.264, 900 1080p frames at QP 23, size (oicut in MP4)	57667402	58185060	bytes	0.99	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.34	
-gpu/encode-h265/depth1	H.265, 900 1080p I420 frames through video.Writer, 1 picture in flight	2.063		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.29	30fps
-gpu/encode-h265/depth3	H.265, 900 1080p I420 frames through video.Writer, 3 pictures in flight	1.531		ms/frame			2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.17	30fps
-gpu/encode-h265/ffmpeg-vulkan	H.265, 900 1080p frames, three pictures in flight against FFmpeg's Vulkan Video encoder	1.531	1.330	ms/frame	1.15	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.24	30fps
-gpu/encode-h265/ffmpeg-vulkan-bytes	H.265, 900 1080p frames at QP 23, size (oicut in MP4)	67301934	74640222	bytes	0.90	FFmpeg n9.0.2 Vulkan Video	2026-10-27	f38150cd+be185d	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	1.24	
-decode/h264-high	H.264 High, 8-bit, 1080p, 162 frames	1399.631	1048.332	ms	1.34	FFmpeg n9.0.2 h264	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	3.52	6.480000s
-decode/h264-high10	H.264 High 10, 4:2:0	1489.521	1163.087	ms	1.28	FFmpeg n9.0.2 h264	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	3.77	6.480000s
-decode/h264-high422	H.264 High 4:2:2, 10-bit	1730.765	1384.757	ms	1.25	FFmpeg n9.0.2 h264	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	2.58	6.480000s
-decode/hevc-main	HEVC Main, 1080p	1381.697	1110.669	ms	1.24	FFmpeg n9.0.2 hevc	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	4.03	6.480000s
-decode/hevc-main10	HEVC Main 10	1490.078	1242.171	ms	1.20	FFmpeg n9.0.2 hevc	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	4.03	6.480000s
-decode/vp9-p0	VP9 profile 0, 1080p	988.012	787.517	ms	1.25	FFmpeg n9.0.2 vp9	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	4.09	6.480000s
-decode/vp9-p0-libvpx	VP9 profile 0, 1080p	976.040	844.439	ms	1.16	libvpx 1.17.0	2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	0.98	6.480000s
-decode/vp9-p2	VP9 profile 2, 10-bit	1070.331	1019.405	ms	1.05	FFmpeg n9.0.2 vp9	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	4.20	6.480000s
-decode/vp9-p2-libvpx	VP9 profile 2, 10-bit	1111.594	1198.954	ms	0.93	libvpx 1.17.0	2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.04	6.480000s
-decode/prores-422hq	ProRes 422 HQ, 1080p	1836.819	1721.763	ms	1.07	FFmpeg n9.0.2 prores	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.35	6.480000s
-decode/prores-4444	ProRes 4444, 10-bit	2534.031	3081.034	ms	0.82	FFmpeg n9.0.2 prores	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.23	6.480000s
-decode/alac	ALAC, 16-bit stereo	371.467	447.989	ms	0.83	FFmpeg n9.0.2 alac	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.33	320.635000s
-decode/flac	FLAC, 16-bit stereo, level 5	222.276	138.189	ms	1.61	FFmpeg n9.0.2 flac	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.33	320.635000s
-decode/mp3	MP3, 192 kb/s stereo	161.565	122.608	ms	1.32	FFmpeg n9.0.2 mp3float	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.54	320.635000s
-decode/opus	Opus, 128 kb/s stereo	394.647	327.695	ms	1.20	FFmpeg n9.0.2 opus	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.46	320.641500s
-decode/opus-libopus	Opus, 128 kb/s stereo	396.552	410.291	ms	0.97	libopus 1.6.1	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.50	320.641500s
-decode/webp-lossless	WebP lossless, 1920×1080	16.117	15.968	ms	1.01	libwebp 1.6.0	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.58	
-decode/webp-bryce	WebP lossy, 11158×2156 (the corpus's bryce.webp, also the demo's)	200.772	166.501	ms	1.21	libwebp 1.6.0	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.58	
-decode/webp-corpus-lossless	WebP corpus, its 43 lossless files (libwebp-test-data), summed	60.215	56.069	ms	1.07	libwebp 1.6.0	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
-decode/webp-corpus-lossy	WebP corpus, its 88 lossy files (libwebp-test-data), summed	249.75	206.831	ms	1.21	libwebp 1.6.0	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.77	
+gpu/decode-h264/depth1	1080p H.264, B-frames, 162 frames, video.Reader planar, 1 picture in flight	2.18		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.92	25fps
+gpu/decode-h264/depth3	1080p H.264, B-frames, 162 frames, video.Reader planar, 3 pictures in flight	0.98		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.77	25fps
+gpu/decode-h264/ffmpeg-vulkan	1080p H.264, B-frames, 162 frames, three pictures in flight against FFmpeg's Vulkan Video, frames downloaded	0.98	1.828	ms/frame	0.54	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.77	25fps
+gpu/decode-h265/depth1	1080p H.265, 162 frames, video.Reader planar, 1 picture in flight	2.15		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.62	25fps
+gpu/decode-h265/depth3	1080p H.265, 162 frames, video.Reader planar, 3 pictures in flight	0.90		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.73	25fps
+gpu/decode-h265/ffmpeg-vulkan	1080p H.265, 162 frames, three pictures in flight against FFmpeg's Vulkan Video, frames downloaded	0.90	1.742	ms/frame	0.52	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.73	25fps
+gpu/decode-av1/depth1	720p 10-bit AV1 (SVT-AV1), 162 frames, video.Reader planar, 1 picture in flight	1.58		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.68	25fps
+gpu/decode-av1/depth3	720p 10-bit AV1 (SVT-AV1), 162 frames, video.Reader planar, 3 pictures in flight	0.71		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.62	25fps
+gpu/decode-av1/ffmpeg-vulkan	720p 10-bit AV1 (SVT-AV1), 162 frames, three pictures in flight against FFmpeg's Vulkan Video, frames downloaded	0.71	1.494	ms/frame	0.48	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.62	25fps
+gpu/decode-av1/dav1d-1t	720p 10-bit AV1 (SVT-AV1), 162 frames, three pictures in flight against dav1d on one core	0.71	2.715	ms/frame	0.26	dav1d 1.5.4	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.65	25fps
+gpu/decode-av1/dav1d-all	720p 10-bit AV1 (SVT-AV1), 162 frames, three pictures in flight against dav1d on every core	0.71	1.139	ms/frame	0.62	dav1d 1.5.4	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.65	25fps
+gpu/encode-h264/depth1	H.264, 900 1080p I420 frames through video.Writer, 1 picture in flight	1.878		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.56	30fps
+gpu/encode-h264/depth3	H.264, 900 1080p I420 frames through video.Writer, 3 pictures in flight	1.467		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.59	30fps
+gpu/encode-h264/ffmpeg-vulkan	H.264, 900 1080p frames, three pictures in flight against FFmpeg's Vulkan Video encoder	1.467	1.738	ms/frame	0.84	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.65	30fps
+gpu/encode-h264/ffmpeg-vulkan-bytes	H.264, 900 1080p frames at QP 23, size (oicut in MP4)	57667402	58185060	bytes	0.99	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.65	
+gpu/encode-h265/depth1	H.265, 900 1080p I420 frames through video.Writer, 1 picture in flight	1.361		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.52	30fps
+gpu/encode-h265/depth3	H.265, 900 1080p I420 frames through video.Writer, 3 pictures in flight	0.975		ms/frame			2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.48	30fps
+gpu/encode-h265/ffmpeg-vulkan	H.265, 900 1080p frames, three pictures in flight against FFmpeg's Vulkan Video encoder	0.975	1.261	ms/frame	0.77	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.44	30fps
+gpu/encode-h265/ffmpeg-vulkan-bytes	H.265, 900 1080p frames at QP 23, size (oicut in MP4)	67301934	74640222	bytes	0.90	FFmpeg n9.0.2 Vulkan Video	2026-12-02	4e65ad42	Radeon RX 9070 XT, AMD Ryzen 9 9900X3D	3.44	
+decode/h264-high	H.264 High, 8-bit, 1080p, 162 frames	1455.327	1063.780	ms	1.37	FFmpeg n9.0.2 h264	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.63	6.480000s
+decode/h264-high10	H.264 High 10, 4:2:0	1506.936	1185.406	ms	1.27	FFmpeg n9.0.2 h264	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.08	6.480000s
+decode/h264-high422	H.264 High 4:2:2, 10-bit	1766.985	1380.205	ms	1.28	FFmpeg n9.0.2 h264	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.75	6.480000s
+decode/hevc-main	HEVC Main, 1080p	1423.965	1126.739	ms	1.26	FFmpeg n9.0.2 hevc	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.99	6.480000s
+decode/hevc-main10	HEVC Main 10	1508.863	1243.695	ms	1.21	FFmpeg n9.0.2 hevc	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.79	6.480000s
+decode/vp9-p0	VP9 profile 0, 1080p	988.408	800.559	ms	1.23	FFmpeg n9.0.2 vp9	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.62	6.480000s
+decode/vp9-p0-libvpx	VP9 profile 0, 1080p	978.164	850.915	ms	1.15	libvpx 1.17.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.48	6.480000s
+decode/vp9-p2	VP9 profile 2, 10-bit	1074.853	1023.780	ms	1.05	FFmpeg n9.0.2 vp9	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.58	6.480000s
+decode/vp9-p2-libvpx	VP9 profile 2, 10-bit	1072.201	1240.310	ms	0.86	libvpx 1.17.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.52	6.480000s
+decode/prores-422hq	ProRes 422 HQ, 1080p	1874.526	1731.195	ms	1.08	FFmpeg n9.0.2 prores	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.62	6.480000s
+decode/prores-4444	ProRes 4444, 10-bit	2588.113	3187.627	ms	0.81	FFmpeg n9.0.2 prores	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.88	6.480000s
+decode/alac	ALAC, 16-bit stereo	383.732	437.901	ms	0.88	FFmpeg n9.0.2 alac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.81	320.635000s
+decode/flac	FLAC, 16-bit stereo, level 5	230.718	144.271	ms	1.60	FFmpeg n9.0.2 flac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.67	320.635000s
+decode/mp3	MP3, 192 kb/s stereo	162.213	124.731	ms	1.30	FFmpeg n9.0.2 mp3float	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.54	320.635000s
+decode/opus	Opus, 128 kb/s stereo	420.103	337.198	ms	1.25	FFmpeg n9.0.2 opus	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.30	320.641500s
+decode/opus-libopus	Opus, 128 kb/s stereo	420.582	417.804	ms	1.01	libopus 1.6.1	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.19	320.641500s
+decode/webp-lossless	WebP lossless, 1920×1080	16.532	16.312	ms	1.01	libwebp 1.6.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.01	
+decode/webp-bryce	WebP lossy, 11158×2156 (the corpus's bryce.webp, also the demo's)	208.991	170.582	ms	1.23	libwebp 1.6.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.01	
+decode/webp-corpus-lossless	WebP corpus, its 43 lossless files (libwebp-test-data), summed	61.901	57.044	ms	1.09	libwebp 1.6.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.09	
+decode/webp-corpus-lossy	WebP corpus, its 88 lossy files (libwebp-test-data), summed	254.201	208.771	ms	1.22	libwebp 1.6.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	4.09	
 decode/stb/hdr-imagemagick	Radiance HDR, RLE scanlines (ImageMagick), 1920×1080	6.03	14.32	ms	0.42	stb_image 2.27 (Odin vendor:stb)	2026-10-27	f38150cd+be185d	AMD Ryzen 9 9900X3D	1.79	
-decode/streams-h264/1	1080p H.264 High, 162 frames, 1 stream of one decoder thread each	116.4	152.5	fps	1.31	FFmpeg n9.0.2 h264	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	1.90	25fps
-decode/streams-h264/12	1080p H.264 High, 162 frames, 12 streams of one decoder thread each	1086.0	1617.9	fps	1.49	FFmpeg n9.0.2 h264	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	5.69	25fps
-decode/streams-h264/16	1080p H.264 High, 162 frames, 16 streams of one decoder thread each	1090.1	1716.4	fps	1.57	FFmpeg n9.0.2 h264	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	10.52	25fps
-decode/streams-h265/1	1080p HEVC Main, 162 frames, 1 stream of one decoder thread each	112.6	140.7	fps	1.25	FFmpeg n9.0.2 hevc	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	8.32	25fps
-decode/streams-h265/12	1080p HEVC Main, 162 frames, 12 streams of one decoder thread each	879.0	1245.8	fps	1.42	FFmpeg n9.0.2 hevc	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	11.33	25fps
-decode/streams-h265/16	1080p HEVC Main, 162 frames, 16 streams of one decoder thread each	966.2	1448.6	fps	1.50	FFmpeg n9.0.2 hevc	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	13.90	25fps
-encode/h264/speed	H.264, 1080p, 54 frames, one core, 4 slices (x264: baseline profile, one reference, a keyframe every 15), QP 27	31.7	32.0	fps	1.01	x264 0.165 (b35605a), medium with the same tools	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	5.01	25fps
-encode/h264/bd-rate	H.264, 1080p, 54 frames, one core, 4 slices (x264: baseline profile, one reference, a keyframe every 15), QP 22 to 37	3.94		% BD-rate		x264 0.165 (b35605a), medium with the same tools	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	5.01	
-encode/h264-16/speed	H.264, 1080p, 54 frames, 16 slices on 16 workers, QP 27	176.5	225.6	fps	1.28	x264 0.165 (b35605a), medium with the same tools	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	9.94	25fps
-encode/h265/speed	H.265, 1080p, 54 frames, one core (x265: P frames only, one reference, 64 to 8 CUs, no AMP or rectangular), QP 27	6.0	8.2	fps	1.37	x265 4.2, medium with the same tools	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	3.63	25fps
-encode/h265/bd-rate	H.265, 1080p, 54 frames, one core (x265: P frames only, one reference, 64 to 8 CUs, no AMP or rectangular), QP 22 to 37	34.38		% BD-rate		x265 4.2, medium with the same tools	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	3.63	
-encode/vp9/speed	VP9, 1080p, 54 frames, one core, four tile columns (libvpx: good, cpu-used 4, no lag or alt-ref), q 100 against cq-level 25	7.327	6.9	fps	0.94	libvpx 1.17.0	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	3.89	25fps
-encode/vp9/bd-rate	VP9, 1080p, 54 frames, one core, four tile columns (libvpx: good, cpu-used 4, no lag or alt-ref), q 60 to 180 against cq-level 15 to 45	3.62		% BD-rate		libvpx 1.17.0	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	3.89	
-encode/vp9-workers/q100-1w	VP9, the 1080p synthetic animation, q 100 colour, 16 frames, 1 worker	57.000		fps			2026-10-29	4a0b9949+0729a0	AMD Ryzen 9 9900X3D	2.34	30fps
-encode/vp9-workers/q100-4w	VP9, the 1080p synthetic animation, q 100 colour, 16 frames, 4 workers	164.562		fps			2026-10-29	4a0b9949+0729a0	AMD Ryzen 9 9900X3D	2.34	30fps
-encode/vp9-workers/lossless-alpha-1w	VP9, the 1080p synthetic animation, lossless colour and alpha, 8 frames, 1 worker	83.224		fps			2026-10-29	4a0b9949+0729a0	AMD Ryzen 9 9900X3D	2.34	30fps
-encode/vp9-workers/lossless-alpha-4w	VP9, the 1080p synthetic animation, lossless colour and alpha, 8 frames, 4 workers	248.153		fps			2026-10-29	4a0b9949+0729a0	AMD Ryzen 9 9900X3D	2.34	30fps
-encode/aac/speed	AAC-LC, 48 kHz stereo, 192 kb/s, 320 s, one stream	738.499	3782.937	ms	0.20	FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	320.6350s
-encode/aac/snr	AAC-LC, 48 kHz stereo, 192 kb/s, 320 s, SNR after FFmpeg's decoder	44.778474	36.663649	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	
-encode/aac-fixture/44k-mono/speed	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, one stream	12.940	67.815	ms	0.19	FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	12s
-encode/aac-fixture/44k-mono/speed-16	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, 16 independent streams	20.534	102.858	ms	0.20	FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	192s
-encode/aac-fixture/44k-mono/snr-tone_chirp	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, SNR of the tone and chirp third after FFmpeg's decoder	45.563841	23.279543	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	
-encode/aac-fixture/44k-mono/snr-transient	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, SNR of the transient third after FFmpeg's decoder	22.550434	17.920670	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	
-encode/aac-fixture/44k-mono/snr-noise	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, SNR of the noise third after FFmpeg's decoder	4.095092	4.452755	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	
-encode/aac-fixture/48k-stereo/speed	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, one stream	26.216	192.552	ms	0.14	FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	3.46	12s
-encode/aac-fixture/48k-stereo/speed-16	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, 16 independent streams	40.948	281.807	ms	0.15	FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.70	192s
-encode/aac-fixture/48k-stereo/snr-tone_chirp	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, SNR of the tone and chirp third after FFmpeg's decoder	23.723958	20.524405	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.70	
-encode/aac-fixture/48k-stereo/snr-transient	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, SNR of the transient third after FFmpeg's decoder	24.061914	18.503379	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.70	
-encode/aac-fixture/48k-stereo/snr-noise	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, SNR of the noise third after FFmpeg's decoder	3.627785	4.024047	dB		FFmpeg n9.0.2 aac	2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.70	
-alpha/prores4444/fps-1t	ProRes 4444 + alpha, 1080p, 1 thread, frames through RGBA	89.4		fps			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.45	30fps
-alpha/prores4444/seek-1t	ProRes 4444 + alpha, 1080p, 1 thread, random frame_at seek	11.23		ms			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.45	
-alpha/prores4444/fps-8t	ProRes 4444 + alpha, 1080p, 8 threads, frames through RGBA	328.6		fps			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.73	30fps
-alpha/prores4444/seek-8t	ProRes 4444 + alpha, 1080p, 8 threads, random frame_at seek	3.42		ms			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.73	
-alpha/prores422hq/fps-1t	ProRes 422 HQ, 1080p, 1 thread, frames through RGBA	224.8		fps			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.39	30fps
-alpha/prores422hq/seek-1t	ProRes 422 HQ, 1080p, 1 thread, random frame_at seek	4.45		ms			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.39	
-alpha/prores422hq/fps-8t	ProRes 422 HQ, 1080p, 8 threads, frames through RGBA	779.3		fps			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.19	30fps
-alpha/prores422hq/seek-8t	ProRes 422 HQ, 1080p, 8 threads, random frame_at seek	1.56		ms			2026-10-27	f38150cd+d015dd	AMD Ryzen 9 9900X3D	4.19	
-alpha/vp9-alpha/fps-1t	VP9 + alpha stream, GOP 30, 1080p, 1 thread, frames through RGBA	138.0		fps			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.42	30fps
-alpha/vp9-alpha/seek-1t	VP9 + alpha stream, GOP 30, 1080p, 1 thread, random frame_at seek	71.54		ms			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.42	
-alpha/vp9-alpha/fps-8t	VP9 + alpha stream, GOP 30, 1080p, 8 threads, frames through RGBA	312.4		fps			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.54	30fps
-alpha/vp9-alpha/seek-8t	VP9 + alpha stream, GOP 30, 1080p, 8 threads, random frame_at seek	33.57		ms			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.54	
-alpha/vp9/fps-1t	VP9, GOP 60, two-pass, 1080p, 1 thread, frames through RGBA	296.6		fps			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.44	30fps
-alpha/vp9/seek-1t	VP9, GOP 60, two-pass, 1080p, 1 thread, random frame_at seek	69.00		ms			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.44	
-alpha/vp9/fps-8t	VP9, GOP 60, two-pass, 1080p, 8 threads, frames through RGBA	605.9		fps			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.64	30fps
-alpha/vp9/seek-8t	VP9, GOP 60, two-pass, 1080p, 8 threads, random frame_at seek	30.50		ms			2026-10-29	4a0b9949+fdb1e8	AMD Ryzen 9 9900X3D	1.64	
-decode/av1-720p10	AV1 Main, 10-bit, 720p	566.580	415.141	ms	1.36	dav1d 1.5.4	2026-11-02	479d4c88	AMD Ryzen 9 9900X3D	4.79	6.480000s
+decode/streams-h264/1	1080p H.264 High, 162 frames, 1 stream of one decoder thread each	112.3	152.3	fps	1.36	FFmpeg n9.0.2 h264	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.20	25fps
+decode/streams-h264/12	1080p H.264 High, 162 frames, 12 streams of one decoder thread each	955.5	1450.2	fps	1.52	FFmpeg n9.0.2 h264	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	5.45	25fps
+decode/streams-h264/16	1080p H.264 High, 162 frames, 16 streams of one decoder thread each	1058.3	1764.3	fps	1.67	FFmpeg n9.0.2 h264	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	10.28	25fps
+decode/streams-h265/1	1080p HEVC Main, 162 frames, 1 stream of one decoder thread each	112.0	143.2	fps	1.28	FFmpeg n9.0.2 hevc	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	8.00	25fps
+decode/streams-h265/12	1080p HEVC Main, 162 frames, 12 streams of one decoder thread each	930.6	1282.2	fps	1.38	FFmpeg n9.0.2 hevc	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	9.08	25fps
+decode/streams-h265/16	1080p HEVC Main, 162 frames, 16 streams of one decoder thread each	969.0	1466.9	fps	1.51	FFmpeg n9.0.2 hevc	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	11.72	25fps
+encode/h264/speed	H.264, 1080p, 54 frames, one core, 4 slices (x264: baseline profile, one reference, a keyframe every 15), QP 27	31.4	31.6	fps	1.01	x264 0.165 (b35605a), medium with the same tools	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	8.22	25fps
+encode/h264/bd-rate	H.264, 1080p, 54 frames, one core, 4 slices (x264: baseline profile, one reference, a keyframe every 15), QP 22 to 37	3.94		% BD-rate		x264 0.165 (b35605a), medium with the same tools	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	8.22	
+encode/h264-16/speed	H.264, 1080p, 54 frames, 16 slices on 16 workers, QP 27	175.8	227.4	fps	1.29	x264 0.165 (b35605a), medium with the same tools	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	7.64	25fps
+encode/h265/speed	H.265, 1080p, 54 frames, one core (x265: P frames only, one reference, 64 to 8 CUs, no AMP or rectangular), QP 27	6.6	8.1	fps	1.23	x265 4.2, medium with the same tools	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.32	25fps
+encode/h265/bd-rate	H.265, 1080p, 54 frames, one core (x265: P frames only, one reference, 64 to 8 CUs, no AMP or rectangular), QP 22 to 37	2.71		% BD-rate		x265 4.2, medium with the same tools	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.32	
+encode/vp9/speed	VP9, 1080p, 54 frames, one core, four tile columns (libvpx: good, cpu-used 4, no lag or alt-ref), q 100 against cq-level 25	7.280	6.9	fps	0.95	libvpx 1.17.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.16	25fps
+encode/vp9/bd-rate	VP9, 1080p, 54 frames, one core, four tile columns (libvpx: good, cpu-used 4, no lag or alt-ref), q 60 to 180 against cq-level 15 to 45	3.62		% BD-rate		libvpx 1.17.0	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.16	
+encode/vp9-workers/q100-1w	VP9, the 1080p synthetic animation, q 100 colour, 16 frames, 1 worker	40.097		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.16	30fps
+encode/vp9-workers/q100-4w	VP9, the 1080p synthetic animation, q 100 colour, 16 frames, 4 workers	108.768		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.22	30fps
+encode/vp9-workers/lossless-alpha-1w	VP9, the 1080p synthetic animation, lossless colour and alpha, 8 frames, 1 worker	73.161		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.22	30fps
+encode/vp9-workers/lossless-alpha-4w	VP9, the 1080p synthetic animation, lossless colour and alpha, 8 frames, 4 workers	195.654		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.22	30fps
+encode/aac/speed	AAC-LC, 48 kHz stereo, 192 kb/s, 320 s, one stream	746.781	3806.106	ms	0.20	FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	320.6350s
+encode/aac/snr	AAC-LC, 48 kHz stereo, 192 kb/s, 320 s, SNR after FFmpeg's decoder	44.778474	36.663649	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	
+encode/aac-fixture/44k-mono/speed	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, one stream	13.004	69.070	ms	0.19	FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	12s
+encode/aac-fixture/44k-mono/speed-16	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, 16 independent streams	20.220	104.422	ms	0.19	FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	192s
+encode/aac-fixture/44k-mono/snr-tone_chirp	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, SNR of the tone and chirp third after FFmpeg's decoder	45.563841	23.279543	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	
+encode/aac-fixture/44k-mono/snr-transient	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, SNR of the transient third after FFmpeg's decoder	22.550434	17.920670	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	
+encode/aac-fixture/44k-mono/snr-noise	AAC-LC, the 12 s fixture, 44.1 kHz mono, 64 kb/s, SNR of the noise third after FFmpeg's decoder	4.095092	4.452755	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.95	
+encode/aac-fixture/48k-stereo/speed	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, one stream	26.420	195.161	ms	0.14	FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.87	12s
+encode/aac-fixture/48k-stereo/speed-16	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, 16 independent streams	39.169	290.271	ms	0.13	FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.87	192s
+encode/aac-fixture/48k-stereo/snr-tone_chirp	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, SNR of the tone and chirp third after FFmpeg's decoder	23.723958	20.524405	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.87	
+encode/aac-fixture/48k-stereo/snr-transient	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, SNR of the transient third after FFmpeg's decoder	24.061914	18.503379	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.87	
+encode/aac-fixture/48k-stereo/snr-noise	AAC-LC, the 12 s fixture, 48 kHz stereo, 128 kb/s, SNR of the noise third after FFmpeg's decoder	3.627785	4.024047	dB		FFmpeg n9.0.2 aac	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.87	
+alpha/prores4444/fps-1t	ProRes 4444 + alpha, 1080p, 1 thread, frames through RGBA	90.3		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.89	30fps
+alpha/prores4444/seek-1t	ProRes 4444 + alpha, 1080p, 1 thread, random frame_at seek	11.12		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.89	
+alpha/prores4444/fps-8t	ProRes 4444 + alpha, 1080p, 8 threads, frames through RGBA	330.4		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.82	30fps
+alpha/prores4444/seek-8t	ProRes 4444 + alpha, 1080p, 8 threads, random frame_at seek	3.51		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.82	
+alpha/prores422hq/fps-1t	ProRes 422 HQ, 1080p, 1 thread, frames through RGBA	229.9		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.76	30fps
+alpha/prores422hq/seek-1t	ProRes 422 HQ, 1080p, 1 thread, random frame_at seek	4.36		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.76	
+alpha/prores422hq/fps-8t	ProRes 422 HQ, 1080p, 8 threads, frames through RGBA	703.8		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.78	30fps
+alpha/prores422hq/seek-8t	ProRes 422 HQ, 1080p, 8 threads, random frame_at seek	2.31		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.78	
+alpha/vp9-alpha/fps-1t	VP9 + alpha stream, GOP 30, 1080p, 1 thread, frames through RGBA	156.3		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.68	30fps
+alpha/vp9-alpha/seek-1t	VP9 + alpha stream, GOP 30, 1080p, 1 thread, random frame_at seek	74.16		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.68	
+alpha/vp9-alpha/fps-8t	VP9 + alpha stream, GOP 30, 1080p, 8 threads, frames through RGBA	379.3		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.08	30fps
+alpha/vp9-alpha/seek-8t	VP9 + alpha stream, GOP 30, 1080p, 8 threads, random frame_at seek	33.92		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.08	
+alpha/vp9/fps-1t	VP9, GOP 60, two-pass, 1080p, 1 thread, frames through RGBA	286.3		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.01	30fps
+alpha/vp9/seek-1t	VP9, GOP 60, two-pass, 1080p, 1 thread, random frame_at seek	73.89		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.01	
+alpha/vp9/fps-8t	VP9, GOP 60, two-pass, 1080p, 8 threads, frames through RGBA	681.2		fps			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.00	30fps
+alpha/vp9/seek-8t	VP9, GOP 60, two-pass, 1080p, 8 threads, random frame_at seek	26.97		ms			2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	3.00	
+decode/av1-720p10	AV1 Main, 10-bit, 720p	577.443	419.996	ms	1.37	dav1d 1.5.4	2026-12-02	4e65ad42	AMD Ryzen 9 9900X3D	2.48	6.480000s
