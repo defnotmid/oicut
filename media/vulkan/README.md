@@ -26,18 +26,30 @@ the driver; decoding through this package does not run the native pixel decoder.
 | HEVC decode | Main 8-bit / Main10 8 or 10-bit, progressive 4:2:0, admitted native syntax |
 | AV1 decode | Main 8 or 10-bit 4:2:0; syntax from `av1`; see [its scope](../../video/av1/README.md) |
 
-Decoding keeps `DECODE_DEPTH` (3; `-define:OICUT_DECODE_DEPTH=n`) pictures
-in flight, each with its own output image, bitstream and readback buffers.
-`decode_picture` returns the picture submitted two calls earlier, and
-`finish_decoder` returns the rest. The frontends keep a queue of what each
-submission becomes, so display order is unchanged.
+Decoding takes the stream and gives the pictures in two calls, as
+FFmpeg's send and receive do. `decode_h264_nal`, `decode_h265_nal` and
+`decode_av1_temporal_unit` parse and submit; `receive_h264_frame`,
+`receive_h265_frame` and `receive_av1_frame` write the next picture in
+display order into the caller's `into: ^[dynamic]u8`, resized to the frame
+(it keeps the largest frame's capacity), until one says none is due. After
+the last packet, `flush_*_decoder` makes every waiting picture due. Nothing
+the decoder holds is handed out: the picture is a copy in the caller's
+memory, described by `Decoder_Frame` (sizes, crop, POC, and each plane's
+offset and stride). It is tight yuv420p at 8 bits and yuv420p10le
+(LSB-aligned u16) above, `media.Video_Frame`'s shape.
 
-Every frontend delivers `Decoder_Frame` (`H264_Frame`, `H265_Frame` and
-`AV1_Frame` are aliases of it). Its host planes have `media.Video_Frame`'s
-shape: bytes at 8 bits, LSB-aligned u16 above, strides in bytes, starting at
-the crop origin. At 8 bits the luma plane is the readback buffer itself and
-only the interleaved chroma is split; P010 is shifted down in one pass.
-`append_frame_samples` writes a frame tightly (yuv420p/yuv420p10le).
+The decoder pipelines `DECODE_DEPTH` (3; `-define:OICUT_DECODE_DEPTH=n`)
+pictures, each slot with its own output image, bitstream and readback
+buffers; `decode_picture` returns a submission number, and `read_picture`
+or `release_picture` frees its slot, in any order. A picture due for display
+is written straight from its readback buffer into the caller's memory, the
+NV12 chroma split and P010 shifted down on the way, once `DECODE_DEPTH`-1
+later pictures follow it or the stream is flushed: until then `receive_*`
+says none is due, so decoding and readback stay as deep as before. One still waiting for its
+turn when its slot is needed, or when a new sequence needs a new session, is
+read back into the frontend's own host buffers, which are reused and keep
+the largest frame's capacity (`output.odin`). The frontends decide display
+order and which pictures they still await, so display order is unchanged.
 
 Decode time per frame through `video.Reader`, one picture in flight against
 three (`-define:OICUT_DECODE_DEPTH`), and against FFmpeg's Vulkan Video with
@@ -55,24 +67,22 @@ Encoding supports GOP lengths 1 through 32768, with one preceding reference.
 GOP 1 is all-intra; larger GOPs insert IDRs at picture 0, GOP, 2×GOP, and so on.
 Each IDR packet carries driver-generated parameter sets. Input is host planar
 data. Byte and 16-bit input bounds, sample depth, device limits and feedback
-ranges are checked. `encode_frame` and `encode_frame16` return owned packets;
-delete each packet after use. `encode_frame_borrowed` and
-`encode_frame16_borrowed` publish into retained encoder storage, valid until the next encode call or
-destruction. Consume borrowed packets before encoding again and do not delete
-them. Owned and borrowed entrypoints share validation, GPU submissions, history
-and packet packaging. The common Vulkan media adapter uses borrowed publication
-only during its callback. Capacity grows only when a packet exceeds the retained
-capacity; the contiguous parameter-set/body copy is still required.
+ranges are checked. `encode_frame` and `encode_frame16` append each packet
+(parameter sets, then the body) to the caller's `out: ^[dynamic]u8`, growing it
+geometrically; the caller tells packets apart by the length of `out` before and
+after, and an error leaves `out` as it was. Nothing the encoder holds is handed
+out. The common Vulkan media adapter keeps one buffer, cleared per packet, so it
+stops allocating once warm.
 An invalid input leaves the encoder usable; a failed submission poisons it and
 requires a new session.
 
 `Config.frames_in_flight` (up to `MAX_FRAMES_IN_FLIGHT`) pipelines encoding.
-Zero or one keeps each call synchronous: it returns its own packet. With N,
+Zero or one keeps each call synchronous: it appends its own packet. With N,
 each picture gets its own input image, staging buffer, bitstream buffer, query
 and command buffers; uploads and encodes chain through two timeline semaphores
-with no host wait, and a call returns the oldest packet once N pictures are
-queued (nil before that). After the last picture, call `flush_encoder` or
-`flush_encoder_borrowed` until it returns nil. Host planes are copied before
+with no host wait, and a call appends the oldest packet once N pictures are
+queued (nothing before that). After the last picture, call `flush_encoder`
+until `out` stops growing. Host planes are copied before
 the call returns, so the input borrow still ends with the call. The bitstream is identical at every depth.
 The common Vulkan media adapter uses three pictures in flight and flushes them
 in `drain` (`-define:OICUT_ENCODE_DEPTH` sets the depth). When it came in, 900 1080p I420 frames through `video.Writer` on an RX 9070 XT
@@ -176,7 +186,8 @@ driver-specific correctness gates, not portable throughput measurements.
 
 ## Remaining integration
 
-Decoded pictures always come back to the host, and encoders take host planes.
+Decoded pictures always come back to the host, into the caller's memory, and
+encoders take host planes and append packets to the caller's buffer.
 Persistent decoder checkpoints, resumable packet fragments, rate control and
 B-picture encoding remain outside this backend. Native codec APIs remain the
 first-class route for their broader supported profiles and options.

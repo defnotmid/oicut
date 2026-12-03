@@ -82,33 +82,31 @@ hardware_encode :: proc(t: ^testing.T) {
 				}
 				for &sample in u do sample = u8(100 + frame % 8 * 8)
 				for &sample in v do sample = u8(150 - frame % 8 * 8)
-				packet: []u8
+				before := len(stream^)
 				encode_error: Error
 				if depth == 8 {
-					packet, encode_error = encode_frame(&e, {y, w}, {u, w / 2}, {v, w / 2})
+					encode_error = encode_frame(&e, {y, w}, {u, w / 2}, {v, w / 2}, stream)
 				} else {
 					for &sample, i in y16 do sample = u16(y[i]) << 2
 					for &sample, i in chroma_u16 do sample = u16(u[i]) << 2
 					for &sample, i in chroma_v16 do sample = u16(v[i]) << 2
-					packet, encode_error = encode_frame16(
+					encode_error = encode_frame16(
 						&e,
 						{y16, w},
 						{chroma_u16, w / 2},
 						{chroma_v16, w / 2},
+						stream,
 					)
 				}
 				testing.expect_value(t, encode_error, Error.None)
 				if encode_error != .None do return
-				testing.expect_value(t, len(packet) > 0, frame >= in_flight - 1)
-				append(stream, ..packet)
-				delete(packet)
+				testing.expect_value(t, len(stream^) > before, frame >= in_flight - 1)
 			}
 			for {
-				packet, flush_error := flush_encoder(&e)
+				before := len(stream^)
+				flush_error := flush_encoder(&e, stream)
 				testing.expect_value(t, flush_error, Error.None)
-				if packet == nil || flush_error != .None do break
-				append(stream, ..packet)
-				delete(packet)
+				if len(stream^) == before || flush_error != .None do break
 			}
 			testing.expect_value(t, e.returned, frames)
 		}

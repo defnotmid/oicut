@@ -16,12 +16,18 @@ Sink :: struct {
 	bytes:  [dynamic]u8,
 }
 
-receive :: proc(frame: vulkan.AV1_Frame, user: rawptr) {
-	s := (^Sink)(user)
-	clear(&s.bytes)
-	vulkan.append_frame_samples(&s.bytes, frame)
-	os.write(s.out, s.bytes[:])
-	s.frames += 1
+// Writes every frame due, each a tight yuv420p (or yuv420p10le) picture.
+take :: proc(d: ^vulkan.AV1_Decoder, s: ^Sink) {
+	for {
+		_, ready, err := vulkan.receive_av1_frame(d, &s.bytes)
+		if err != .None {
+			fmt.eprintln("receive:", err)
+			os.exit(1)
+		}
+		if !ready do return
+		os.write(s.out, s.bytes[:])
+		s.frames += 1
+	}
 }
 
 main :: proc() {
@@ -57,13 +63,19 @@ main :: proc() {
 			if o.type == .Temporal_Delimiter && end > at do break
 			end = next
 		}
-		if err := vulkan.decode_av1_temporal_unit(&d, data[at:end], receive, &sink); err != .None {
+		if err := vulkan.decode_av1_temporal_unit(&d, data[at:end]); err != .None {
 			fmt.eprintln("unit", unit, ":", err)
 			os.exit(1)
 		}
+		take(&d, &sink)
 		unit += 1
 		at = end
 	}
-	vulkan.flush_av1_decoder(&d, receive, &sink)
+	if err := vulkan.flush_av1_decoder(&d); err != .None {
+		fmt.eprintln("flush:", err)
+		os.exit(1)
+	}
+	take(&d, &sink)
+	delete(sink.bytes)
 	fmt.eprintfln("%d frames, %d units, %.2f ms", sink.frames, unit, time.duration_milliseconds(time.since(start)))
 }

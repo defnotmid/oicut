@@ -9,8 +9,6 @@ AV1_Decoder_Config :: struct {
 	max_packet_bytes: int, // zero admits up to 128 MiB per temporal unit
 	skip_film_grain:  bool, // output without the stream's film grain (also when the device cannot apply it)
 }
-AV1_Receiver :: proc(frame: AV1_Frame, user: rawptr)
-
 // The eight reference frames and the frame being decoded each need a slot.
 AV1_SLOTS :: av1.NUM_REF_FRAMES + 1
 
@@ -18,20 +16,10 @@ AV1_SLOTS :: av1.NUM_REF_FRAMES + 1
 AV1_Slot :: struct {
 	info:          vk.VideoDecodeAV1ReferenceInfo,
 	width, height: int,
-	// A hidden frame's output, kept for show_existing_frame: the DPB image
-	// holds it without film grain and cannot be read back.
-	shown:         [3][dynamic]u8,
-	shown_frame:   AV1_Frame, // its description, planes into `shown`
-	has_shown:     bool,
-}
-
-// What becomes of each submitted frame, in order, and the hidden frames
-// shown again between them.
-@(private)
-AV1_Pending :: struct {
-	show:   bool, // a decoded frame to show
-	keep:   i8, // DPB slot whose host copy the decoded frame becomes, or -1
-	replay: i8, // not a decoded frame: show this slot's copy (show_existing_frame), or -1
+	// The output id of the hidden, showable frame this slot holds, kept for
+	// show_existing_frame (the DPB image holds it without film grain and
+	// cannot be read back), or -1.
+	kept:          i64,
 }
 
 // The std structures a picture points to, alive for its decode call.
@@ -52,7 +40,9 @@ AV1_Std :: struct {
 
 // Syntax and reference state come from the av1 package. This frontend maps
 // the eight reference frames to DPB slots and hands each frame's header and
-// tiles to the hardware. Outputs borrow callback storage.
+// tiles to the hardware. decode_av1_temporal_unit takes the stream;
+// receive_av1_frame takes the shown frames, in order, into the caller's
+// buffer.
 AV1_Decoder :: struct {
 	config:              AV1_Decoder_Config,
 	backend:             Decoder,
@@ -65,7 +55,8 @@ AV1_Decoder :: struct {
 	offsets, sizes:      [dynamic]u32,
 	refs:                [av1.NUM_REF_FRAMES]i8, // DPB slot of each reference frame, -1 for none
 	slots:               [AV1_SLOTS]AV1_Slot,
-	in_flight:           [dynamic]AV1_Pending,
+	output:              Output_Queue, // frames by id: shown ones and kept hidden ones
+	next_id:             i64,
 	std:                 AV1_Std,
 	initialized, failed: bool,
 }
@@ -80,25 +71,26 @@ init_av1_decoder :: proc(d: ^AV1_Decoder, config: AV1_Decoder_Config) -> Error {
 		initialized = true,
 	}
 	for &r in d.refs do r = -1
+	for &s in d.slots do s.kept = -1
 	return .None
 }
 
 destroy_av1_decoder :: proc(d: ^AV1_Decoder) {
 	if d == nil do return
-	for &slot in d.slots do for plane in slot.shown do delete(plane)
 	delete(d.frames)
 	delete(d.tiles)
 	delete(d.offsets)
 	delete(d.sizes)
-	delete(d.in_flight)
+	output_destroy(&d.output)
 	destroy_decoder(&d.backend)
 	if d.initialized && d.config.shared_context != nil do release_context(d.config.shared_context)
 	d^ = {}
 }
 
 // Decodes one temporal unit (an MP4 sample, a Matroska block, or the OBUs
-// between temporal delimiters), passing its shown frames to `receiver`.
-decode_av1_temporal_unit :: proc(d: ^AV1_Decoder, data: []u8, receiver: AV1_Receiver, user: rawptr) -> (err: Error) {
+// between temporal delimiters). Its shown frames become due, in order: take
+// them with receive_av1_frame.
+decode_av1_temporal_unit :: proc(d: ^AV1_Decoder, data: []u8) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None && err != .Busy do d.failed = true
 	limit := d.config.max_packet_bytes
@@ -114,84 +106,79 @@ decode_av1_temporal_unit :: proc(d: ^AV1_Decoder, data: []u8, receiver: AV1_Rece
 	for &frame in d.frames {
 		h := &frame.header
 		if h.show_existing_frame {
-			av1_show_existing(d, h, receiver, user) or_return
+			av1_show_existing(d, h) or_return
 			continue
 		}
-		av1_ensure_backend(d, h, receiver, user) or_return
-		av1_decode_frame(d, data, &frame, receiver, user) or_return
+		av1_ensure_backend(d, h) or_return
+		av1_decode_frame(d, data, &frame) or_return
 	}
 	return .None
 }
 
-// Shows the frames still on the GPU. Frames come out in the order the
-// stream shows them.
-flush_av1_decoder :: proc(d: ^AV1_Decoder, receiver: AV1_Receiver, user: rawptr) -> (err: Error) {
+// Ends the stream: the frames still decoding come out without waiting for
+// later ones.
+flush_av1_decoder :: proc(d: ^AV1_Decoder) -> Error {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
-	defer if err != .None do d.failed = true
-	return av1_drain_backend(d, receiver, user)
+	output_flush(&d.output, &d.backend)
+	return .None
 }
 
-// Receives every frame still in flight.
+// Whether a frame will still be shown: due, or a hidden frame a slot keeps
+// for show_existing_frame.
 @(private)
-av1_drain_backend :: proc(d: ^AV1_Decoder, receiver: AV1_Receiver, user: rawptr) -> Error {
-	if !d.backend.initialized do return .None
-	for {
-		decoded, ready, err := finish_decoder(&d.backend)
-		if err != .None do return err
-		if !ready do return .None
-		av1_receive(d, decoded, receiver, user)
+av1_awaited :: proc(d: ^AV1_Decoder, id: i64) -> bool {
+	if output_due(&d.output, id) do return true
+	for s in d.slots do if s.kept == id do return true
+	return false
+}
+
+// Drops the frames that will never be shown.
+@(private)
+av1_prune :: proc(d: ^AV1_Decoder) {
+	for i := 0; i < len(d.output.pictures); {
+		if av1_awaited(d, d.output.pictures[i].id) {i += 1; continue}
+		output_drop(&d.output, &d.backend, i)
 	}
 }
 
-// A frame back from the hardware, the oldest submitted: kept for a later
-// show_existing_frame and/or shown, then any replays queued behind it.
-@(private)
-av1_receive :: proc(d: ^AV1_Decoder, decoded: Decoder_Frame, receiver: AV1_Receiver, user: rawptr) {
-	p := d.in_flight[0]
-	ordered_remove(&d.in_flight, 0)
-	if p.keep >= 0 {
-		s := &d.slots[p.keep]
-		s.shown_frame = decoded
-		for plane, i in decoded.planes {
-			resize(&s.shown[i], len(plane))
-			copy(s.shown[i][:], plane)
-			s.shown_frame.planes[i] = s.shown[i][:]
-		}
-	}
-	if p.show && receiver != nil do receiver(decoded, user)
-	for len(d.in_flight) > 0 && d.in_flight[0].replay >= 0 {
-		av1_replay(d, int(d.in_flight[0].replay), receiver, user)
-		ordered_remove(&d.in_flight, 0)
-	}
+// Writes the next shown frame into the caller's `into`, resized to the
+// frame; `ready` is false when none is due yet. Call it after each
+// decode_av1_temporal_unit until it is. A kept hidden frame stays, read back
+// to the host, for another show_existing_frame.
+receive_av1_frame :: proc(d: ^AV1_Decoder, into: ^[dynamic]u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+	if d == nil || !d.initialized || d.failed do return {}, false, .Invalid_Argument
+	defer if err != .None && err != .Out_Of_Memory && err != .Invalid_Argument do d.failed = true
+	q := &d.output
+	for len(q.display) > 0 && output_find(q, q.display[0]) < 0 do ordered_remove(&q.display, 0)
+	if len(q.display) == 0 do return {}, false, .None
+	keep := false
+	for s in d.slots do keep ||= s.kept == q.display[0]
+	return output_receive(q, &d.backend, into, keep)
 }
 
 @(private)
-av1_replay :: proc(d: ^AV1_Decoder, slot: int, receiver: AV1_Receiver, user: rawptr) {
-	if receiver != nil do receiver(d.slots[slot].shown_frame, user)
-}
-
-@(private)
-av1_show_existing :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header, receiver: AV1_Receiver, user: rawptr) -> Error {
+av1_show_existing :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header) -> Error {
 	slot := d.refs[h.frame_to_show_map_idx]
 	if slot < 0 do return .Invalid_Argument
 	s := &d.slots[slot]
-	if !s.has_shown do return .Unsupported // a frame shown twice, which encoders do not do
-	if h.frame_type == .Key do for &r in d.refs do r = slot
-	// Shown after the frames still in flight, from the copy the hidden
-	// frame leaves when it comes back.
-	if len(d.in_flight) > 0 {
-		append(&d.in_flight, AV1_Pending{keep = -1, replay = slot})
-	} else {
-		av1_replay(d, int(slot), receiver, user)
+	if s.kept < 0 do return .Unsupported // a frame shown twice, which encoders do not do
+	// Due after the frames decoded before it, from the samples kept when the
+	// hidden frame was decoded.
+	append(&d.output.display, s.kept)
+	if h.frame_type == .Key {
+		// Every reference becomes this frame: the other slots' kept frames
+		// can no longer be shown.
+		for &r in d.refs do r = slot
+		for &other, i in d.slots do if i != int(slot) do other.kept = -1
+		av1_prune(d)
 	}
 	return .None
 }
-
 
 // The session follows the sequence header: its largest frame and depth, and
 // new parameters whenever the header changes.
 @(private)
-av1_ensure_backend :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header, receiver: AV1_Receiver, user: rawptr) -> Error {
+av1_ensure_backend :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header) -> Error {
 	s := &d.parser.sequence
 	c := &s.color
 	if c.mono_chrome || c.subsampling_x != 1 || c.subsampling_y != 1 || s.seq_profile != 0 do return .Unsupported // Main 4:2:0 only
@@ -204,10 +191,14 @@ av1_ensure_backend :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header, receiver: AV1_
 	if b.initialized && (b.config.width != w || b.config.height != ht || b.config.bit_depth != int(c.bit_depth) || d.film_grain != grain) {
 		// A new session: only at a key frame, which invalidates every reference.
 		if h.frame_type != .Key || !h.show_frame do return .Unsupported
-		if err := av1_drain_backend(d, receiver, user); err != .None do return err
+		// The kept hidden frames go with the references, unread; frames still
+		// due outlive the session in host buffers.
+		for &r in d.refs do r = -1
+		for &s in d.slots do s.kept = -1
+		av1_prune(d)
+		if err := output_end_session(&d.output, b); err != .None do return err
 		destroy_decoder(b)
 		d.has_parameters = false
-		for &r in d.refs do r = -1
 	}
 	if !b.initialized {
 		limit := d.config.max_packet_bytes
@@ -473,7 +464,7 @@ av1_log2 :: proc(n: int) -> int {
 }
 
 @(private)
-av1_decode_frame :: proc(d: ^AV1_Decoder, data: []u8, frame: ^av1.Frame, receiver: AV1_Receiver, user: rawptr) -> Error {
+av1_decode_frame :: proc(d: ^AV1_Decoder, data: []u8, frame: ^av1.Frame) -> Error {
 	h := &frame.header
 	if len(frame.tiles) == 0 do return .Invalid_Argument
 	// The frame's bytes: its header OBU through its last tile.
@@ -494,6 +485,8 @@ av1_decode_frame :: proc(d: ^AV1_Decoder, data: []u8, frame: ^av1.Frame, receive
 		if !used {setup = slot; break}
 	}
 	if setup < 0 do return .Unsupported
+	// No reference reaches the slot any more, so neither does its kept frame.
+	d.slots[setup].kept = -1
 	reset := h.frame_type == .Key && h.show_frame
 	picture := Decode_Picture {
 		av1               = av1_map_picture(&d.std, h, d.backend.config.film_grain),
@@ -542,14 +535,37 @@ av1_decode_frame :: proc(d: ^AV1_Decoder, data: []u8, frame: ^av1.Frame, receive
 		OrderHint        = h.order_hint,
 		SavedOrderHints  = h.order_hints,
 	}
-	decoded, ready, err := decode_picture(&d.backend, packet, picture)
+	if err := output_make_room(&d.output, &d.backend); err != .None do return err
+	number, err := decode_picture(&d.backend, packet, picture)
 	if err != .None do return err
 	s := &d.slots[setup]
 	s.info, s.width, s.height = picture.av1_setup, h.upscaled_width, h.frame_height
-	s.has_shown = !h.show_frame && h.showable_frame
-	append(&d.in_flight, AV1_Pending{show = h.show_frame, keep = s.has_shown ? i8(setup) : -1, replay = -1})
-	if ready do av1_receive(d, decoded, receiver, user)
-	if reset do for &r in d.refs do r = -1
+	kept := !h.show_frame && h.showable_frame
+	if h.show_frame || kept {
+		id := d.next_id
+		d.next_id += 1
+		output_add(
+			&d.output,
+			id,
+			number,
+			{
+				width = h.upscaled_width,
+				height = h.frame_height,
+				bit_depth = d.backend.config.bit_depth,
+				coded_width = h.upscaled_width,
+				coded_height = h.frame_height,
+			},
+		)
+		if h.show_frame do append(&d.output.display, id)
+		if kept do s.kept = id
+	} else {
+		release_picture(&d.backend, number)
+	}
+	if reset {
+		for &r in d.refs do r = -1
+		for &other, i in d.slots do if i != setup do other.kept = -1
+	}
 	for i in 0 ..< av1.NUM_REF_FRAMES do if h.refresh_frame_flags >> uint(i) & 1 != 0 do d.refs[i] = i8(setup)
+	av1_prune(d)
 	return .None
 }

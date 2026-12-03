@@ -6,14 +6,19 @@ package media_vulkan
 
 when #config(OICUT_GPU_HEVC_TEST, false) {
 	HEVC_Test_Output :: struct {
-		bytes:  [dynamic]u8,
-		frames: int,
+		bytes, frame: [dynamic]u8,
+		frames:       int,
 	}
 
-	hevc_test_receive :: proc(frame: H265_Frame, user: rawptr) {
-		out := cast(^HEVC_Test_Output)user
-		append_frame_samples(&out.bytes, frame)
-		out.frames += 1
+	// Appends every picture due, each tight yuv420p (u16le above 8 bits).
+	hevc_test_take :: proc(t: ^testing.T, d: ^H265_Decoder, out: ^HEVC_Test_Output) {
+		for {
+			_, ready, err := receive_h265_frame(d, &out.frame)
+			testing.expect_value(t, err, Error.None)
+			if !ready || err != .None do return
+			append(&out.bytes, ..out.frame[:])
+			out.frames += 1
+		}
 	}
 
 	// An Annex-B stream against its full planar output in display order
@@ -39,14 +44,17 @@ when #config(OICUT_GPU_HEVC_TEST, false) {
 		defer destroy_h265_decoder(&d)
 		out: HEVC_Test_Output
 		defer delete(out.bytes)
+		defer delete(out.frame)
 		nals := avc.find_nal_units(data)
 		defer delete(nals)
 		for nal in nals {
-			err := decode_h265_nal(&d, data[nal.offset:][:nal.length], hevc_test_receive, &out)
+			err := decode_h265_nal(&d, data[nal.offset:][:nal.length])
 			testing.expect_value(t, err, Error.None)
 			if err != .None do return
+			hevc_test_take(t, &d, &out)
 		}
-		testing.expect_value(t, flush_h265_decoder(&d, hevc_test_receive, &out), Error.None)
+		testing.expect_value(t, flush_h265_decoder(&d), Error.None)
+		hevc_test_take(t, &d, &out)
 		testing.expect(t, out.frames > 0)
 		testing.expect_value(t, len(out.bytes), len(ref))
 		if len(out.bytes) != len(ref) do return

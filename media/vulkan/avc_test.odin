@@ -95,14 +95,14 @@ h264_frontend_input_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, init_h264_decoder(&d, {device_index = -1}), Error.None)
 	testing.expect_value(t, init_h264_decoder(&d, {}), Error.Invalid_Argument)
 	testing.expect(t, d.syntax.macroblocks == nil && d.syntax.pics[0].buf.y == nil)
-	testing.expect_value(t, flush_h264_decoder(&d, nil, nil), Error.None)
-	testing.expect_value(t, flush_h264_decoder(&d, nil, nil), Error.None)
+	testing.expect_value(t, flush_h264_decoder(&d), Error.None)
+	testing.expect_value(t, flush_h264_decoder(&d), Error.None)
 	sei := [2]u8{0x06, 0x80}
-	testing.expect_value(t, decode_h264_nal(&d, sei[:], nil, nil), Error.None)
+	testing.expect_value(t, decode_h264_nal(&d, sei[:]), Error.None)
 	bad := [1]u8{0x80}
-	testing.expect_value(t, decode_h264_nal(&d, bad[:], nil, nil), Error.Invalid_Argument)
+	testing.expect_value(t, decode_h264_nal(&d, bad[:]), Error.Invalid_Argument)
 	testing.expect(t, d.failed)
-	testing.expect_value(t, decode_h264_nal(&d, sei[:], nil, nil), Error.Invalid_Argument)
+	testing.expect_value(t, decode_h264_nal(&d, sei[:]), Error.Invalid_Argument)
 	destroy_h264_decoder(&d)
 	destroy_h264_decoder(&d)
 	testing.expect(t, d.syntax.rbsp_buffer == nil && !d.initialized)
@@ -156,7 +156,7 @@ h264_missing_reference_refusal :: proc(t: ^testing.T) {
 	avc.write_bits(&w, 0, 1) // sliding window marking
 	avc.write_signed_exp_golomb(&w, 0) // QP delta
 	avc.flush_bits_rbsp(&w)
-	testing.expect_value(t, decode_h264_nal(&d, data[:], nil, nil), Error.Unsupported)
+	testing.expect_value(t, decode_h264_nal(&d, data[:]), Error.Unsupported)
 	testing.expect(
 		t,
 		d.failed && !d.backend.initialized && d.syntax.ref_list[0][0] == &d.syntax.pics[0],
@@ -187,13 +187,18 @@ h264_declared_format_admission :: proc(t: ^testing.T) {
 
 when #config(OICUT_GPU_AVC_TEST, false) {
 	H264_Test_Output :: struct {
-		bytes:  [dynamic]u8,
-		frames: int,
+		bytes, frame: [dynamic]u8,
+		frames:       int,
 	}
-	h264_test_receive :: proc(frame: H264_Frame, user: rawptr) {
-		out := cast(^H264_Test_Output)user
-		append_frame_samples(&out.bytes, frame)
-		out.frames += 1
+	// Appends every picture due, each tight yuv420p.
+	h264_test_take :: proc(t: ^testing.T, d: ^H264_Decoder, out: ^H264_Test_Output) {
+		for {
+			_, ready, err := receive_h264_frame(d, &out.frame)
+			testing.expect_value(t, err, Error.None)
+			if !ready || err != .None do return
+			append(&out.bytes, ..out.frame[:])
+			out.frames += 1
+		}
 	}
 
 	// An explicitly requested hardware gate fails on missing hardware/fixtures.
@@ -217,21 +222,20 @@ when #config(OICUT_GPU_AVC_TEST, false) {
 		defer destroy_h264_decoder(&d)
 		out: H264_Test_Output
 		defer delete(out.bytes)
+		defer delete(out.frame)
 		nals := avc.find_nal_units(data)
 		defer delete(nals)
 		for nal in nals {
-			err := decode_h264_nal(
-				&d,
-				data[nal.offset:nal.offset + nal.length],
-				h264_test_receive,
-				&out,
-			)
+			err := decode_h264_nal(&d, data[nal.offset:nal.offset + nal.length])
 			testing.expect_value(t, err, Error.None)
 			if err != .None do return
+			h264_test_take(t, &d, &out)
 		}
-		testing.expect_value(t, flush_h264_decoder(&d, h264_test_receive, &out), Error.None)
+		testing.expect_value(t, flush_h264_decoder(&d), Error.None)
+		h264_test_take(t, &d, &out)
 		frames := out.frames
-		testing.expect_value(t, flush_h264_decoder(&d, h264_test_receive, &out), Error.None)
+		testing.expect_value(t, flush_h264_decoder(&d), Error.None)
+		h264_test_take(t, &d, &out)
 		testing.expect(t, out.frames == frames && frames > 0)
 		testing.expect_value(t, len(out.bytes), len(ref))
 		if len(out.bytes) != len(ref) do return

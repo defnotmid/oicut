@@ -2,7 +2,6 @@ package media_vulkan
 
 import avc "../../video/h264"
 import avcd "../../video/h264/decoder"
-import "core:slice"
 import vk "vendor:vulkan"
 
 H264_Decoder_Config :: struct {
@@ -13,25 +12,10 @@ H264_Decoder_Config :: struct {
 	max_packet_bytes:         int, // zero admits up to 128 MiB per coded picture
 	no_reordering:            bool, // the caller asserts the stream has no reordered pictures
 }
-H264_Receiver :: proc(frame: H264_Frame, user: rawptr)
-
-// A picture from submission to display: its frame (planes owned once held).
-@(private)
-H264_Queued_Frame :: struct {
-	frame:  H264_Frame,
-	planes: [3][]u8,
-	pic_id: i32,
-}
-// A picture the native decoder has put in display order.
-@(private)
-H264_Display :: struct {
-	pic_id: i32,
-	poc:    i32,
-}
-
 // Parsing, POC, MMCO, reference lists and display order use the native AVC
 // owners. Only picture assembly and the association with Vulkan slots live here.
-// The receiver borrows each output until it returns; do not move an active decoder.
+// decode_h264_nal takes the stream; receive_h264_frame takes the pictures, in
+// display order, into the caller's buffer.
 H264_Decoder :: struct {
 	config:                                       H264_Decoder_Config,
 	backend:                                      Decoder,
@@ -43,10 +27,7 @@ H264_Decoder :: struct {
 	slice_offsets:                                [dynamic]u32,
 	gpu_slots:                                    [avcd.MAX_PICTURES]int,
 	gpu_pic_ids:                                  [avcd.MAX_PICTURES]i32,
-	// Submitted pictures (in order) until the hardware returns them, then
-	// held until their turn in display order.
-	in_flight, held:                              [dynamic]H264_Queued_Frame,
-	display:                                      [dynamic]H264_Display,
+	output:                                       Output_Queue, // pictures by pic_id
 	seen_picture, all_intra, initialized, failed: bool,
 }
 
@@ -67,18 +48,9 @@ init_h264_decoder :: proc(d: ^H264_Decoder, config: H264_Decoder_Config) -> Erro
 	return .None
 }
 
-@(private)
-h264_free_queued :: proc(q: ^H264_Queued_Frame) {
-	for plane in q.planes do delete(plane)
-	q^ = {}
-}
-
 destroy_h264_decoder :: proc(d: ^H264_Decoder) {
 	if d == nil do return
-	for &q in d.held do h264_free_queued(&q)
-	delete(d.held)
-	delete(d.in_flight)
-	delete(d.display)
+	output_destroy(&d.output)
 	delete(d.packet)
 	delete(d.slice_offsets)
 	avcd.destroy_decoder(&d.syntax)
@@ -93,79 +65,45 @@ h264_picture_index :: proc(d: ^H264_Decoder, pic: ^avcd.Picture) -> int {
 	return -1
 }
 
-// Takes the pictures the native decoder has released for output, in order.
+// Takes the pictures the native decoder has released for output, in order,
+// each with its display POC.
 @(private)
 h264_take_display :: proc(d: ^H264_Decoder) {
 	for {
 		pic := avcd.next_output_frame(&d.syntax)
 		if pic == nil do return
-		append(&d.display, H264_Display{pic.pic_id, pic.poc})
+		i := output_find(&d.output, i64(pic.pic_id))
+		if i < 0 do continue // never decoded
+		d.output.pictures[i].frame.poc = int(pic.poc)
+		append(&d.output.display, i64(pic.pic_id))
 	}
 }
 
-// Whether a picture will still be shown: queued for display, or held by
-// the native decoder for output (an IDR can discard pictures unshown).
+// Whether a picture will still be shown: due for display, or held by the
+// native decoder for output (an IDR can discard pictures unshown).
 @(private)
-h264_awaited :: proc(d: ^H264_Decoder, pic_id: i32) -> bool {
-	for e in d.display do if e.pic_id == pic_id do return true
-	for &pic in d.syntax.pics do if pic.in_use && pic.pic_id == pic_id && pic.needed_for_output do return true
+h264_awaited :: proc(d: ^H264_Decoder, pic_id: i64) -> bool {
+	if output_due(&d.output, pic_id) do return true
+	for &pic in d.syntax.pics do if pic.in_use && i64(pic.pic_id) == pic_id && pic.needed_for_output do return true
 	return false
 }
 
-// A picture back from the hardware, the oldest submitted: shown at once
-// when it is next in display order, else copied and held.
+// Drops the pictures that will never be shown.
 @(private)
-h264_receive :: proc(d: ^H264_Decoder, decoded: Decoder_Frame, receiver: H264_Receiver, user: rawptr) {
-	h264_emit(d, receiver, user) // held pictures due before this one
-	q := d.in_flight[0]
-	ordered_remove(&d.in_flight, 0)
-	q.frame.storage_bits, q.frame.strides = decoded.storage_bits, decoded.strides
-	if len(d.display) > 0 && d.display[0].pic_id == q.pic_id {
-		crop_planes(&q.frame, decoded.planes)
-		q.frame.poc = int(d.display[0].poc)
-		ordered_remove(&d.display, 0)
-		if receiver != nil do receiver(q.frame, user)
-		return
-	}
-	if !h264_awaited(d, q.pic_id) do return
-	for plane, k in decoded.planes do q.planes[k] = slice.clone(plane)
-	crop_planes(&q.frame, q.planes)
-	append(&d.held, q)
-}
-
-// Shows held pictures while the next in display order is held.
-@(private)
-h264_emit :: proc(d: ^H264_Decoder, receiver: H264_Receiver, user: rawptr) {
-	outer: for len(d.display) > 0 {
-		for &q, i in d.held {
-			if q.pic_id != d.display[0].pic_id do continue
-			q.frame.poc = int(d.display[0].poc)
-			ordered_remove(&d.display, 0)
-			if receiver != nil do receiver(q.frame, user)
-			h264_free_queued(&q)
-			ordered_remove(&d.held, i)
-			continue outer
-		}
-		break
-	}
-	// Held pictures an IDR discarded.
-	for i := 0; i < len(d.held); {
-		if h264_awaited(d, d.held[i].pic_id) {i += 1; continue}
-		h264_free_queued(&d.held[i])
-		ordered_remove(&d.held, i)
+h264_prune :: proc(d: ^H264_Decoder) {
+	for i := 0; i < len(d.output.pictures); {
+		if h264_awaited(d, d.output.pictures[i].id) {i += 1; continue}
+		output_drop(&d.output, &d.backend, i)
 	}
 }
 
-// Receives every picture still in flight.
-@(private)
-h264_drain_backend :: proc(d: ^H264_Decoder, receiver: H264_Receiver, user: rawptr) -> Error {
-	if !d.backend.initialized do return .None
-	for {
-		decoded, ready, err := finish_decoder(&d.backend)
-		if err != .None do return err
-		if !ready do return .None
-		h264_receive(d, decoded, receiver, user)
-	}
+// Writes the next picture in display order into the caller's `into`,
+// resized to the frame; `ready` is false when none is due yet. Call it after
+// each decode_h264_nal and flush_h264_decoder until it is.
+receive_h264_frame :: proc(d: ^H264_Decoder, into: ^[dynamic]u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+	if d == nil || !d.initialized || d.failed do return {}, false, .Invalid_Argument
+	defer if err != .None && err != .Out_Of_Memory && err != .Invalid_Argument do d.failed = true
+	return output_receive(&d.output, &d.backend, into, false)
 }
 
 @(private)
@@ -174,8 +112,6 @@ h264_ensure_backend :: proc(
 	s: ^avc.Sequence_Parameter_Set,
 	p: ^avc.Picture_Parameter_Set,
 	reset: bool,
-	receiver: H264_Receiver = nil,
-	user: rawptr = nil,
 ) -> Error {
 	w, h := s.macroblock_columns * 16, s.macroblock_rows * 16
 	slots := d.syntax.dpb_size + 1
@@ -190,7 +126,8 @@ h264_ensure_backend :: proc(
 			   d.backend.config.profile_idc != int(s.profile) ||
 			   d.backend.config.dpb_slots != slots) {
 		if !reset do return .Unsupported
-		if err := h264_drain_backend(d, receiver, user); err != .None do return err
+		// Pictures still awaited outlive the session in host buffers.
+		if err := output_end_session(&d.output, &d.backend); err != .None do return err
 		destroy_decoder(&d.backend)
 		d.parameters_dirty = true
 	}
@@ -227,13 +164,13 @@ h264_ensure_backend :: proc(
 }
 
 @(private)
-h264_finish_picture :: proc(d: ^H264_Decoder, receiver: H264_Receiver, user: rawptr) -> Error {
+h264_finish_picture :: proc(d: ^H264_Decoder) -> Error {
 	state := &d.syntax
 	if state.curr == nil do return .None
 	s := &state.sequence_parameters[state.current_sequence_parameter_set_id]
 	p := &state.picture_parameters[state.current_picture_parameter_set_id]
 	header := &state.prev_slice
-	if err := h264_ensure_backend(d, s, p, header.is_idr, receiver, user); err != .None do return err
+	if err := h264_ensure_backend(d, s, p, header.is_idr); err != .None do return err
 	refs: [16]Decode_Reference
 	used: [17]bool
 	count := 0
@@ -284,15 +221,18 @@ h264_finish_picture :: proc(d: ^H264_Decoder, receiver: H264_Receiver, user: raw
 		PicOrderCnt = state.curr.field_order_counts,
 	}
 	if state.curr.is_long_ref do picture.h264_setup.flags += {.used_for_long_term_reference}
-	decoded, ready, err := decode_picture(&d.backend, d.packet[:], picture)
+	if err := output_make_room(&d.output, &d.backend); err != .None do return err
+	number, err := decode_picture(&d.backend, d.packet[:], picture)
 	if err != .None do return err
 	i := h264_picture_index(d, state.curr)
 	if i < 0 do return .Invalid_Argument
 	d.gpu_slots[i], d.gpu_pic_ids[i] = setup, state.curr.pic_id
 	coded_width, coded_height := d.backend.config.width, d.backend.config.height
-	append(&d.in_flight, H264_Queued_Frame {
-		pic_id = state.curr.pic_id,
-		frame = {
+	output_add(
+		&d.output,
+		i64(state.curr.pic_id),
+		number,
+		{
 			width = s.width,
 			height = s.height,
 			bit_depth = 8,
@@ -301,25 +241,19 @@ h264_finish_picture :: proc(d: ^H264_Decoder, receiver: H264_Receiver, user: raw
 			crop_x = int(s.crop_left) * 2,
 			crop_y = int(s.crop_top) * 2,
 		},
-	})
+	)
 	h264_take_display(d)
-	if ready do h264_receive(d, decoded, receiver, user)
 	state.curr = nil
 	state.have_prev_slice = false
 	clear(&d.packet)
 	clear(&d.slice_offsets)
-	h264_emit(d, receiver, user)
+	h264_prune(d)
 	return .None
 }
 
-decode_h264_nal :: proc(
-	d: ^H264_Decoder,
-	data: []u8,
-	receiver: H264_Receiver,
-	user: rawptr,
-) -> (
-	err: Error,
-) {
+// Takes one NAL unit (without start code). Pictures it completes become due
+// in display order: take them with receive_h264_frame.
+decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None && err != .Busy do d.failed = true
 	if len(data) < 1 || data[0] & 0x80 != 0 do return .Invalid_Argument
@@ -330,7 +264,7 @@ decode_h264_nal :: proc(
 	reader := avc.init_bit_reader(rbsp)
 	#partial switch nal_type {
 	case .Sequence_Parameter_Set, .Picture_Parameter_Set:
-		if err = h264_finish_picture(d, receiver, user); err != .None do return
+		if err = h264_finish_picture(d); err != .None do return
 		if nal_type == .Sequence_Parameter_Set {
 			value, ok := avcd.parse_sequence_parameter_set(&reader)
 			if !ok do return .Invalid_Argument
@@ -350,7 +284,7 @@ decode_h264_nal :: proc(
 		d.parameters_dirty = true
 		return .None
 	case .End_Of_Seq, .End_Of_Stream:
-		return flush_h264_decoder(d, receiver, user)
+		return flush_h264_decoder(d)
 	case .Slice_IDR, .Slice_Non_IDR:
 	case .Slice_DPA, .Slice_DPB, .Slice_DPC:
 		return .Unsupported
@@ -368,7 +302,7 @@ decode_h264_nal :: proc(
 	   header.slice_type == .SI {return .Unsupported}
 	if header.redundant_pic_cnt > 0 do return .None
 	if avcd.starts_new_picture(state, &header, s) {
-		if err = h264_finish_picture(d, receiver, user); err != .None do return
+		if err = h264_finish_picture(d); err != .None do return
 		if !d.seen_picture && !header.is_idr do return .Unsupported
 		d.seen_picture = true
 		avcd.release_unused_pictures(state)
@@ -393,19 +327,14 @@ decode_h264_nal :: proc(
 	return .None
 }
 
-flush_h264_decoder :: proc(
-	d: ^H264_Decoder,
-	receiver: H264_Receiver,
-	user: rawptr,
-) -> (
-	err: Error,
-) {
+// Ends the stream: every picture still waiting becomes due.
+flush_h264_decoder :: proc(d: ^H264_Decoder) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None && err != .Busy do d.failed = true
-	if err = h264_finish_picture(d, receiver, user); err != .None do return
+	if err = h264_finish_picture(d); err != .None do return
 	avcd.flush_output(&d.syntax)
 	h264_take_display(d)
-	if err = h264_drain_backend(d, receiver, user); err != .None do return
-	h264_emit(d, receiver, user)
+	h264_prune(d)
+	output_flush(&d.output, &d.backend)
 	return .None
 }

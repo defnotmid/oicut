@@ -93,6 +93,8 @@ State :: struct {
 	avc_decoder: H264_Decoder,
 	av1_decoder: AV1_Decoder,
 	input:       []u16,
+	packet:      [dynamic]u8, // the encoder appends each packet here, cleared per call
+	frame:       [dynamic]u8, // each decoded frame is written here in turn
 }
 
 @(private)
@@ -162,17 +164,18 @@ encode_video_vulkan :: proc(
 	receiver: media.Receiver,
 ) -> media.Error {
 	s := (^State)(session.state)
-	packet: []u8
+	clear(&s.packet)
 	err: Error
 	if frame.chroma_interleaved {
 		if frame.storage_bits != 8 do return .Unsupported
-		packet, err = encode_frame_borrowed(&s.encoder, {frame.planes[0].data, frame.planes[0].stride}, {frame.planes[1].data, frame.planes[1].stride})
+		err = encode_frame(&s.encoder, {frame.planes[0].data, frame.planes[0].stride}, {frame.planes[1].data, frame.planes[1].stride}, &s.packet)
 	} else if frame.storage_bits == 8 {
-		packet, err = encode_frame_borrowed(
+		err = encode_frame(
 			&s.encoder,
 			{frame.planes[0].data, frame.planes[0].stride},
 			{frame.planes[1].data, frame.planes[1].stride},
 			{frame.planes[2].data, frame.planes[2].stride},
+			&s.packet,
 		)
 	} else {
 		planes: [3]Plane16
@@ -198,11 +201,11 @@ encode_video_vulkan :: proc(
 				offset += w * h
 			}
 		}
-		packet, err = encode_frame16_borrowed(&s.encoder, planes[0], planes[1], planes[2])
+		err = encode_frame16(&s.encoder, planes[0], planes[1], planes[2], &s.packet)
 	}
 	if err == .Invalid_Argument do return .Invalid_Input
 	if err != .None do return map_error(err)
-	if packet != nil && receiver.packet != nil do receiver.packet({data = packet, framing = .Annex_B}, receiver.user)
+	if len(s.packet) > 0 && receiver.packet != nil do receiver.packet({data = s.packet[:], framing = .Annex_B}, receiver.user)
 	return .None
 }
 
@@ -211,45 +214,64 @@ drain_vulkan :: proc(session: ^media.Session, receiver: media.Receiver) -> media
 	state := (^State)(session.state)
 	if session.config.operation == .Encode {
 		for {
-			packet, err := flush_encoder_borrowed(&state.encoder)
-			if err != .None do return map_error(err)
-			if packet == nil do return .None
-			if receiver.packet != nil do receiver.packet({data = packet, framing = .Annex_B}, receiver.user)
+			clear(&state.packet)
+			if err := flush_encoder(&state.encoder, &state.packet); err != .None do return map_error(err)
+			if len(state.packet) == 0 do return .None
+			if receiver.packet != nil do receiver.packet({data = state.packet[:], framing = .Annex_B}, receiver.user)
 		}
 	}
-	sink := receiver // the decoders take its address as their callback data
-	if session.config.codec == .H264 do return map_error(flush_h264_decoder(&state.avc_decoder, receive_video, &sink))
-	if session.config.codec == .AV1 do return map_error(flush_av1_decoder(&state.av1_decoder, receive_video, &sink))
-	return map_error(flush_h265_decoder(&state.decoder, receive_video, &sink))
+	#partial switch session.config.codec {
+	case .H264:
+		if err := flush_h264_decoder(&state.avc_decoder); err != .None do return map_error(err)
+	case .AV1:
+		if err := flush_av1_decoder(&state.av1_decoder); err != .None do return map_error(err)
+	case .H265:
+		if err := flush_h265_decoder(&state.decoder); err != .None do return map_error(err)
+	case:
+		return .Unsupported
+	}
+	return deliver_video(state, session.config.codec, receiver)
 }
 
-// One callback for every hardware decoder: they share Decoder_Frame,
-// whose host planes already have media.Video_Frame's shape.
+// Hands every frame due to the receiver, each written into the session's
+// one frame buffer (warm after the first) and lent for the callback.
 @(private)
-receive_video :: proc(decoded: Decoder_Frame, user: rawptr) {
-	receiver := (^media.Receiver)(user)
-	if receiver.video == nil do return
-	frame := media.Video_Frame {
-		width        = decoded.width,
-		height       = decoded.height,
-		coded_width  = decoded.coded_width,
-		coded_height = decoded.coded_height,
-		crop_x       = decoded.crop_x,
-		crop_y       = decoded.crop_y,
-		bit_depth    = decoded.bit_depth,
-		storage_bits = decoded.storage_bits,
-		chroma       = .YUV420,
-		poc          = decoded.poc,
+deliver_video :: proc(s: ^State, codec: media.Codec, receiver: media.Receiver) -> media.Error {
+	for {
+		decoded: Decoder_Frame
+		ready: bool
+		err: Error
+		#partial switch codec {
+		case .H264:
+			decoded, ready, err = receive_h264_frame(&s.avc_decoder, &s.frame)
+		case .AV1:
+			decoded, ready, err = receive_av1_frame(&s.av1_decoder, &s.frame)
+		case:
+			decoded, ready, err = receive_h265_frame(&s.decoder, &s.frame)
+		}
+		if err != .None do return map_error(err)
+		if !ready do return .None
+		if receiver.video == nil do continue
+		frame := media.Video_Frame {
+			width        = decoded.width,
+			height       = decoded.height,
+			coded_width  = decoded.coded_width,
+			coded_height = decoded.coded_height,
+			crop_x       = decoded.crop_x,
+			crop_y       = decoded.crop_y,
+			bit_depth    = decoded.bit_depth,
+			storage_bits = decoded.storage_bits,
+			chroma       = .YUV420,
+			poc          = decoded.poc,
+		}
+		// Tight planes; chroma of an odd size (AV1) covers the last luma row
+		// and column.
+		for i in 0 ..< 3 {
+			rows := i == 0 ? decoded.height : (decoded.height + 1) / 2
+			frame.planes[i] = {s.frame[decoded.offsets[i]:][:rows * decoded.strides[i]], decoded.strides[i]}
+		}
+		receiver.video(frame, receiver.user)
 	}
-	// Each plane runs from the crop origin to the end of its last visible
-	// row; chroma of an odd size (AV1) covers the last luma row and column.
-	b := decoded.storage_bits / 8
-	for i in 0 ..< 3 {
-		sub := i == 0 ? 1 : 2
-		rows, row_bytes := (decoded.height + sub - 1) / sub, (decoded.width + sub - 1) / sub * b
-		frame.planes[i] = {decoded.planes[i][:(rows - 1) * decoded.strides[i] + row_bytes], decoded.strides[i]}
-	}
-	receiver.video(frame, receiver.user)
 }
 
 @(private)
@@ -259,12 +281,12 @@ decode_vulkan :: proc(
 	receiver: media.Receiver,
 ) -> media.Error {
 	state := (^State)(session.state)
-	sink := receiver // the decoders take its address as their callback data
 	if session.config.codec == .AV1 {
 		if packet.framing != .Frame do return .Invalid_Input
-		e := decode_av1_temporal_unit(&state.av1_decoder, packet.data, receive_video, &sink)
+		e := decode_av1_temporal_unit(&state.av1_decoder, packet.data)
 		if e == .Invalid_Argument do return .Invalid_Input
-		return map_error(e)
+		if e != .None do return map_error(e)
+		return deliver_video(state, session.config.codec, receiver)
 	}
 	it := media.Nal_Iterator {
 		packet = packet,
@@ -272,13 +294,17 @@ decode_vulkan :: proc(
 	for {
 		nal, done, err := media.next_nal(&it)
 		if err != .None do return err
-		if done do return .None
+		if done do break
 		e: Error
 		if session.config.codec ==
-		   .H264 {e = decode_h264_nal(&state.avc_decoder, nal, receive_video, &sink)} else {e = decode_h265_nal(&state.decoder, nal, receive_video, &sink)}
+		   .H264 {e = decode_h264_nal(&state.avc_decoder, nal)} else {e = decode_h265_nal(&state.decoder, nal)}
 		if e == .Invalid_Argument do return .Invalid_Input
 		if e != .None do return map_error(e)
+		// A packet may hold several pictures: each is taken as it becomes due,
+		// so the decoder never holds more than it must.
+		deliver_video(state, session.config.codec, receiver) or_return
 	}
+	return .None
 }
 
 @(private)
@@ -289,5 +315,7 @@ close_vulkan :: proc(session: ^media.Session) {
 	destroy_h264_decoder(&s.avc_decoder)
 	destroy_av1_decoder(&s.av1_decoder)
 	delete(s.input)
+	delete(s.packet)
+	delete(s.frame)
 	free(s)
 }

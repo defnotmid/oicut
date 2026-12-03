@@ -56,7 +56,6 @@ Encoder :: struct {
 	// written, and on encoded once its packet is in its bitstream buffer.
 	uploaded, encoded:   vk.Semaphore,
 	headers:             []u8,
-	packet_buffer:       [dynamic]u8, // borrowed publication; retained until encoder destruction
 	encode_caps:         vk.VideoEncodeH264CapabilitiesKHR,
 	h265_caps:           vk.VideoEncodeH265CapabilitiesKHR,
 	initialized, failed: bool,
@@ -391,29 +390,20 @@ create_parameters :: proc(e: ^Encoder, max_level: vk.VideoH264LevelIdc) -> Error
 // leave the session usable; a failed GPU submission poisons it. The
 // picture is 8-bit I420 (y, u, v) or NV12 (y and interleaved uv, the
 // device's own layout, uploaded row by row).
+// Each call submits one picture. Once frames_in_flight pictures are queued it
+// appends the oldest one's packet to the caller's `out` (nothing before then);
+// the caller tells packets apart by the length of `out` before and after. An
+// error leaves `out` as it was. The planes are copied before the call returns.
 encode_frame :: proc {
 	encode_i420,
 	encode_nv12,
 }
 
-// Borrowed packets belong to the encoder and are valid until the next encode
-// call or destruction. Consume them before encoding again; do not delete them.
-encode_frame_borrowed :: proc {
-	encode_i420_borrowed,
-	encode_nv12_borrowed,
+encode_i420 :: proc(e: ^Encoder, y, u, v: Plane, out: ^[dynamic]u8) -> Error {
+	return encode_frame_impl(e, y, {u, v}, false, out)
 }
-
-encode_i420 :: proc(e: ^Encoder, y, u, v: Plane) -> (packet: []u8, err: Error) {
-	return encode_frame_impl(e, y, {u, v}, false, false)
-}
-encode_i420_borrowed :: proc(e: ^Encoder, y, u, v: Plane) -> (packet: []u8, err: Error) {
-	return encode_frame_impl(e, y, {u, v}, false, true)
-}
-encode_nv12 :: proc(e: ^Encoder, y, uv: Plane) -> (packet: []u8, err: Error) {
-	return encode_frame_impl(e, y, {uv, {}}, true, false)
-}
-encode_nv12_borrowed :: proc(e: ^Encoder, y, uv: Plane) -> (packet: []u8, err: Error) {
-	return encode_frame_impl(e, y, {uv, {}}, true, true)
+encode_nv12 :: proc(e: ^Encoder, y, uv: Plane, out: ^[dynamic]u8) -> Error {
+	return encode_frame_impl(e, y, {uv, {}}, true, out)
 }
 
 // The chroma planes are U and V, or interleaved UV in chroma[0].
@@ -423,21 +413,20 @@ encode_frame_impl :: proc(
 	y: Plane,
 	chroma: [2]Plane,
 	interleaved: bool,
-	borrow_packet: bool,
+	out: ^[dynamic]u8,
 ) -> (
-	packet: []u8,
 	err: Error,
 ) {
-	if e == nil || !e.initialized || e.failed || e.config.bit_depth != 8 do return nil, .Invalid_Argument
+	if e == nil || !e.initialized || e.failed || e.config.bit_depth != 8 || out == nil do return .Invalid_Argument
 	w, h := e.config.width, e.config.height
-	if !valid_plane(y, w, h) do return nil, .Invalid_Argument
+	if !valid_plane(y, w, h) do return .Invalid_Argument
 	if interleaved {
-		if !valid_plane(chroma[0], w, h / 2) || chroma[0].stride % 2 != 0 do return nil, .Invalid_Argument
+		if !valid_plane(chroma[0], w, h / 2) || chroma[0].stride % 2 != 0 do return .Invalid_Argument
 	} else if !valid_plane(chroma[0], w / 2, h / 2) || !valid_plane(chroma[1], w / 2, h / 2) {
-		return nil, .Invalid_Argument
+		return .Invalid_Argument
 	}
 	slot := &e.slots[e.submitted % e.depth]
-	if error := ensure_upload(e, slot); error != .None do return nil, error
+	if error := ensure_upload(e, slot); error != .None do return error
 	defer if err != .None && err != .Invalid_Argument do e.failed = true
 	pitch, rows := int(slot.input.extent.width), int(slot.input.extent.height)
 	upload := slot.upload.mapped[:slot.upload.size]
@@ -459,7 +448,7 @@ encode_frame_impl :: proc(
 			for &p in out[w / 2:] do p = out[w / 2 - 1]
 		}
 	}
-	return encode_uploaded_frame(e, slot, borrow_packet)
+	return encode_uploaded_frame(e, slot, out)
 }
 
 // Copies size.x samples of each source row into dst rows `pitch` samples
@@ -475,37 +464,27 @@ upload_rows :: proc(dst: []$T, pitch: int, src: []T, stride: int, size: [2]int) 
 	}
 }
 
-encode_frame16 :: proc(e: ^Encoder, y, u, v: Plane16) -> (packet: []u8, err: Error) {
-	return encode_frame16_impl(e, y, u, v, false)
-}
-
-// Same borrowed packet lifetime as encode_frame_borrowed.
-encode_frame16_borrowed :: proc(e: ^Encoder, y, u, v: Plane16) -> (packet: []u8, err: Error) {
-	return encode_frame16_impl(e, y, u, v, true)
-}
-
-@(private)
-encode_frame16_impl :: proc(
+// As encode_frame, from LSB-aligned samples of the configured depth.
+encode_frame16 :: proc(
 	e: ^Encoder,
 	y, u, v: Plane16,
-	borrow_packet: bool,
+	out: ^[dynamic]u8,
 ) -> (
-	packet: []u8,
 	err: Error,
 ) {
-	if e == nil || !e.initialized || e.failed do return nil, .Invalid_Argument
+	if e == nil || !e.initialized || e.failed || out == nil do return .Invalid_Argument
 	w, h := e.config.width, e.config.height
-	if !valid_plane16(y, w, h) || !valid_plane16(u, w / 2, h / 2) || !valid_plane16(v, w / 2, h / 2) do return nil, .Invalid_Argument
+	if !valid_plane16(y, w, h) || !valid_plane16(u, w / 2, h / 2) || !valid_plane16(v, w / 2, h / 2) do return .Invalid_Argument
 	slot := &e.slots[e.submitted % e.depth]
 	pitch, rows := int(slot.input.extent.width), int(slot.input.extent.height)
 	max_sample := u16(1 << uint(e.config.bit_depth) - 1)
 	for plane, i in ([3]Plane16{y, u, v}) {
 		pw, ph := i == 0 ? w : w / 2, i == 0 ? h : h / 2
 		for row in 0 ..< ph do for sample in plane.data[row * plane.stride:row * plane.stride + pw] {
-			if sample > max_sample do return nil, .Invalid_Argument
+			if sample > max_sample do return .Invalid_Argument
 		}
 	}
-	if error := ensure_upload(e, slot); error != .None do return nil, error
+	if error := ensure_upload(e, slot); error != .None do return error
 	if e.config.bit_depth == 8 {
 		for row in 0 ..< rows do for col in 0 ..< pitch {
 			slot.upload.mapped[row * pitch + col] = u8(y.data[min(row, h - 1) * y.stride + min(col, w - 1)])
@@ -526,7 +505,7 @@ encode_frame16_impl :: proc(
 			mapped[pitch * rows + row * pitch + col * 2 + 1] = v.data[yy * v.stride + x] << 6
 		}
 	}
-	return encode_uploaded_frame(e, slot, borrow_packet)
+	return encode_uploaded_frame(e, slot, out)
 }
 
 @(private)
@@ -545,17 +524,16 @@ ensure_upload :: proc(e: ^Encoder, slot: ^Encode_Slot) -> Error {
 encode_uploaded_frame :: proc(
 	e: ^Encoder,
 	slot: ^Encode_Slot,
-	borrow_packet: bool,
+	out: ^[dynamic]u8,
 ) -> (
-	packet: []u8,
 	err: Error,
 ) {
 	d := &e.device
 	pitch, rows := int(slot.input.extent.width), int(slot.input.extent.height)
 	chroma := pitch * rows * (e.config.bit_depth == 10 ? 2 : 1)
 	defer if err != .None do e.failed = true
-	if error := sync_buffer(d, &slot.upload, true); error != .None do return nil, error
-	if error := begin_command(d, &slot.transfer); error != .None do return nil, error
+	if error := sync_buffer(d, &slot.upload, true); error != .None do return error
+	if error := begin_command(d, &slot.transfer); error != .None do return error
 	image_barrier(
 		d,
 		slot.transfer.handle,
@@ -595,21 +573,21 @@ encode_uploaded_frame :: proc(
 		{.TRANSFER_WRITE},
 		{.MEMORY_READ},
 	)
-	if error := submit_async(d, d.transfer_queue, slot.transfer.handle, {e.uploaded, u64(e.submitted + 1)}); error != .None do return nil, error
-	return encode_ready_frame(e, borrow_packet)
+	if error := submit_async(d, d.transfer_queue, slot.transfer.handle, {e.uploaded, u64(e.submitted + 1)}); error != .None do return error
+	return encode_ready_frame(e, out)
 }
 
 @(private)
 // Encodes the uploaded picture in its slot, after the upload and in queue
 // order after every earlier picture, then returns the oldest packet once
 // depth pictures are in flight.
-encode_ready_frame :: proc(e: ^Encoder, borrow_packet: bool) -> (packet: []u8, err: Error) {
+encode_ready_frame :: proc(e: ^Encoder, out: ^[dynamic]u8) -> (err: Error) {
 	d := &e.device
 	w, h := e.config.width, e.config.height
 	index := e.submitted % e.depth
 	slot := &e.slots[index]
 	defer if err != .None do e.failed = true
-	if error := begin_command(d, &slot.command); error != .None do return nil, error
+	if error := begin_command(d, &slot.command); error != .None do return error
 	in_gop := e.submitted % e.config.gop_size
 	idr := in_gop == 0
 	current := e.config.gop_size > 1 ? e.submitted & 1 : 0
@@ -802,16 +780,16 @@ encode_ready_frame :: proc(e: ^Encoder, borrow_packet: bool) -> (packet: []u8, e
 		{.HOST_READ},
 	)
 	ready := Timeline_Point{e.uploaded, u64(e.submitted + 1)}
-	if error := submit_async(d, d.queue, slot.command.handle, {e.encoded, u64(e.submitted + 1)}, ready); error != .None do return nil, error
+	if error := submit_async(d, d.queue, slot.command.handle, {e.encoded, u64(e.submitted + 1)}, ready); error != .None do return error
 	e.submitted += 1
-	if e.submitted - e.returned < e.depth do return nil, .None
-	return return_oldest(e, borrow_packet)
+	if e.submitted - e.returned < e.depth do return .None
+	return return_oldest(e, out)
 }
 
-// Waits for the oldest picture in flight and publishes its packet, freeing
+// Waits for the oldest picture in flight and appends its packet, freeing
 // its slot for picture `returned + depth`.
 @(private)
-return_oldest :: proc(e: ^Encoder, borrow_packet: bool) -> (packet: []u8, err: Error) {
+return_oldest :: proc(e: ^Encoder, out: ^[dynamic]u8) -> (err: Error) {
 	d := &e.device
 	index := e.returned % e.depth
 	bitstream := &e.slots[index].bitstream
@@ -820,65 +798,37 @@ return_oldest :: proc(e: ^Encoder, borrow_packet: bool) -> (packet: []u8, err: E
 	result: [3]u64
 	query_flags: vk.QueryResultFlags = {._64, .WAIT}
 	if d.query_status do query_flags += {.WITH_STATUS_KHR}
-	if d.a.GetQueryPoolResults(d.handle, e.query, u32(index), 1, size_of(result), raw_data(result[:]), size_of(result), query_flags) != .SUCCESS do return nil, .Driver_Error
-	if d.query_status && i64(result[2]) <= 0 do return nil, .Driver_Error
+	if d.a.GetQueryPoolResults(d.handle, e.query, u32(index), 1, size_of(result), raw_data(result[:]), size_of(result), query_flags) != .SUCCESS do return .Driver_Error
+	if d.query_status && i64(result[2]) <= 0 do return .Driver_Error
 	offset, bytes := result[0], result[1]
-	if bytes == 0 || offset > u64(bitstream.size) || bytes > u64(bitstream.size) - offset do return nil, .Output_Overflow
+	if bytes == 0 || offset > u64(bitstream.size) || bytes > u64(bitstream.size) - offset do return .Output_Overflow
 	sync_buffer(d, bitstream, false) or_return
 	headers := e.returned % e.config.gop_size == 0 ? e.headers : nil
-	packet = publish_encoded_packet(
-		headers,
-		bitstream.mapped[int(offset):int(offset + bytes)],
-		borrow_packet ? &e.packet_buffer : nil,
-	) or_return
+	append_packet(out, headers, bitstream.mapped[int(offset):int(offset + bytes)]) or_return
 	e.returned += 1
-	return packet, .None
+	return .None
 }
 
-// flush_encoder returns the packets still in flight, one per call and in
-// order, then nil once every submitted picture has been returned. Call it
-// after the last picture. Packets are owned, as from encode_frame.
-flush_encoder :: proc(e: ^Encoder) -> (packet: []u8, err: Error) {
-	return flush_encoder_impl(e, false)
+// Appends the oldest packet still in flight to `out`, or nothing once every
+// submitted picture's packet has been appended. After the last picture, call
+// it until `out` stops growing.
+flush_encoder :: proc(e: ^Encoder, out: ^[dynamic]u8) -> Error {
+	if e == nil || !e.initialized || e.failed || out == nil do return .Invalid_Argument
+	if e.returned == e.submitted do return .None
+	return return_oldest(e, out)
 }
 
-// Same borrowed packet lifetime as encode_frame_borrowed.
-flush_encoder_borrowed :: proc(e: ^Encoder) -> (packet: []u8, err: Error) {
-	return flush_encoder_impl(e, true)
-}
-
+// Appends a packet, the parameter sets (IDR pictures) then the GPU-mapped
+// body, growing `out` geometrically in one step; on failure `out` is as it
+// was.
 @(private)
-flush_encoder_impl :: proc(e: ^Encoder, borrow_packet: bool) -> (packet: []u8, err: Error) {
-	if e == nil || !e.initialized || e.failed do return nil, .Invalid_Argument
-	if e.returned == e.submitted do return nil, .None
-	return return_oldest(e, borrow_packet)
-}
-
-// Both publication contracts use the same contiguous headers/body copy. The
-// GPU-mapped body and retained headers are disjoint from the destination.
-// Retention removes allocation after warm-up, not the compressed-byte copy.
-@(private)
-publish_encoded_packet :: proc(
-	headers, body: []u8,
-	retained: ^[dynamic]u8,
-) -> (
-	packet: []u8,
-	err: Error,
-) {
-	if len(headers) > max(int) - len(body) do return nil, .Output_Overflow
-	bytes := len(headers) + len(body)
-	if retained == nil {
-		owned, allocation_error := make([]u8, bytes)
-		if allocation_error != nil || (bytes != 0 && raw_data(owned) == nil) do return nil, .Out_Of_Memory
-		packet = owned
-	} else {
-		// Every exposed byte is overwritten below, including after shrink/grow.
-		if error := non_zero_resize(retained, bytes); error != nil do return nil, .Out_Of_Memory
-		packet = retained^[:]
-	}
-	copy(packet, headers)
-	copy(packet[len(headers):], body)
-	return packet, .None
+append_packet :: proc(out: ^[dynamic]u8, headers, body: []u8) -> Error {
+	if len(headers) > max(int) - len(body) || len(headers) + len(body) > max(int) - len(out^) do return .Output_Overflow
+	need := len(out^) + len(headers) + len(body)
+	if need > cap(out^) && reserve(out, max(need, 2 * cap(out^))) != nil do return .Out_Of_Memory
+	append(out, ..headers)
+	append(out, ..body)
+	return .None
 }
 
 @(private)
@@ -936,7 +886,6 @@ destroy_encoder :: proc(e: ^Encoder) {
 	}
 	delete(e.session_memory)
 	delete(e.headers)
-	delete(e.packet_buffer)
 	destroy_device(d)
 	e^ = {}
 }

@@ -6,13 +6,18 @@ import "core:fmt"
 import "core:os"
 
 State :: struct {
-	data:   [dynamic]u8,
-	frames: int,
+	data, frame: [dynamic]u8,
+	frames:      int,
 }
-receive :: proc(frame: vulkan.H264_Frame, user: rawptr) {
-	s := cast(^State)user
-	vulkan.append_frame_samples(&s.data, frame)
-	s.frames += 1
+// Appends every frame due, each a tight yuv420p picture.
+take :: proc(d: ^vulkan.H264_Decoder, s: ^State) {
+	for {
+		_, ready, e := vulkan.receive_h264_frame(d, &s.frame)
+		if e != .None {fmt.eprintln("receive:", e); os.exit(1)}
+		if !ready do return
+		append(&s.data, ..s.frame[:])
+		s.frames += 1
+	}
 }
 main :: proc() {
 	if len(os.args) != 3 {fmt.eprintln("usage: gpu_h264_decode stream.264 output.yuv"); os.exit(2)}
@@ -27,14 +32,17 @@ main :: proc() {
 	defer vulkan.destroy_h264_decoder(&d)
 	s: State
 	defer delete(s.data)
+	defer delete(s.frame)
 	for nal, i in nals {
-		if e := vulkan.decode_h264_nal(&d, data[nal.offset:nal.offset + nal.length], receive, &s);
+		if e := vulkan.decode_h264_nal(&d, data[nal.offset:nal.offset + nal.length]);
 		   e != .None {
 			fmt.eprintln("decode NAL", i, "failed:", e); os.exit(1)
 		}
+		take(&d, &s)
 	}
-	if e := vulkan.flush_h264_decoder(&d, receive, &s);
+	if e := vulkan.flush_h264_decoder(&d);
 	   e != .None {fmt.eprintln("flush:", e); os.exit(1)}
+	take(&d, &s)
 	if e := os.write_entire_file(os.args[2], s.data[:]); e != nil do os.exit(1)
 	fmt.printfln("%d hardware AVC frames, %d bytes", s.frames, len(s.data))
 }

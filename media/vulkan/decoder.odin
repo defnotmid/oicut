@@ -45,53 +45,34 @@ Decode_Picture :: struct {
 	references:        []Decode_Reference,
 	reset:             bool,
 }
-// A decoded picture, the one frame type of every hardware frontend. Host
-// planes hold Y', Cb and Cr at the stream's storage width, as
-// media.Video_Frame describes them: bytes at 8 bits, LSB-aligned
-// little-endian u16 above, strides in bytes. Frontends slice them to start
-// at the crop origin. Borrowed until the next decoder call.
+// A decoded picture, the one frame type of every hardware frontend, as
+// written into the caller's buffer: its visible Y', Cb and Cr planes, each
+// from the visible origin with rows `strides` bytes apart, at `offsets`.
+// That is yuv420p at 8 bits and yuv420p10le (LSB-aligned little-endian
+// u16) above, media.Video_Frame's shape; crop and coded size describe where
+// the picture sat in the decoded one.
 Decoder_Frame :: struct {
 	width, height, bit_depth:  int, // the visible size
-	storage_bits:              int, // 8 or 16 (host planes)
+	storage_bits:              int, // 8 or 16
 	crop_x, crop_y:            int,
 	coded_width, coded_height: int,
 	poc:                       int,
-	planes:                    [3][]u8,
-	strides:                   [3]int,
-}
-H264_Frame :: Decoder_Frame
-H265_Frame :: Decoder_Frame
-AV1_Frame :: Decoder_Frame
-
-// Appends a host frame's visible samples, plane after plane with tight
-// rows: yuv420p bytes at 8 bits, yuv420p10le above.
-append_frame_samples :: proc(dst: ^[dynamic]u8, f: Decoder_Frame) {
-	b := f.storage_bits / 8
-	for plane, i in f.planes {
-		sub := i == 0 ? 1 : 2
-		rows, row_bytes := (f.height + sub - 1) / sub, (f.width + sub - 1) / sub * b
-		for y in 0 ..< rows do append(dst, ..plane[y * f.strides[i]:][:row_bytes])
-	}
+	offsets, strides:          [3]int, // bytes
 }
 
-// Slices full planes to start at the frame's crop origin.
-@(private)
-crop_planes :: proc(f: ^Decoder_Frame, planes: [3][]u8) {
-	b := f.storage_bits / 8
-	f.planes[0] = planes[0][f.crop_y * f.strides[0] + f.crop_x * b:]
-	for i in 1 ..= 2 do f.planes[i] = planes[i][(f.crop_y / 2) * f.strides[i] + (f.crop_x / 2) * b:]
-}
-// Pictures in flight: decode, readback and the caller's work on the
-// previous picture overlap.
+// The decoder's own pipelining: pictures decoding and reading back at once,
+// each with its own output image and readback buffer.
 DECODE_DEPTH :: #config(OICUT_DECODE_DEPTH, 3)
 
-// What one picture in flight owns from submission until it is returned.
+// What one picture owns from submission until it is read or released.
 @(private)
 Decode_Slot :: struct {
 	output:              Image,
 	bitstream, readback: Buffer, // the bitstream grows on demand
 	command, transfer:   Command,
-	width, height:       int,
+	width, height:       int, // the decoded extent, the readback's rows
+	number:              int, // the submission holding it
+	occupied:            bool, // its readback still holds that picture
 }
 
 Decoder :: struct {
@@ -101,15 +82,14 @@ Decoder :: struct {
 	session:             vk.VideoSessionKHR,
 	parameters:          vk.VideoSessionParametersKHR,
 	session_memory:      [dynamic]vk.DeviceMemory,
-	// Picture k uses slots[k % DECODE_DEPTH] until it is returned.
+	// Submission k uses slots[k % DECODE_DEPTH] until it is read or released.
 	slots:               [DECODE_DEPTH]Decode_Slot,
 	dpb:                 []Image,
 	// Timelines: picture k signals k+1 on decoded once decoded and on read
 	// once its readback buffer is written.
 	decoded, read:       vk.Semaphore,
-	chroma:              []u8, // 8-bit Cb and Cr deinterleaved; 16-bit, all three planes shifted down
 	bitstream_alignment: int,
-	submitted, returned: int, // pictures submitted / returned
+	submitted:           int,
 	initialized, failed: bool,
 }
 
@@ -190,7 +170,6 @@ init_decoder :: proc(dec: ^Decoder, config: Decoder_Config) -> (err: Error) {
 		alloc_buffer(d, &slot.readback, pixel_count * (config.bit_depth == 10 ? 2 : 1), {.TRANSFER_DST}) or_return
 		alloc_command(d, &slot.transfer, d.transfer_family) or_return
 	}
-	dec.chroma = make([]u8, pixel_count * (config.bit_depth == 10 ? 2 : 1))
 	alloc_semaphore(d, &dec.decoded, true) or_return
 	alloc_semaphore(d, &dec.read, true) or_return
 	dec.initialized = true
@@ -261,21 +240,17 @@ set_decoder_parameters :: proc(dec: ^Decoder, parameters: ^Decode_Parameters) ->
 	return .None
 }
 
-// decode_picture submits one fully prepared picture. The frontend remains
-// responsible for valid syntax, references and display order; `picture` and
-// `packet` are borrowed only until this call returns.
-//
-// Pictures come back in submission order. The first DECODE_DEPTH-1 calls
-// aside, each call returns the picture submitted DECODE_DEPTH-1 calls
-// earlier (`ready`); finish_decoder returns the rest. A
-// returned frame's host planes are valid until the next call.
+// decode_picture submits one fully prepared picture and returns its
+// submission number, by which read_picture or release_picture later takes it
+// out. The frontend remains responsible for valid syntax, references and
+// display order; `picture` and `packet` are read only during this call. The
+// slot submission `number` takes must be free (next_slot): Busy otherwise.
 decode_picture :: proc(
 	dec: ^Decoder,
 	packet: []u8,
 	picture: Decode_Picture,
 ) -> (
-	frame: Decoder_Frame,
-	ready: bool,
+	number: int,
 	err: Error,
 ) {
 	stage := "arguments"
@@ -283,46 +258,51 @@ decode_picture :: proc(
 		OICUT_GPU_TRACE,
 		false,
 	) {if err != .None do fmt.eprintln("Vulkan decode:", stage, err)}
-	if dec == nil || !dec.initialized || dec.failed || dec.parameters == 0 || len(packet) == 0 || len(picture.slice_offsets) == 0 || picture.setup_slot < 0 || picture.setup_slot >= len(dec.dpb) || len(picture.references) > dec.config.max_references do return frame, false, .Invalid_Argument
+	if dec == nil || !dec.initialized || dec.failed || dec.parameters == 0 || len(packet) == 0 || len(picture.slice_offsets) == 0 || picture.setup_slot < 0 || picture.setup_slot >= len(dec.dpb) || len(picture.references) > dec.config.max_references do return -1, .Invalid_Argument
 	for offset, i in picture.slice_offsets {
-		if int(offset) >= len(packet) || (i > 0 && offset <= picture.slice_offsets[i - 1]) do return frame, false, .Invalid_Argument
+		if int(offset) >= len(packet) || (i > 0 && offset <= picture.slice_offsets[i - 1]) do return -1, .Invalid_Argument
 	}
 	if dec.config.codec == .AV1 {
-		if len(picture.tile_sizes) != len(picture.slice_offsets) || int(picture.av1_header_offset) >= len(packet) do return frame, false, .Invalid_Argument
-		for size, i in picture.tile_sizes do if size == 0 || int(size) > len(packet) - int(picture.slice_offsets[i]) do return frame, false, .Invalid_Argument
+		if len(picture.tile_sizes) != len(picture.slice_offsets) || int(picture.av1_header_offset) >= len(packet) do return -1, .Invalid_Argument
+		for size, i in picture.tile_sizes do if size == 0 || int(size) > len(packet) - int(picture.slice_offsets[i]) do return -1, .Invalid_Argument
 	}
 	w, h := dec.config.width, dec.config.height
 	if picture.width != 0 do w, h = picture.width, picture.height
-	if w <= 0 || h <= 0 || w > dec.config.width || h > dec.config.height do return frame, false, .Invalid_Argument
+	if w <= 0 || h <= 0 || w > dec.config.width || h > dec.config.height do return -1, .Invalid_Argument
 	for reference, i in picture.references {
-		if reference.slot < 0 || reference.slot >= len(dec.dpb) || reference.slot == picture.setup_slot || reference.width > dec.config.width || reference.height > dec.config.height do return frame, false, .Invalid_Argument
+		if reference.slot < 0 || reference.slot >= len(dec.dpb) || reference.slot == picture.setup_slot || reference.width > dec.config.width || reference.height > dec.config.height do return -1, .Invalid_Argument
 		for previous in picture.references[:i] {
-			if reference.slot == previous.slot do return frame, false, .Invalid_Argument
+			if reference.slot == previous.slot do return -1, .Invalid_Argument
 		}
 	}
 	first := dec.submitted == 0
-	if (first || picture.reset) && len(picture.references) != 0 do return frame, false, .Invalid_Argument
+	if (first || picture.reset) && len(picture.references) != 0 do return -1, .Invalid_Argument
 	range := int(align_u64(u64(len(packet)), u64(dec.bitstream_alignment)))
 	limit := dec.config.max_packet_bytes != 0 ? dec.config.max_packet_bytes : 128 * 1024 * 1024
-	if range > limit do return frame, false, .Output_Overflow
+	if range > limit do return -1, .Output_Overflow
 	d := &dec.device
 	slot := &dec.slots[dec.submitted % DECODE_DEPTH]
+	if slot.occupied do return -1, .Busy
 	defer if err != .None && err != .Invalid_Argument && err != .Output_Overflow do dec.failed = true
-	// The slot's previous picture has been returned, so its buffers are idle.
+	// The slot's last picture was read or released; wait until its readback
+	// (and so its decode) is done with the slot's buffers.
+	if dec.submitted >= DECODE_DEPTH {
+		if error := wait_timeline(d, {dec.read, u64(dec.submitted - DECODE_DEPTH + 1)}); error != .None do return -1, error
+	}
 	if range > slot.bitstream.size {
 		stage = "grow bitstream buffer"
 		size := max(range, 2 * slot.bitstream.size, w * h / 2 + 65536)
 		size = int(align_u64(u64(min(size, limit)), u64(dec.bitstream_alignment)))
 		vp: Video_Profile
-		if error := configure_video_profile(&vp, dec.request); error != .None do return frame, false, error
+		if error := configure_video_profile(&vp, dec.request); error != .None do return -1, error
 		free_buffer(d, &slot.bitstream)
-		if error := alloc_buffer(d, &slot.bitstream, size, {.VIDEO_DECODE_SRC_KHR}, &vp.info); error != .None do return frame, false, error
+		if error := alloc_buffer(d, &slot.bitstream, size, {.VIDEO_DECODE_SRC_KHR}, &vp.info); error != .None do return -1, error
 	}
 	copy(slot.bitstream.mapped[:len(packet)], packet)
 	stage = "flush bitstream"
 	for &byte in slot.bitstream.mapped[len(packet):range] do byte = 0
-	if error := sync_buffer(d, &slot.bitstream, true); error != .None do return frame, false, error
-	if error := begin_command(d, &slot.command); error != .None do return frame, false, error
+	if error := sync_buffer(d, &slot.bitstream, true); error != .None do return -1, error
+	if error := begin_command(d, &slot.command); error != .None do return -1, error
 	stage = "record picture"
 	command := slot.command.handle
 	// Earlier pictures in flight wrote the DPB images this one reads.
@@ -472,9 +452,9 @@ decode_picture :: proc(
 	slot.width, slot.height = w, h
 	k := u64(dec.submitted)
 	stage = "submit host picture"
-	if error := submit_async(d, d.queue, command, {dec.decoded, k + 1}); error != .None do return frame, false, error
+	if error := submit_async(d, d.queue, command, {dec.decoded, k + 1}); error != .None do return -1, error
 	stage = "record readback"
-	if error := begin_command(d, &slot.transfer); error != .None do return frame, false, error
+	if error := begin_command(d, &slot.transfer); error != .None do return -1, error
 	transfer := slot.transfer.handle
 	image_barrier(
 		d,
@@ -502,70 +482,97 @@ decode_picture :: proc(
 	d.a.CmdCopyImageToBuffer(transfer, slot.output.handle, .TRANSFER_SRC_OPTIMAL, slot.readback.handle, 2, raw_data(copies[:]))
 	memory_barrier(d, transfer, {.COPY}, {.HOST}, {.TRANSFER_WRITE}, {.HOST_READ})
 	stage = "submit readback"
-	if error := submit_async(d, d.transfer_queue, transfer, {dec.read, k + 1}, {dec.decoded, k + 1}); error != .None do return frame, false, error
+	if error := submit_async(d, d.transfer_queue, transfer, {dec.read, k + 1}, {dec.decoded, k + 1}); error != .None do return -1, error
+	slot.number, slot.occupied = dec.submitted, true
 	dec.submitted += 1
-	if dec.submitted - dec.returned < DECODE_DEPTH do return frame, false, .None
-	return collect_picture(dec)
+	return slot.number, .None
 }
 
-// Returns the oldest picture still in flight, if any. Call it until it
-// returns nothing to drain the decoder (at the end of a stream, or before
-// output that must not wait).
-finish_decoder :: proc(dec: ^Decoder) -> (frame: Decoder_Frame, ready: bool, err: Error) {
-	if dec == nil || !dec.initialized || dec.failed do return frame, false, .Invalid_Argument
-	if dec.returned == dec.submitted do return frame, false, .None
-	return collect_picture(dec)
+// The submission whose picture holds the slot the next decode_picture takes,
+// if its readback still holds it: read or release it first.
+next_slot :: proc(dec: ^Decoder) -> (number: int, occupied: bool) {
+	slot := &dec.slots[dec.submitted % DECODE_DEPTH]
+	return slot.number, slot.occupied
 }
 
-// Waits for the oldest host picture's readback and lays its NV12/P010
-// samples out as planes. NV12 luma is already a byte plane and stays in the
-// readback buffer; its interleaved chroma is split. P010 keeps its samples
-// in the high bits, so every plane is shifted down.
-@(private)
-collect_picture :: proc(dec: ^Decoder) -> (frame: Decoder_Frame, ready: bool, err: Error) {
-	defer if err != .None do dec.failed = true
-	d := &dec.device
-	slot := &dec.slots[dec.returned % DECODE_DEPTH]
-	if error := wait_timeline(d, {dec.read, u64(dec.returned + 1)}); error != .None do return frame, false, error
-	if error := sync_buffer(d, &slot.readback, false); error != .None do return frame, false, error
-	dec.returned += 1
+// Waits for submission `number`'s readback and writes its visible samples
+// (frame's size and crop) into the caller's `into`, resized to fit (its
+// capacity never shrinks): Y' then Cb then Cr, tight rows. NV12's
+// interleaved chroma is split; P010 keeps its samples in the high bits, so
+// every sample is shifted down. The slot is then free. Pictures may be read
+// in any order.
+read_picture :: proc(dec: ^Decoder, number: int, frame: ^Decoder_Frame, into: ^[dynamic]u8) -> (err: Error) {
+	if dec == nil || !dec.initialized || dec.failed || frame == nil || into == nil || number < 0 do return .Invalid_Argument
+	slot := &dec.slots[number % DECODE_DEPTH]
+	if !slot.occupied || slot.number != number do return .Invalid_Argument
 	w, h := slot.width, slot.height
-	cw, ch := (w + 1) / 2, (h + 1) / 2
-	frame = {
-		width        = w,
-		height       = h,
-		coded_width  = w,
-		coded_height = h,
-		bit_depth    = dec.config.bit_depth,
-	}
-	if dec.config.bit_depth == 8 {
-		frame.storage_bits = 8
-		frame.strides = {w, cw, cw}
-		chroma := slot.readback.mapped[w * h:][:2 * cw * ch]
-		u, v := dec.chroma[:cw * ch], dec.chroma[cw * ch:][:cw * ch]
-		#no_bounds_check for i in 0 ..< cw * ch {
-			u[i] = chroma[2 * i]
-			v[i] = chroma[2 * i + 1]
-		}
-		frame.planes = {slot.readback.mapped[:w * h], u, v}
-	} else {
-		frame.storage_bits = 16
-		frame.strides = {2 * w, 2 * cw, 2 * cw}
-		mapped := ([^]u16)(slot.readback.mapped)
-		out := ([^]u16)(raw_data(dec.chroma))
-		luma, chroma := mapped[:w * h], mapped[w * h:][:2 * cw * ch]
-		y, u, v := out[:w * h], out[w * h:][:cw * ch], out[w * h + cw * ch:][:cw * ch]
+	vw, vh, cx, cy := frame.width, frame.height, frame.crop_x, frame.crop_y
+	if vw <= 0 || vh <= 0 || cx < 0 || cy < 0 || cx % 2 != 0 || cy % 2 != 0 || cx + vw > w || cy + vh > h do return .Invalid_Argument
+	b := dec.config.bit_depth == 10 ? 2 : 1
+	cw := (w + 1) / 2 // chroma pairs per readback row
+	vcw, vch := (vw + 1) / 2, (vh + 1) / 2
+	luma_bytes, chroma_bytes := vw * vh * b, vcw * vch * b
+	// A Vulkan failure poisons the decoder; running out of memory does not,
+	// and the picture stays for another try. Either leaves `into` as it was.
+	defer if err != .None && err != .Out_Of_Memory do dec.failed = true
+	d := &dec.device
+	wait_timeline(d, {dec.read, u64(number + 1)}) or_return
+	sync_buffer(d, &slot.readback, false) or_return
+	// Every byte is written below.
+	if non_zero_resize(into, luma_bytes + 2 * chroma_bytes) != nil do return .Out_Of_Memory
+	frame.storage_bits = 8 * b
+	frame.offsets = {0, luma_bytes, luma_bytes + chroma_bytes}
+	frame.strides = {vw * b, vcw * b, vcw * b}
+	if b == 1 {
+		src, out := slot.readback.mapped, into[:]
+		chroma := src[w * h:] // Cb, Cr pairs, cw to a row
+		u, v := out[luma_bytes:][:chroma_bytes], out[luma_bytes + chroma_bytes:][:chroma_bytes]
 		#no_bounds_check {
-			for i in 0 ..< w * h do y[i] = luma[i] >> 6
-			for i in 0 ..< cw * ch {
-				u[i] = chroma[2 * i] >> 6
-				v[i] = chroma[2 * i + 1] >> 6
+			// Whole rows are one run: one copy, not one per row.
+			if cx == 0 && vw == w {
+				copy(out[:luma_bytes], src[cy * w:][:luma_bytes])
+			} else {
+				for y in 0 ..< vh do copy(out[y * vw:][:vw], src[(cy + y) * w + cx:][:vw])
+			}
+			for y in 0 ..< vch {
+				row := chroma[2 * ((cy / 2 + y) * cw + cx / 2):][:2 * vcw]
+				ur, vr := u[y * vcw:][:vcw], v[y * vcw:][:vcw]
+				for x in 0 ..< vcw {
+					ur[x] = row[2 * x]
+					vr[x] = row[2 * x + 1]
+				}
 			}
 		}
-		bytes := dec.chroma[:2 * (w * h + 2 * cw * ch)]
-		frame.planes = {bytes[:2 * w * h], bytes[2 * w * h:][:2 * cw * ch], bytes[2 * (w * h + cw * ch):][:2 * cw * ch]}
+	} else {
+		src := ([^]u16)(slot.readback.mapped)
+		out := ([^]u16)(raw_data(into^))
+		chroma := src[w * h:] // Cb, Cr pairs, cw to a row
+		u, v := out[vw * vh:][:vcw * vch], out[vw * vh + vcw * vch:][:vcw * vch]
+		#no_bounds_check {
+			for y in 0 ..< vh {
+				row, dst := src[(cy + y) * w + cx:][:vw], out[y * vw:][:vw]
+				for sample, x in row do dst[x] = sample >> 6
+			}
+			for y in 0 ..< vch {
+				row := chroma[2 * ((cy / 2 + y) * cw + cx / 2):][:2 * vcw]
+				ur, vr := u[y * vcw:][:vcw], v[y * vcw:][:vcw]
+				for x in 0 ..< vcw {
+					ur[x] = row[2 * x] >> 6
+					vr[x] = row[2 * x + 1] >> 6
+				}
+			}
+		}
 	}
-	return frame, true, .None
+	slot.occupied = false
+	return .None
+}
+
+// Gives up submission `number`'s picture unread: its slot is free for the
+// next submission, which waits for this one's GPU work first.
+release_picture :: proc(dec: ^Decoder, number: int) {
+	if dec == nil || number < 0 do return
+	slot := &dec.slots[number % DECODE_DEPTH]
+	if slot.occupied && slot.number == number do slot.occupied = false
 }
 
 destroy_decoder :: proc(dec: ^Decoder) {
@@ -589,7 +596,6 @@ destroy_decoder :: proc(dec: ^Decoder) {
 	}
 	delete(dec.session_memory)
 	delete(dec.dpb)
-	delete(dec.chroma)
 	destroy_device(d)
 	dec^ = {}
 }

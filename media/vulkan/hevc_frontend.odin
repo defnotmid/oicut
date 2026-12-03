@@ -1,7 +1,6 @@
 package media_vulkan
 
 import hevc "../../video/h265/decoder"
-import "core:slice"
 import vk "vendor:vulkan"
 
 H265_Decoder_Config :: struct {
@@ -10,21 +9,6 @@ H265_Decoder_Config :: struct {
 	width, height, bit_depth: int, // zero accepts the stream's value
 	profile_idc:              int, // zero accepts the native parser's source profile
 	max_packet_bytes:         int, // zero admits up to 128 MiB per coded picture
-}
-H265_Receiver :: proc(frame: H265_Frame, user: rawptr)
-
-// A returned picture held, as a host copy, until its turn in display order.
-@(private)
-H265_Queued_Frame :: struct {
-	frame:  H265_Frame,
-	planes: [3][]u8,
-	id:     i64,
-}
-// A submitted picture until the hardware returns it.
-@(private)
-H265_Pending :: struct {
-	frame: H265_Frame, // without planes
-	id:    i64,
 }
 // A picture in the decoded picture buffer as C.5.2 models it in decode
 // order: the model decides display order, and the samples follow when the
@@ -45,7 +29,8 @@ H265_Slot :: struct {
 // Syntax, POC and reference-set derivation use the native HEVC owners. This
 // frontend assembles pictures, associates their POCs with GPU slots, and
 // orders output by the bumping process of C.5.2.
-// Outputs borrow callback storage; consume or copy before returning.
+// decode_h265_nal takes the stream; receive_h265_frame takes the pictures, in
+// display order, into the caller's buffer.
 H265_Decoder :: struct {
 	config:                                                    H265_Decoder_Config,
 	backend:                                                   Decoder,
@@ -65,10 +50,8 @@ H265_Decoder :: struct {
 	packet:                                                    [dynamic]u8,
 	slice_offsets:                                             [dynamic]u32,
 	slots:                                                     [16]H265_Slot,
-	held:                                                      [dynamic]H265_Queued_Frame,
-	in_flight:                                                 [dynamic]H265_Pending, // submitted, in order
+	output:                                                    Output_Queue, // pictures by id; display holds what the model has output
 	dpb:                                                       [dynamic]H265_Entry,
-	display:                                                   [dynamic]i64, // ids the model has output, not yet shown
 	next_id:                                                   i64,
 	// The active SPS's max_num_reorder_pics, max_latency_increase_plus1, max_dec_pic_buffering + 1.
 	max_reorder, max_latency, max_dpb:                         int,
@@ -91,22 +74,13 @@ init_h265_decoder :: proc(d: ^H265_Decoder, config: H265_Decoder_Config) -> Erro
 	return .None
 }
 
-@(private)
-h265_free_queued :: proc(q: ^H265_Queued_Frame) {
-	for plane in q.planes do delete(plane)
-	q^ = {}
-}
-
 destroy_h265_decoder :: proc(d: ^H265_Decoder) {
 	if d == nil do return
 	if d.has_pending do hevc.destroy_slice_header(&d.pending)
 	for &s, i in d.sps do if d.has_sps[i] do hevc.destroy_sps(&s)
 	for &p, i in d.pps do if d.has_pps[i] do hevc.destroy_pps(&p)
-	for &q in d.held do h265_free_queued(&q)
-	delete(d.held)
-	delete(d.in_flight)
+	output_destroy(&d.output)
 	delete(d.dpb)
-	delete(d.display)
 	delete(d.packet)
 	delete(d.slice_offsets)
 	hevc.destroy_nal_scratch(&d.syntax)
@@ -122,7 +96,7 @@ h265_bump :: proc(d: ^H265_Decoder) -> bool {
 	for e, i in d.dpb do if e.output && (best < 0 || e.poc < d.dpb[best].poc) do best = i
 	if best < 0 do return false
 	d.dpb[best].output = false
-	append(&d.display, d.dpb[best].id)
+	append(&d.output.display, d.dpb[best].id)
 	h265_remove_unused(d)
 	return true
 }
@@ -153,31 +127,27 @@ h265_full :: proc(d: ^H265_Decoder, include_buffering: bool) -> bool {
 // Whether a picture will still be shown: queued for display, or waiting in the model.
 @(private)
 h265_awaited :: proc(d: ^H265_Decoder, id: i64) -> bool {
-	for e in d.display do if e == id do return true
+	if output_due(&d.output, id) do return true
 	for e in d.dpb do if e.id == id && e.output do return true
 	return false
 }
 
-// Shows held pictures while the next in display order is held, and drops
-// those the model will never show.
+// Drops the pictures the model will never show.
 @(private)
-h265_emit :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: rawptr) {
-	outer: for len(d.display) > 0 {
-		for &q, i in d.held {
-			if q.id != d.display[0] do continue
-			ordered_remove(&d.display, 0)
-			if receiver != nil do receiver(q.frame, user)
-			h265_free_queued(&q)
-			ordered_remove(&d.held, i)
-			continue outer
-		}
-		break
+h265_prune :: proc(d: ^H265_Decoder) {
+	for i := 0; i < len(d.output.pictures); {
+		if h265_awaited(d, d.output.pictures[i].id) {i += 1; continue}
+		output_drop(&d.output, &d.backend, i)
 	}
-	for i := 0; i < len(d.held); {
-		if h265_awaited(d, d.held[i].id) {i += 1; continue}
-		h265_free_queued(&d.held[i])
-		ordered_remove(&d.held, i)
-	}
+}
+
+// Writes the next picture in display order into the caller's `into`,
+// resized to the frame; `ready` is false when none is due yet. Call it after
+// each decode_h265_nal and flush_h265_decoder until it is.
+receive_h265_frame :: proc(d: ^H265_Decoder, into: ^[dynamic]u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+	if d == nil || !d.initialized || d.failed do return {}, false, .Invalid_Argument
+	defer if err != .None && err != .Out_Of_Memory && err != .Invalid_Argument do d.failed = true
+	return output_receive(&d.output, &d.backend, into, false)
 }
 
 @(private)
@@ -222,6 +192,8 @@ h265_ensure_backend :: proc(
 			   d.backend.config.profile_idc != int(s.ptl.profile_idc) ||
 			   d.backend.config.dpb_slots != slots) {
 		if !reset do return .Unsupported
+		// Pictures still awaited outlive the session in host buffers.
+		if err := output_end_session(&d.output, &d.backend); err != .None do return err
 		destroy_decoder(&d.backend)
 		d.parameters_dirty = true
 	}
@@ -260,7 +232,7 @@ h265_ensure_backend :: proc(
 }
 
 @(private)
-h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: rawptr) -> Error {
+h265_finish_picture :: proc(d: ^H265_Decoder) -> Error {
 	if !d.has_pending do return .None
 	header := &d.pending
 	p := &d.pps[header.pps_id]
@@ -269,13 +241,11 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: raw
 	d.max_reorder, d.max_latency, d.max_dpb = int(s.max_num_reorder_pics), int(s.max_latency_increase), int(s.max_dec_pic_buffering) + 1
 	no_rasl := hevc.nal_type_is_irap(d.pending_type) && d.skip_rasl
 	if no_rasl {
-		// Pictures still on the GPU belong before the reset.
-		if err := h265_drain_backend(d, receiver, user); err != .None do return err
 		// C.5.2.2: a random access point that starts decoding either releases
 		// the buffer or outputs all of it first; a CRA always releases.
 		if !header.no_output_of_prior_pics && d.pending_type != .CRA_NUT do for h265_bump(d) {}
 		clear(&d.dpb)
-		h265_emit(d, receiver, user)
+		h265_prune(d)
 		d.slots = {}
 		d.poc = {}
 	}
@@ -330,7 +300,7 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: raw
 		}
 		h265_remove_unused(d)
 		for h265_full(d, true) do if !h265_bump(d) do break
-		h265_emit(d, receiver, user)
+		h265_prune(d)
 	}
 	if err := h265_ensure_backend(d, v, s, p, no_rasl); err != .None do return err
 	setup := -1
@@ -390,7 +360,8 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: raw
 		ref_count += 1
 	}
 	picture.references = references[:ref_count]
-	decoded, ready, err := decode_picture(&d.backend, d.packet[:], picture)
+	if err := output_make_room(&d.output, &d.backend); err != .None do return err
+	number, err := decode_picture(&d.backend, d.packet[:], picture)
 	if err != .None do return err
 	d.slots[setup] = {
 		poc  = poc,
@@ -407,9 +378,11 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: raw
 	coded_width, coded_height := d.backend.config.width, d.backend.config.height
 	id := d.next_id
 	d.next_id += 1
-	append(&d.in_flight, H265_Pending {
-		id = id,
-		frame = {
+	output_add(
+		&d.output,
+		id,
+		number,
+		{
 			width = int(hevc.sps_cropped_width(s)),
 			height = int(hevc.sps_cropped_height(s)),
 			bit_depth = d.backend.config.bit_depth,
@@ -419,14 +392,13 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: raw
 			crop_x = int(s.conf_win_left) * 2,
 			crop_y = int(s.conf_win_top) * 2,
 		},
-	})
+	)
 	// C.5.2.3: store the picture, then output what the limits no longer let wait.
 	output := header.pic_output_flag
 	if output do for &e in d.dpb do if e.output do e.latency += 1
 	append(&d.dpb, H265_Entry{id = id, poc = poc, reference = true, output = output})
 	for h265_full(d, false) do if !h265_bump(d) do break
-	if ready do h265_receive(d, decoded, receiver, user)
-	h265_emit(d, receiver, user)
+	h265_prune(d)
 	hevc.destroy_slice_header(&d.pending)
 	d.has_pending = false
 	clear(&d.packet)
@@ -434,52 +406,9 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: raw
 	return .None
 }
 
-// A picture back from the hardware, the oldest submitted: shown now when it
-// is next in display order, copied and held while it is still awaited, and
-// dropped otherwise.
-@(private)
-h265_receive :: proc(d: ^H265_Decoder, decoded: Decoder_Frame, receiver: H265_Receiver, user: rawptr) {
-	h265_emit(d, receiver, user) // held pictures due before this one
-	p := d.in_flight[0]
-	ordered_remove(&d.in_flight, 0)
-	frame := p.frame
-	frame.storage_bits, frame.strides = decoded.storage_bits, decoded.strides
-	crop_planes(&frame, decoded.planes)
-	if len(d.display) > 0 && d.display[0] == p.id {
-		ordered_remove(&d.display, 0)
-		if receiver != nil do receiver(frame, user)
-		return
-	}
-	if !h265_awaited(d, p.id) do return
-	q := H265_Queued_Frame {
-		frame = frame,
-		id    = p.id,
-	}
-	for plane, i in decoded.planes do q.planes[i] = slice.clone(plane)
-	crop_planes(&q.frame, q.planes)
-	append(&d.held, q)
-}
-
-// Receives every picture still in flight.
-@(private)
-h265_drain_backend :: proc(d: ^H265_Decoder, receiver: H265_Receiver, user: rawptr) -> Error {
-	if !d.backend.initialized do return .None
-	for {
-		decoded, ready, err := finish_decoder(&d.backend)
-		if err != .None do return err
-		if !ready do return .None
-		h265_receive(d, decoded, receiver, user)
-	}
-}
-
-decode_h265_nal :: proc(
-	d: ^H265_Decoder,
-	data: []u8,
-	receiver: H265_Receiver,
-	user: rawptr,
-) -> (
-	err: Error,
-) {
+// Takes one NAL unit (without start code). Pictures it completes become due
+// in display order: take them with receive_h265_frame.
+decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None && err != .Busy do d.failed = true
 	nal, ok := hevc.parse_nal_into(data, &d.syntax)
@@ -487,7 +416,7 @@ decode_h265_nal :: proc(
 	if nal.layer_id != 0 do return .None
 	#partial switch nal.type {
 	case .VPS_NUT, .SPS_NUT, .PPS_NUT:
-		if err = h265_finish_picture(d, receiver, user); err != .None do return
+		if err = h265_finish_picture(d); err != .None do return
 		#partial switch nal.type {
 		case .VPS_NUT:
 			value, good := hevc.parse_vps(nal.rbsp)
@@ -509,11 +438,11 @@ decode_h265_nal :: proc(
 	case .EOS_NUT, .EOB_NUT:
 		// The next picture starts afresh (8.1.3): a random access point with
 		// NoRaslOutputFlag, whose C.5.2.2 rules decide what still waiting is shown.
-		if err = h265_finish_picture(d, receiver, user); err != .None do return
+		if err = h265_finish_picture(d); err != .None do return
 		d.seen_picture = false
 		return .None
 	case .AUD_NUT:
-		return h265_finish_picture(d, receiver, user)
+		return h265_finish_picture(d)
 	case:
 	}
 	if !hevc.nal_type_is_vcl(nal.type) do return .None
@@ -527,7 +456,7 @@ decode_h265_nal :: proc(
 	header, good_header := hevc.parse_slice_header(nal.rbsp, nal.type, s, p)
 	if !good_header do return .Invalid_Argument
 	if header.first_slice_segment_in_pic {
-		if err = h265_finish_picture(d, receiver, user);
+		if err = h265_finish_picture(d);
 		   err != .None {hevc.destroy_slice_header(&header); return}
 		if !d.seen_picture &&
 		   !hevc.nal_type_is_irap(
@@ -558,18 +487,13 @@ decode_h265_nal :: proc(
 	return .None
 }
 
-flush_h265_decoder :: proc(
-	d: ^H265_Decoder,
-	receiver: H265_Receiver,
-	user: rawptr,
-) -> (
-	err: Error,
-) {
+// Ends the stream: every picture still waiting becomes due.
+flush_h265_decoder :: proc(d: ^H265_Decoder) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None && err != .Busy do d.failed = true
-	if err = h265_finish_picture(d, receiver, user); err != .None do return
+	if err = h265_finish_picture(d); err != .None do return
 	for h265_bump(d) {}
-	if err = h265_drain_backend(d, receiver, user); err != .None do return
-	h265_emit(d, receiver, user)
+	h265_prune(d)
+	output_flush(&d.output, &d.backend)
 	return .None
 }
