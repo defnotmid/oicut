@@ -25,12 +25,12 @@ for _ in 0 ..< a.frame_count {
 }
 ```
 
-- **`decode`:** the first frame as stb_image gives it, the suite's reference.
-  Where the frame doesn't reach and the background index is above zero, the
-  background colour is filled in; in a first frame whose data ends early,
-  that is every pixel the data never reached (a coded pixel of the
-  transparent colour stays clear). stb swaps red and blue there; oicut writes
-  the colour from the table.
+- **`decode`:** the first frame as browsers show it, which is `Animation`'s
+  first frame: the frame's opaque pixels on a transparent canvas. Where the
+  frame doesn't reach, or its data ends early, stays transparent, and the
+  background colour is ignored. stb_image 2.34 instead starts a first frame
+  without a transparent colour from the background colour; 2.30 did so
+  wherever the background index was above zero, with red and blue swapped.
 - **`Animation`:** frames composited as browsers show them. The canvas starts
   transparent. A Background disposal clears the frame's rectangle to
   transparent, and Previous restores what the frame covered. The background
@@ -38,7 +38,8 @@ for _ in 0 ..< a.frame_count {
   is not a reference: its dispose-3 reads before its buffer.
 
 `tests/image_check.sh` runs these checks:
-- every GIF fixture's first frame against stb_image: identical;
+- every GIF fixture's first frame against stb_image: identical, except where
+  oicut is transparent and stb shows the background colour;
 - every animation frame against Chromium's `ImageDecoder` (each disposal on
   partial transparent frames, local and global tables): identical;
 - a fuzz pass under AddressSanitizer.

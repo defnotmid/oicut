@@ -19,7 +19,7 @@ file :: proc(format, size: string, body: []u8) -> [dynamic]u8 {
 @(test)
 flat_scanlines :: proc(t: ^testing.T) {
 	// 2x2, stored flat (narrower than 8): exponent 0 is black, 136 is the
-	// mantissa itself, 1 the smallest (subnormal) scale, 255 the largest.
+	// mantissa plus a half, 1 the smallest (subnormal) scale, 255 the largest.
 	body := []u8{1, 2, 3, 136, 9, 9, 9, 0, 128, 64, 1, 1, 255, 0, 1, 255}
 	data := file("FORMAT=32-bit_rle_rgbe", "-Y 2 +X 2", body)
 	defer delete(data)
@@ -29,7 +29,12 @@ flat_scanlines :: proc(t: ^testing.T) {
 	pixels: [16]f32
 	testing.expect_value(t, decode_into(data[:], pixels[:]), Error.None)
 	small, large := math.ldexp_f32(1, -135), math.ldexp_f32(1, 119)
-	want := [16]f32{1, 2, 3, 1, 0, 0, 0, 1, 128 * small, 64 * small, small, 1, 255 * large, 0, large, 1}
+	want := [16]f32{
+		1.5, 2.5, 3.5, 1,
+		0, 0, 0, 1,
+		128.5 * small, 64.5 * small, 1.5 * small, 1,
+		255.5 * large, 0.5 * large, 1.5 * large, 1,
+	}
 	testing.expect_value(t, pixels, want)
 }
 
@@ -55,7 +60,7 @@ rle_scanlines :: proc(t: ^testing.T) {
 	g := [8]f32{1, 2, 3, 7, 7, 7, 7, 7}
 	for y in 0 ..< 2 do for x in 0 ..< 8 {
 		s: f32 = x < 4 ? 1 : 2
-		testing.expect_value(t, pixels[y * 8 + x], [4]f32{10 * s, g[x] * s, f32(x) * s, 1})
+		testing.expect_value(t, pixels[y * 8 + x], [4]f32{10.5 * s, (g[x] + 0.5) * s, (f32(x) + 0.5) * s, 1})
 	}
 }
 
@@ -71,7 +76,7 @@ scales_are_powers_of_two :: proc(t: ^testing.T) {
 	testing.expect_value(t, decode_into(data[:], ([^]f32)(&pixels)[:256 * 4]), Error.None)
 	for e in 0 ..< 256 {
 		f := e == 0 ? 0 : math.ldexp_f32(1, e - 136)
-		testing.expect_value(t, pixels[e], [4]f32{255 * f, f, 0, 1})
+		testing.expect_value(t, pixels[e], [4]f32{255.5 * f, 1.5 * f, 0.5 * f, 1})
 	}
 }
 

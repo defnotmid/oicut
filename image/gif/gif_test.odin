@@ -305,28 +305,29 @@ short_frames_leave_the_rest :: proc(t: ^testing.T) {
 	}
 }
 
-// A first frame that ends early leaves the rest of the canvas in the background
-// colour, inside its rectangle too: as stb.
+// A first frame that ends early leaves the rest of the canvas transparent,
+// inside its rectangle too; the background colour is ignored, as browsers
+// ignore it.
 @(test)
-short_first_frames_show_the_background :: proc(t: ^testing.T) {
+short_first_frames_stay_transparent :: proc(t: ^testing.T) {
 	white: [6]u8
 	for i in 0 ..< 6 do white[i] = 3
 	frames := [1]Test_Frame{{width = 4, height = 4, indices = white[:], transparent = -1}}
 	data := write(4, 4, 0, frames[:])
 	defer delete(data)
 	data[11] = 1 // the logical screen's background index: green
-	want := picture("WWWW WWGG GGGG GGGG")
+	want := picture("WWWW WW.. .... ....")
 	defer delete(want)
 	img, err := decode(data[:])
 	testing.expect_value(t, err, Error.None)
-	testing.expect(t, slice.equal(img.pixels, want[:]))
+	testing.expectf(t, slice.equal(img.pixels, want[:]), "%v", img.pixels)
 	destroy_image(&img)
 }
 
-// A coded pixel of the transparent colour in a first frame that ends early
-// stays clear: stb gives the background only to pixels the data never reached.
+// A coded pixel of the transparent colour shows what lies under it: in a
+// first frame, the transparent canvas.
 @(test)
-short_first_frames_keep_coded_transparency :: proc(t: ^testing.T) {
+coded_transparency_shows_the_canvas :: proc(t: ^testing.T) {
 	indices := [6]u8{3, 0, 3, 3, 0, 3}
 	frames := [1]Test_Frame{{width = 4, height = 4, indices = indices[:], transparent = 0}}
 	data := write(4, 4, 0, frames[:])
@@ -335,18 +336,18 @@ short_first_frames_keep_coded_transparency :: proc(t: ^testing.T) {
 	img, err := decode(data[:])
 	testing.expect_value(t, err, Error.None)
 	defer destroy_image(&img)
-	want := picture("W.WW .WGG GGGG GGGG")
+	want := picture("W.WW .W.. .... ....")
 	defer delete(want)
 	testing.expectf(t, slice.equal(img.pixels, want[:]), "%v", img.pixels)
 
-	// Interlaced, on the background-filled canvas: the data covers row 0
-	// (pass 1) and half of row 2 (pass 3; pass 2's row 4 does not exist).
+	// Interlaced, on a green canvas: the data covers row 0 (pass 1) and half
+	// of row 2 (pass 3; pass 2's row 4 does not exist).
 	colours := [?]u8{255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255}
 	f := Frame_Record{width = 4, height = 4, interlaced = true, palette = colours[:], transparent = 0}
 	canvas := picture("GGGG GGGG GGGG GGGG")
 	defer delete(canvas)
-	draw(canvas[:], 4, &f, indices[:], clear = true)
-	want_interlaced := picture("W.WW GGGG .WGG GGGG")
+	draw(canvas[:], 4, &f, indices[:])
+	want_interlaced := picture("WGWW GGGG GWGG GGGG")
 	defer delete(want_interlaced)
 	testing.expectf(t, slice.equal(canvas[:], want_interlaced[:]), "interlaced: %v", canvas[:])
 }

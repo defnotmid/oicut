@@ -61,20 +61,31 @@ main :: proc() {
 			if psnr < worst_psnr do worst_psnr, worst_file = psnr, name
 			verdict = fmt.tprintf("%s PSNR %.2f dB", ok ? "ok  " : "FAIL", psnr)
 		} else {
-			// stb fills a GIF's background with red and blue swapped; oicut
-			// writes the table's colour (gif.decode).
+			// stb starts a GIF's first frame without a transparent colour
+			// from the logical screen's background colour (black past the
+			// global table); oicut, as browsers, leaves those pixels
+			// transparent (gif.decode).
 			gif_file := image.format_of(data) == .GIF
-			swapped := 0
+			background: [4]u8
+			if gif_file {
+				index, table := int(data[11]), data[10] & 0x80 != 0 ? 3 << (data[10] & 7 + 1) : 0
+				if index * 3 + 3 <= table && 13 + table <= len(data) {
+					c := data[13 + index * 3:][:3]
+					background.rgb = {c[0], c[1], c[2]}
+				}
+				background.a = 255
+			}
+			filled := 0
 			first := -1
 			for i := 0; i < len(img.pixels); i += 4 {
 				a, b := img.pixels[i:][:4], expected[i:][:4]
 				if string(a) == string(b) do continue
-				if gif_file && a[3] == 255 && a[0] == b[2] && a[1] == b[1] && a[2] == b[0] {swapped += 1; continue}
+				if gif_file && string(a) == "\x00\x00\x00\x00" && string(b) == string(background[:]) {filled += 1; continue}
 				first = i
 				break
 			}
 			if first < 0 {
-				verdict = swapped > 0 ? fmt.tprintf("ok   identical but %d background pixels stb swaps", swapped) : "ok   identical"
+				verdict = filled > 0 ? fmt.tprintf("ok   identical but %d pixels stb fills with the background", filled) : "ok   identical"
 			} else {
 				p := first / 4
 				verdict = fmt.tprintf("FAIL pixel (%d, %d): %v, stb %v", p % int(w), p / int(w), img.pixels[p * 4:][:4], expected[p * 4:][:4])

@@ -6,8 +6,10 @@ stb_image's `stbi_loadf` reads it, the suite's reference:
   and the standard `-Y height +X width` orientation. Other header lines
   (`EXPOSURE`, `GAMMA`, comments) are ignored, as stb ignores them.
 - **Scanlines:** RLE (widths 8 to 32767) and flat, decided per scanline.
-- **Samples:** each mantissa times 2^(exponent − 136). `f32` holds every RGBE
-  value exactly, so the decode is lossless. An exponent of 0 is black.
+- **Samples:** each mantissa plus a half, times 2^(exponent − 136): the middle
+  of the step the stored value stands for, as Radiance's own `colr_color` and
+  stb_image 2.34 decode it (2.30 left out the half). `f32` holds every result
+  exactly. An exponent of 0 is black.
 - **Refused, as stb refuses them:** XYZE, a missing `FORMAT` line and the other
   seven orientations. Old-style RLE (repeat counts in `1, 1, 1` pixels) is
   read as pixels, as stb and most readers do.

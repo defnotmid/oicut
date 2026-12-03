@@ -2,8 +2,10 @@
 // stb_image's stbi_loadf reads it (the suite's reference): the "#?RADIANCE"
 // or "#?RGBE" signature, FORMAT=32-bit_rle_rgbe, the standard
 // "-Y height +X width" orientation, and flat or RLE scanlines. A sample is
-// its mantissa times 2^(exponent - 136), which f32 holds exactly. XYZE and
-// the other orientations are refused, as stb refuses them.
+// its mantissa plus a half times 2^(exponent - 136), the middle of the step
+// it stands for, as Radiance's colr_color and stb_image 2.34 take it;
+// f32 holds it exactly. XYZE and the other orientations are refused, as stb
+// refuses them.
 package hdr
 
 import "core:slice"
@@ -82,14 +84,14 @@ decode_into :: proc(data: []u8, pixels: []f32) -> Error {
 	return .None
 }
 
-// RGBE to RGBA: each mantissa times its pixel's scale, alpha 1. The RGBE
-// may lie in `row`'s memory past the pixel being written.
+// RGBE to RGBA: each mantissa plus a half times its pixel's scale, alpha 1.
+// The RGBE may lie in `row`'s memory past the pixel being written.
 @(private)
 convert :: proc "contextless" (row: [][4]f32, rgbe: [][4]u8, scale: ^[256]f32) #no_bounds_check {
 	for &p, i in row {
 		c := rgbe[i]
 		f := scale[c[3]]
-		p = {f32(c[0]) * f, f32(c[1]) * f, f32(c[2]) * f, 1}
+		p = {(f32(c[0]) + 0.5) * f, (f32(c[1]) + 0.5) * f, (f32(c[2]) + 0.5) * f, 1}
 	}
 }
 

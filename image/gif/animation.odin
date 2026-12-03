@@ -6,8 +6,8 @@ import "core:mem"
 // the canvas starts transparent, and each frame is drawn over what the
 // previous frame left after its disposal (kept, its rectangle cleared to
 // transparent, or restored to what it covered). Browsers ignore the
-// background colour, so the animation does too; decode's still keeps
-// stb_image's first frame instead (see decode).
+// background colour, so the animation does too; decode's still is this first
+// frame.
 //
 //	a: gif.Animation
 //	gif.init_animation(&a, data) or_return

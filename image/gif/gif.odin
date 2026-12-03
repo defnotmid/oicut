@@ -3,11 +3,10 @@
 // LZW data starts), so decoding a frame is: LZW codes to colour indices in
 // display rows (interlace undone), then indices to pixels on a canvas.
 //
-// decode returns the first frame as stb_image gives it, the suite's
-// reference: on a transparent canvas, with the logical screen's background
-// colour (opaque) where the first frame does not reach when the background
-// index is above zero, and a pixel drawn only where its colour is opaque.
-// The animation (animation.odin) is composited as browsers show it.
+// Frames are composited as browsers show them (animation.odin): on a
+// transparent canvas, a pixel drawn only where its colour is opaque, the
+// logical screen's background colour ignored. decode returns the first frame
+// so composited.
 package gif
 
 import "core:mem"
@@ -55,7 +54,6 @@ Frame_Record :: struct {
 Parse :: struct {
 	using features: Features,
 	global:         []u8, // the global colour table, 3 bytes per entry
-	background:     int, // the logical screen's background colour index
 	frames:         [dynamic]Frame_Record,
 }
 
@@ -73,7 +71,6 @@ parse :: proc(data: []u8, allocator := context.allocator) -> (p: Parse, err: Err
 	u16_at :: #force_inline proc(d: []u8, at: int) -> int {return int(d[at]) | int(d[at + 1]) << 8}
 	p.width, p.height = u16_at(data, 6), u16_at(data, 8)
 	flags := data[10]
-	p.background = int(data[11])
 	at := 13
 	if flags & 0x80 != 0 {
 		n := 3 << (flags & 7 + 1)
@@ -158,7 +155,7 @@ skip_sub_blocks :: proc(data: []u8, start: int) -> (at: int, err: Error) {
 	}
 }
 
-// The first frame, as stb_image decodes it.
+// The first frame, as a browser shows it.
 decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: Error) {
 	ft := get_features(data) or_return
 	pixels, perr := make([]u8, ft.width * ft.height * 4, allocator)
@@ -180,29 +177,10 @@ decode_into :: proc(data: []u8, pixels: []u8) -> Error {
 	if ierr != nil do return .Out_Of_Memory
 	defer delete(indices, context.temp_allocator)
 	coded := decode_lzw(data, f.raster, indices) or_return
-	// A transparent canvas; the frame draws only its opaque pixels.
+	// As Animation's first frame: a transparent canvas, the frame's opaque
+	// pixels drawn on it.
 	mem.zero_slice(pixels[:p.width * p.height * 4])
-	// As stb: what the first frame does not reach, or ends before, is the
-	// background colour (black without a global table), opaque. stb swaps its
-	// red and blue there; this writes the colour as the table gives it.
-	short := coded < f.width * f.height
-	if p.background > 0 && (short || f.width < p.width || f.height < p.height) {
-		c := [4]u8{0, 0, 0, 255}
-		if p.background * 3 + 3 <= len(p.global) do c.rgb = {p.global[p.background * 3], p.global[p.background * 3 + 1], p.global[p.background * 3 + 2]}
-		canvas := slice.reinterpret([][4]u8, pixels)
-		for y in 0 ..< p.height {
-			row := canvas[y * p.width:][:p.width]
-			if short || y < f.y || y >= f.y + f.height {
-				slice.fill(row, c)
-			} else {
-				slice.fill(row[:f.x], c)
-				slice.fill(row[f.x + f.width:], c)
-			}
-		}
-	}
-	// Every coded pixel is the frame's, a transparent one too: stb gives the
-	// background only to pixels the data never reached.
-	draw(pixels, p.width, f, indices[:coded], clear = true)
+	draw(pixels, p.width, f, indices[:coded])
 	return .None
 }
 
@@ -212,12 +190,11 @@ destroy_image :: proc(img: ^Image, allocator := context.allocator) {
 }
 
 // Draws a frame's colour indices, as coded, onto an RGBA canvas `canvas_width`
-// wide, a pixel only where its colour is opaque, or with `clear` every coded
-// pixel, the others as transparent black: an interlaced frame's rows come in
-// four passes. A frame whose data ended early leaves the rest of its rectangle
-// as it was, as stb does.
+// wide, a pixel only where its colour is opaque: an interlaced frame's rows
+// come in four passes. A frame whose data ended early leaves the rest of its
+// rectangle as it was.
 @(private)
-draw :: proc(canvas: []u8, canvas_width: int, f: ^Frame_Record, indices: []u8, clear := false) #no_bounds_check {
+draw :: proc(canvas: []u8, canvas_width: int, f: ^Frame_Record, indices: []u8) #no_bounds_check {
 	// The frame's colours as RGBA, transparent black where nothing is drawn:
 	// the transparent index and indices past the table.
 	colours: [256][4]u8
@@ -232,13 +209,9 @@ draw :: proc(canvas: []u8, canvas_width: int, f: ^Frame_Record, indices: []u8, c
 		for y := pass[0]; y < f.height && at < len(indices); y += pass[1] {
 			n := min(f.width, len(indices) - at)
 			dst := pixels[(f.y + y) * canvas_width + f.x:][:n]
-			if clear {
-				for v, i in indices[at:][:n] do dst[i] = colours[v]
-			} else {
-				for v, i in indices[at:][:n] {
-					c := colours[v]
-					if c.a != 0 do dst[i] = c
-				}
+			for v, i in indices[at:][:n] {
+				c := colours[v]
+				if c.a != 0 do dst[i] = c
 			}
 			at += n
 		}
