@@ -1,6 +1,6 @@
 package h265_decoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import enc "../encoder"
 import "core:testing"
 
@@ -470,9 +470,9 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 
 	for threads, run in ([]int{0, 1, 2, 3}) {
 		// The pool belongs to the caller (here the test): the encoder only
-		// ever sees the Work_Pool interface.
-		pool: common.Static_Pool
-		if threads > 0 do common.init_static_pool(&pool, threads)
+		// ever sees its work.Pool.
+		pool: work.Pool
+		if threads > 0 do work.pool_init(&pool, threads)
 
 		cfg := enc.Config {
 			width       = w,
@@ -485,7 +485,7 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 			tiles_cols  = 2,
 			tiles_rows  = 2,
 			b_frames    = true,
-			pool        = threads > 0 ? &pool.work_pool : nil,
+			pool        = threads > 0 ? &pool : nil,
 			capture_rec = true,
 		}
 
@@ -585,7 +585,7 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 		delete(pics)
 
 		enc.destroy_encoder(&e)
-		if threads > 0 do common.destroy_static_pool(&pool)
+		if threads > 0 do work.pool_destroy(&pool)
 	}
 }
 

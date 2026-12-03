@@ -1,6 +1,6 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
 import h264 "../video/h264"
 import avc_enc "../video/h264/encoder"
 import "core:fmt"
@@ -15,9 +15,9 @@ fill :: proc(buf: ^h264.YUV_Buffer, frame: int) {
 }
 
 main :: proc() {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	for gop in ([2]int{7, 1000}) do for bitrate in ([2]int{0, 150}) {
 		config := avc_enc.Encoder_Config {
 			width               = 66,
@@ -57,7 +57,7 @@ main :: proc() {
 			// An interrupted IDR must not discard references or append SPS/PPS.
 			fill(&src, 99)
 			assert(avc_enc.begin_encode_frame(&st, src.y, src.u, src.v, src.y_stride, src.uv_stride, true) == .None)
-			_, err := avc_enc.advance_encode_frame(&st, 1, &pool.work_pool)
+			_, err := avc_enc.advance_encode_frame(&st, 1, &pool)
 			assert(err == .None)
 			assert(avc_enc.commit_encode_frame(&st, &out) != .None)
 			avc_enc.cancel_encode_frame(&st)
@@ -66,7 +66,7 @@ main :: proc() {
 				fill(&src, f)
 				assert(avc_enc.begin_encode_frame(&st, src.y, src.u, src.v, src.y_stride, src.uv_stride, f % gop == 0) == .None)
 				for {
-					ready, step_err := avc_enc.advance_encode_frame(&st, 1 + f % 3, &pool.work_pool)
+					ready, step_err := avc_enc.advance_encode_frame(&st, 1 + f % 3, &pool)
 					assert(step_err == .None)
 					if ready do break
 				}
@@ -128,7 +128,7 @@ main :: proc() {
 				src.uv_stride,
 				frame % 7 == 0,
 				&ob,
-				&pool.work_pool,
+				&pool,
 			) ==
 			.None,
 		)

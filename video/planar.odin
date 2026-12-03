@@ -1,6 +1,6 @@
 package video
 
-import common "../common"
+import work "deps:oplat/work"
 import media "../media"
 import "core:slice"
 
@@ -33,8 +33,9 @@ Planar :: struct {
 
 // The reader's conversion of a planar frame to RGBA8 (width x height x 4
 // bytes), including tone mapping for HDR. On `pool` it runs in bands. `dst`
-// must not overlap the planes.
-planar_to_rgba :: proc(p: Planar, #no_alias dst: []u8, premultiplied := false, pool: ^common.Work_Pool = nil) {
+// must not overlap the planes. stopped: a stop (oplat:work) left `dst` part
+// converted.
+planar_to_rgba :: proc(p: Planar, #no_alias dst: []u8, premultiplied := false, pool: ^work.Pool = nil) -> (stopped: bool) {
 	job := Convert_Job {
 		frame = {
 			width = p.width,
@@ -50,7 +51,7 @@ planar_to_rgba :: proc(p: Planar, #no_alias dst: []u8, premultiplied := false, p
 	cache: Conversion_Cache
 	defer free(cache.tone)
 	prepare_conversion(&cache, &job, p.color)
-	run_bands(&job, pool)
+	return run_bands(&job, pool)
 }
 
 // Coefficients or a tone map, rebuilt when the colour or depth changes.
@@ -103,13 +104,11 @@ prepare_conversion :: proc(c: ^Conversion_Cache, job: ^Convert_Job, color: media
 }
 
 @(private)
-run_bands :: proc(job: ^Convert_Job, pool: ^common.Work_Pool) {
+run_bands :: proc(job: ^Convert_Job, pool: ^work.Pool) -> (stopped: bool) {
 	bands := (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
-	if pool != nil && bands > 1 {
-		pool.run(pool, bands, convert_bands, job)
-	} else {
-		convert_bands(job, 0, bands)
-	}
+	if pool != nil && bands > 1 do return work.run(pool, bands, convert_bands, job)
+	convert_bands(job, 0, bands)
+	return false
 }
 
 // Bytes a frame's planes take in planar output.

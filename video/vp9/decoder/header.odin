@@ -80,9 +80,7 @@ uncompressed_header :: proc(d: ^Decoder, data: []u8) -> Error {
 		h.uncompressed_size = (r.pos + 7) / 8
 		return .None
 	}
-	d.last_frame_type = d.frame_type
 	h.frame_type = f(&r, 1)
-	d.frame_type = h.frame_type
 	h.show_frame = f(&r, 1) == 1
 	h.error_resilient = f(&r, 1) == 1
 	if h.frame_type == 0 {
@@ -264,11 +262,11 @@ compute_image_size :: proc(d: ^Decoder) {
 	h := &d.h
 	h.mi_cols, h.mi_rows = (h.width + 7) >> 3, (h.height + 7) >> 3
 	h.sb64_cols, h.sb64_rows = (h.mi_cols + 7) >> 3, (h.mi_rows + 7) >> 3
+	// The previous frame is the last one decode_frame finished: a frame dropped
+	// on an error or a stop leaves no trace.
 	same := d.sized && h.width == d.last_width && h.height == d.last_height
 	if !same do d.clear_segment_map = true
 	h.use_prev_mvs = same && d.last_show_frame && !h.error_resilient && !h.intra_only && h.frame_type != 0
-	d.sized = true
-	d.last_width, d.last_height = h.width, h.height
 }
 
 @(private)

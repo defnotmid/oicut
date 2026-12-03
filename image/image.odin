@@ -7,8 +7,8 @@
 // Writing is PNG (png/encoder).
 package oicut_image
 
+import work "deps:oplat/work"
 import bmp "./bmp"
-import common "../common"
 import gif "./gif"
 import hdr "./hdr"
 import jpeg "./jpeg"
@@ -39,6 +39,7 @@ Error :: enum {
 	Unsupported, // not an image this package decodes
 	Invalid,     // malformed or truncated
 	Out_Of_Memory,
+	Stopped,     // the stop flag of the job it ran in cut its work short
 }
 
 Info :: struct {
@@ -115,7 +116,7 @@ info :: proc(data: []u8) -> (i: Info, err: Error) {
 // Decodes the image (an animation's first frame) to RGBA8 straight alpha,
 // allocated with `allocator`; free it with destroy_image. HDR is float:
 // decode_float_into.
-decode :: proc(data: []u8, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (img: Image, err: Error) {
+decode :: proc(data: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> (img: Image, err: Error) {
 	i := info(data) or_return
 	if i.format == .HDR do return img, .Unsupported
 	pixels, aerr := make([]u8, i.width * i.height * 4, allocator)
@@ -129,7 +130,7 @@ decode :: proc(data: []u8, pool: ^common.Work_Pool = nil, allocator := context.a
 
 // Decodes into `pixels`, width * height * 4 bytes the caller owns (sized
 // from info). Scratch comes from `allocator` and is freed before returning.
-decode_into :: proc(data: []u8, pixels: []u8, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> Error {
+decode_into :: proc(data: []u8, pixels: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> Error {
 	switch format := format_of(data); format {
 	case .Unknown:
 		return .Unsupported

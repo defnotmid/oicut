@@ -15,12 +15,12 @@ fail=0
 pass() { printf '  %-48s ok\n' "$1"; }
 bad() { printf '  %-48s FAIL\n' "$1"; fail=1; }
 
-odin test container/webm
-odin test video -o:speed -define:OICUT_PATENTED=true
-odin build tests/movie_equal.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_equal"
-odin build tests/movie_alpha.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
-odin build tests/alpha_fuzz.odin -file -o:speed -define:OICUT_PATENTED=true -sanitize:address -out:"$work/alpha_fuzz"
-odin build tests/vp9_encode_check.odin -file -o:speed -out:"$work/vp9_encode_check"
+odin test container/webm -collection:deps="${OICUT_DEPS:-..}"
+odin test video -collection:deps="${OICUT_DEPS:-..}" -o:speed -define:OICUT_PATENTED=true
+odin build tests/movie_equal.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_equal"
+odin build tests/movie_alpha.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
+odin build tests/alpha_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -sanitize:address -out:"$work/alpha_fuzz"
+odin build tests/vp9_encode_check.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/vp9_encode_check"
 
 echo "== WebM chapters round trip and ffprobe oracle"
 "$work/vp9_encode_check" "$fx/chapters" 64 48 100 1 8 0 animation 5 > "$fx/chapters.log" 2>&1

@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .work/tmp .work/vp9-encode
 export TMPDIR="$PWD/.work/tmp"
-odin test video/vp9/encoder -vet -strict-style -out:.work/vp9-encode/encoder-test
-odin test container/webm -vet -strict-style -out:.work/vp9-encode/webm-test
-odin test video/vp9 -vet -strict-style -out:.work/vp9-encode/shared-test
-odin build tests/vp9_encode_check.odin -file -o:speed -vet -strict-style -out:.work/vp9-encode/check
+odin test video/vp9/encoder -collection:deps="${OICUT_DEPS:-..}" -vet -strict-style -out:.work/vp9-encode/encoder-test
+odin test container/webm -collection:deps="${OICUT_DEPS:-..}" -vet -strict-style -out:.work/vp9-encode/webm-test
+odin test video/vp9 -collection:deps="${OICUT_DEPS:-..}" -vet -strict-style -out:.work/vp9-encode/shared-test
+odin build tests/vp9_encode_check.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -vet -strict-style -out:.work/vp9-encode/check
 for size in '1 1' '7 5' '17 19' '64 64' '65 67' '257 73' '1025 67'; do
 	read -r w h <<< "$size"
 	for q in 0 1 32 100 255; do

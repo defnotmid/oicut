@@ -10,7 +10,7 @@
 // NAME.yuv and NAME.fmt); without one only consistency is checked.
 package movie_alpha
 
-import common "../common"
+import work "deps:oplat/work"
 import native "../media/native"
 import video "../video"
 import "core:fmt"
@@ -37,11 +37,11 @@ main :: proc() {
 	path := os.args[1]
 	threads := 1
 	if len(os.args) > 3 do threads, _ = strconv.parse_int(os.args[3])
-	pool: common.Static_Pool
+	pool: work.Pool
 	options: native.Options
 	if threads > 1 {
-		common.init_static_pool(&pool, threads - 1)
-		options.pool = &pool.work_pool
+		work.pool_init(&pool, threads - 1)
+		options.pool = &pool
 	}
 	config := video.Reader_Config {
 		preference     = .Native,

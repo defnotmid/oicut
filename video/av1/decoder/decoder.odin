@@ -6,7 +6,7 @@ package av1_decoder
 // superres, loop restoration, and film grain synthesis with `video/av1` and
 // `video/av1/encoder`.
 
-import common "../../../common"
+import work "deps:oplat/work"
 import av1 "../"
 import "core:mem"
 import "core:sync"
@@ -82,7 +82,7 @@ Ref_Slot :: struct {
 }
 
 Decoder :: struct {
-	pool:              ^common.Work_Pool,
+	pool:              ^work.Pool,
 	parser:            av1.Parser,
 	parsed_frames:     [dynamic]av1.Frame,
 	parsed_tiles:      [dynamic]av1.Tile,
@@ -128,7 +128,7 @@ Decoder :: struct {
 	seg_qm_level:       [3][av1.MAX_SEGMENTS]u8,
 }
 
-init_decoder :: proc(d: ^Decoder, pool: ^common.Work_Pool = nil) {
+init_decoder :: proc(d: ^Decoder, pool: ^work.Pool = nil) {
 	d^ = {}
 	d.pool = pool
 }
@@ -713,7 +713,7 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 				err:    Error,
 			}
 			b := Batch{d = d, h = h, data = data, tiles = tiles, shared = shared}
-			d.pool.run(d.pool, num_tiles, proc(ctx: rawptr, first, end: int) {
+			stopped := work.run(d.pool, num_tiles, proc(ctx: rawptr, first, end: int) {
 				b := (^Batch)(ctx)
 				for tile_num in first ..< end {
 					tile := b.tiles[tile_num]
@@ -730,6 +730,8 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 				}
 			}, &b)
 			if b.err != .None do return b.err
+			// As on an error, the references stay as they were.
+			if stopped do return .Stopped
 			if !h.disable_frame_end_update_cdf && int(h.tile_info.context_update_tile_id) < num_tiles {
 				d.cdfs = d.tile_cdfs[h.tile_info.context_update_tile_id]
 			}

@@ -1,8 +1,10 @@
 package main
 
+import work "deps:oplat/work"
 import aac "../audio/aac"
 import decoder "../audio/aac/decoder"
 import encoder "../audio/aac/encoder"
+import benchmark_support "support"
 import common "../common"
 import "core:fmt"
 import "core:os"
@@ -19,9 +21,9 @@ import "core:time"
 // Optional AUDIO_CPUS=cpu0,cpu1,... binds permanent caller/worker slots once.
 // Require exactly workers distinct decimal IDs from the initial allowed mask;
 // placement validation and the pin/verification map are outside both timers.
-// Each of seven rounds initializes fresh codec state on the caller. The shared
-// common.Static_Pool maps this fixed stream count to persistent worker slots;
-// the caller processes stream zero and one AAC stream remains serial.
+// Each of seven rounds initializes fresh codec state on the caller. A
+// work.Pool map runs one stream per range, the caller taking one, and each
+// AAC stream stays serial.
 // Input loading, s16->f32 conversion, partial-frame padding, heap state/output
 // allocation, initialization, comparison and file writes are outside codec_ms.
 // Encode includes ADTS/output accumulation and one flush. Decode includes ADTS
@@ -118,10 +120,6 @@ prepare_placement :: proc(p: ^CPU_Placement, workers: int) {
 	}
 }
 
-pin_slot_range :: proc(data: rawptr, first, end: int) {
-	for index in first ..< end do pin_slot(data, index)
-}
-
 pin_slot :: proc(data: rawptr, index: int) {
 	p := cast(^CPU_Placement)data
 	mask: CPU_Mask
@@ -204,7 +202,7 @@ run_job_range :: proc(data: rawptr, first, end: int) {
 	for &job in jobs[first:end] do run_job(&job)
 }
 
-run_jobs :: proc(pool: ^common.Work_Pool, jobs: []Job) {
+run_jobs :: proc(pool: ^work.Pool, jobs: []Job) {
 	batch := jobs // Local descriptor stays alive until the synchronous join.
 	if pool == nil {
 		run_job_range(&batch, 0, len(batch))
@@ -212,7 +210,7 @@ run_jobs :: proc(pool: ^common.Work_Pool, jobs: []Job) {
 	}
 	// One independent stream per item. With count == threads+1, the common
 	// fixed-range owner maps caller/worker slot i to jobs[i] for every round.
-	pool.run(pool, len(batch), run_job_range, &batch)
+	work.run(pool, len(batch), run_job_range, &batch)
 }
 
 main :: proc() {
@@ -319,14 +317,13 @@ main :: proc() {
 		job.output = make([dynamic]u8, 0, output_capacity)
 		if mode == .Encode {job.enc = new(encoder.Encoder)} else {job.dec = new(decoder.Decoder)}
 	}
-	pool: common.Static_Pool
-	if workers > 1 do common.init_static_pool(&pool, workers - 1)
-	defer if workers > 1 do common.destroy_static_pool(&pool)
+	pool: work.Pool
+	if workers > 1 do work.pool_init(&pool, workers - 1)
+	defer if workers > 1 do work.pool_destroy(&pool)
 	if placement.pinned {
-		// The shared pool owns the same fixed slot ranges for this map and each
-		// codec round. All workers exist before slot zero narrows the caller mask.
-		if workers >
-		   1 {pool.work_pool.run(&pool.work_pool, workers, pin_slot_range, &placement)} else {pin_slot(&placement, 0)}
+		// Each slot pins a thread of its own: the caller and every pool thread.
+		// All workers exist before slot zero narrows the caller mask.
+		if workers > 1 {benchmark_support.on_each_thread(&pool, workers, pin_slot, &placement)} else {pin_slot(&placement, 0)}
 		for index in 0 ..< workers do if !placement.verified[index] {
 			fmt.eprintfln("cannot pin/verify slot %d on CPU %d: %v", index, placement.selected[index], placement.errors[index]); os.exit(2)
 		}
@@ -350,7 +347,7 @@ main :: proc() {
 			fmt.eprintfln("AAC initialization failed, stream %d: %v", index, job.err); os.exit(1)
 		}
 		t = time.tick_now()
-		run_jobs(workers > 1 ? &pool.work_pool : nil, jobs)
+		run_jobs(workers > 1 ? &pool : nil, jobs)
 		times[round] = time.duration_milliseconds(time.tick_since(t))
 		for &job, index in jobs {
 			if job.err != .None {
@@ -390,13 +387,13 @@ main :: proc() {
 	total_stream_seconds := input_seconds * f64(workers)
 	fmt.printfln("Odin target: %s, microarchitecture: %s", ODIN_ARCH_STRING, ODIN_MICROARCH_STRING)
 	fmt.printfln(
-		"native AAC-LC %s: rate=%d channels=%d bit_rate=%d independent_streams=%d pool_threads=%d rounds=7 frames_per_stream=%d input_samples_per_channel=%d input_bytes=%d bytes_per_stream=%d input_seconds=%.6f total_stream_seconds=%.6f init_ms=%.3f codec_ms=%.3f min_ms=%.3f max_ms=%.3f realtime_x=%.3f rtf=%.6f scheduler=common_fixed_ranges initialization_owner=caller placement=%s cpus=%s",
+		"native AAC-LC %s: rate=%d channels=%d bit_rate=%d independent_streams=%d pool_threads=%d rounds=7 frames_per_stream=%d input_samples_per_channel=%d input_bytes=%d bytes_per_stream=%d input_seconds=%.6f total_stream_seconds=%.6f init_ms=%.3f codec_ms=%.3f min_ms=%.3f max_ms=%.3f realtime_x=%.3f rtf=%.6f scheduler=work_ranges initialization_owner=caller placement=%s cpus=%s",
 		os.args[1],
 		config.sample_rate,
 		config.channels,
 		config.bit_rate,
 		workers,
-		pool.n_threads,
+		workers - 1, // the pool's High threads
 		expected_frames,
 		input_samples,
 		len(data),

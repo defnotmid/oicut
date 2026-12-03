@@ -19,6 +19,7 @@ Error :: enum {
 	Checkpoint_Reference_Overwritten,
 	Checkpoint_Unavailable,
 	Allocation_Failed,
+	Stopped, // the stop flag of the job it ran in cut its work short
 }
 
 error_description :: proc(err: Error) -> string {
@@ -57,6 +58,8 @@ error_description :: proc(err: Error) -> string {
 		return "no retained checkpoint precedes the edited frame"
 	case .Allocation_Failed:
 		return "encoder resource allocation failed"
+	case .Stopped:
+		return "the stop flag of the job the encoder ran in cut its work short"
 	}
 	return "unknown encoder error"
 }

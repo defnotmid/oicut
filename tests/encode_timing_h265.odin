@@ -1,6 +1,6 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
 import h265 "../video/h265/encoder"
 import "core:fmt"
 import "core:os"
@@ -164,13 +164,13 @@ main :: proc() {
 
 	// Borrow one persistent caller-owned pool across all the fresh encoders.
 	// Pool construction and shutdown are outside both reported timers.
-	pool: common.Static_Pool
+	pool: work.Pool
 	pool_on := workers > 1
 	if pool_on {
-		common.init_static_pool(&pool, workers - 1)
-		config.pool = &pool.work_pool
+		work.pool_init(&pool, workers - 1)
+		config.pool = &pool
 	}
-	defer if pool_on do common.destroy_static_pool(&pool)
+	defer if pool_on do work.pool_destroy(&pool)
 	if err := benchmark_support.pin_video_cpus(config.pool, workers); err != .None {
 		fmt.eprintln(benchmark_support.pin_error_description(err)); os.exit(2)
 	}
@@ -240,7 +240,7 @@ main :: proc() {
 		times[0],
 		times[rounds - 1],
 		workers,
-		pool.n_threads,
+		workers - 1, // the pool's High threads
 		search_worker_capacity,
 		actual_tile_cols,
 		actual_tile_rows,

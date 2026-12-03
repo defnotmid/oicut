@@ -20,9 +20,9 @@ fx=${1:-.work/opusfx}
 work=.work/opusgate
 mkdir -p "$work"
 export TMPDIR=${TMPDIR:-$PWD/.work/tmp}
-odin build tests/opus_decode.odin -file -out:"$work/opus_decode" -o:speed -vet -strict-style || exit 1
-odin build tests/movie_alpha.odin -file -out:"$work/movie_alpha" -o:speed || exit 1
-odin build tests/opus_fuzz.odin -file -sanitize:address -debug -out:"$work/opus_fuzz" || exit 1
+odin build tests/opus_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/opus_decode" -o:speed -vet -strict-style || exit 1
+odin build tests/movie_alpha.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/movie_alpha" -o:speed || exit 1
+odin build tests/opus_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -sanitize:address -debug -out:"$work/opus_fuzz" || exit 1
 cc -O2 -o "$work/opus_loss_ref" tests/opus_loss_ref.c -Ithird_party/opus/include "$fx/opus-build/libopus.a" -lm || exit 1
 compare=$fx/opus-build/opus_compare
 v=$fx/vectors/opus_newvectors

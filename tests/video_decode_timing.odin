@@ -1,6 +1,7 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
+import benchmark_support "support"
 import avc "../video/h264"
 import media "../media"
 import native "../media/native"
@@ -76,18 +77,16 @@ run_range :: proc(data: rawptr, first, end: int) {
 	}
 }
 
-pin_range :: proc(data: rawptr, first, end: int) {
-	jobs := (^[]Job)(data)
-	for &j in jobs^[first:end] {
-		if !j.pinned do continue
-		mask: CPU_Mask
-		mask[j.cpu / 64] = u64(1) << uint(j.cpu % 64)
-		_, pin_error := linux.sched_setaffinity(0, size_of(mask), &mask)
-		if pin_error != nil {j.err = .Unavailable; continue}
-		actual: CPU_Mask
-		n, e := linux.sched_getaffinity(0, size_of(actual), &actual)
-		if e != nil || n <= 0 || actual != mask do j.err = .Unavailable
-	}
+pin_slot :: proc(data: rawptr, slot: int) {
+	j := &(^[]Job)(data)[slot]
+	if !j.pinned do return
+	mask: CPU_Mask
+	mask[j.cpu / 64] = u64(1) << uint(j.cpu % 64)
+	_, pin_error := linux.sched_setaffinity(0, size_of(mask), &mask)
+	if pin_error != nil {j.err = .Unavailable; return}
+	actual: CPU_Mask
+	n, e := linux.sched_getaffinity(0, size_of(actual), &actual)
+	if e != nil || n <= 0 || actual != mask do j.err = .Unavailable
 }
 
 main :: proc() {
@@ -134,9 +133,9 @@ main :: proc() {
 		}
 		if slot != workers do os.exit(2)
 	}
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, workers - 1); defer common.destroy_static_pool(&pool)
-	pool.work_pool.run(&pool.work_pool, workers, pin_range, &jobs)
+	pool: work.Pool
+	work.pool_init(&pool, workers - 1); defer work.pool_destroy(&pool)
+	benchmark_support.on_each_thread(&pool, workers, pin_slot, &jobs)
 	for j in jobs do if j.err != .None do os.exit(2)
 	config := media.Config {
 		codec      = codec,
@@ -156,7 +155,7 @@ main :: proc() {
 		}
 		if round < 7 do init_times[round] = time.duration_milliseconds(time.tick_since(t))
 		t = time.tick_now()
-		pool.work_pool.run(&pool.work_pool, workers, run_range, &jobs)
+		work.run(&pool, workers, run_range, &jobs)
 		if round < 7 do times[round] = time.duration_milliseconds(time.tick_since(t))
 		for &j in jobs {
 			if j.err != .None ||

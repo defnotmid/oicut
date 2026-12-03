@@ -1,7 +1,7 @@
 #+build linux
 package benchmark_support
 
-import common "../../common"
+import work "deps:oplat/work"
 import "core:fmt"
 import "core:os"
 import "core:sys/linux"
@@ -19,20 +19,20 @@ Pin_Slot :: struct {
 @(private)
 Pin_Request :: struct {
 	allowed: CPU_Mask,
-	slots:   [common.MAX_STATIC_POOL_THREADS + 1]Pin_Slot,
+	slots:   [MAX_WORKERS]Pin_Slot,
 }
 
-// Call once after constructing a persistent Static_Pool(workers-1), before
-// encoder initialization or timing. A nil pool is the one-worker serial case.
-// All slots start with the caller's original permitted mask; this synchronous
-// one-item-per-slot map pins caller slot zero and each persistent worker once.
+// Call once after work.pool_init(pool, workers - 1), before encoder
+// initialization or timing. A nil pool is the one-worker serial case. All
+// slots start with the caller's original permitted mask; on_each_thread pins
+// the caller and each of the pool's threads once, one slot each.
 // It allocates no task storage and performs no work when VIDEO_CPUS is unset.
-pin_video_cpus :: proc(pool: ^common.Work_Pool, workers: int) -> Pin_Error {
-	if workers < 1 || workers > common.MAX_STATIC_POOL_THREADS + 1 do return .Invalid_Worker_Count
+pin_video_cpus :: proc(pool: ^work.Pool, workers: int) -> Pin_Error {
+	if workers < 1 || workers > MAX_WORKERS do return .Invalid_Worker_Count
 	cpus, present := os.lookup_env("VIDEO_CPUS", context.allocator)
 	defer delete(cpus)
 	if !present do return .None
-	if pool == nil && workers != 1 || pool != nil && pool.run == nil do return .Slot_Mapping
+	if pool == nil && workers != 1 do return .Slot_Mapping
 
 	request: Pin_Request
 	bytes, affinity_error := linux.sched_getaffinity(0, size_of(request.allowed), &request.allowed)
@@ -58,9 +58,9 @@ pin_video_cpus :: proc(pool: ^common.Work_Pool, workers: int) -> Pin_Error {
 	if slot != workers do return .Invalid_CPU_List
 
 	if pool == nil {
-		pin_slot_range(&request, 0, workers)
+		pin_slot(&request, 0)
 	} else {
-		pool.run(pool, workers, pin_slot_range, &request)
+		on_each_thread(pool, workers, pin_slot, &request)
 	}
 	for selected in request.slots[:workers] {
 		if selected.err != .None do return selected.err
@@ -71,13 +71,9 @@ pin_video_cpus :: proc(pool: ^common.Work_Pool, workers: int) -> Pin_Error {
 }
 
 @(private)
-pin_slot_range :: proc(data: rawptr, first, end: int) {
+pin_slot :: proc(data: rawptr, index: int) {
 	p := (^Pin_Request)(data)
-	if end - first != 1 {
-		for &slot in p.slots[first:end] do slot.err = .Slot_Mapping
-		return
-	}
-	slot := &p.slots[first]
+	slot := &p.slots[index]
 	if slot.visited {slot.err = .Slot_Mapping; return}
 	slot.visited = true
 	before: CPU_Mask

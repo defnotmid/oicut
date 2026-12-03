@@ -1,6 +1,6 @@
 package webp
 
-import common "../../common"
+import work "deps:oplat/work"
 import "core:slice"
 import "core:testing"
 
@@ -37,9 +37,9 @@ picture :: proc(kind, width, height: int, allocator := context.allocator) -> []u
 
 @(test)
 lossless_encode_round_trips :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	sizes := [?][2]int{{1, 1}, {1, 9}, {9, 1}, {2, 2}, {15, 17}, {16, 16}, {33, 47}, {130, 70}, {257, 3}}
 	kinds := [?]int{0, 1, 2, 3, 4, 5, 6, 8, 20, 21, 200, 259, 260, 400}
 	for size in sizes do for kind in kinds {
@@ -47,7 +47,7 @@ lossless_encode_round_trips :: proc(t: ^testing.T) {
 		px := picture(kind, width, height)
 		defer delete(px)
 		for threads in 0 ..< 2 {
-			data, err := encode(px, width, height, threads == 1 ? &pool.work_pool : nil)
+			data, err := encode(px, width, height, threads == 1 ? &pool : nil)
 			defer delete(data)
 			if !testing.expectf(t, err == .None, "encode %dx%d kind %d: %v", width, height, kind, err) do continue
 			img, e := decode(data)
@@ -106,9 +106,9 @@ visible_rgb_mse :: proc(a, b: []u8) -> f64 {
 
 @(test)
 lossy_encode_round_trips :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	sizes := [?][2]int{{1, 1}, {1, 9}, {9, 1}, {2, 2}, {15, 17}, {16, 16}, {33, 47}, {130, 70}, {257, 3}}
 	kinds := [?]int{0, 1, 2, 3, 4, 20, 200}
 	for size in sizes do for kind in kinds {
@@ -122,7 +122,7 @@ lossy_encode_round_trips :: proc(t: ^testing.T) {
 		defer delete(single)
 		if !testing.expectf(t, err == .None, "encode_lossy %dx%d kind %d: %v", width, height, kind, err) do continue
 
-		threaded, err2 := encode_lossy(px, width, height, 75, &pool.work_pool)
+		threaded, err2 := encode_lossy(px, width, height, 75, &pool)
 		defer delete(threaded)
 		if !testing.expectf(t, err2 == .None, "encode_lossy pool %dx%d kind %d: %v", width, height, kind, err2) do continue
 		testing.expectf(t, slice.equal(single, threaded), "%dx%d kind %d pool output differs", width, height, kind)

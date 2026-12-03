@@ -2,7 +2,7 @@
 # WebP gate: every file of libwebp's test corpus decoded by webp and
 # compared with dwebp: RGBA identical (-pam), and for lossy files the
 # planes too (-pgm: Y, U, V, alpha); the largest decoded again on a
-# Work_Pool; the animations' every canvas identical to anim_dump's; and a
+# work.Pool; the animations' every canvas identical to anim_dump's; and a
 # fuzz pass under AddressSanitizer with leak checking.
 # Fixtures: tests/webp_fixtures.sh.
 #   bash tests/webp_check.sh [fixture-dir]
@@ -11,9 +11,9 @@ fx=${1:-.work/webpfx}
 work=.work/webpgate
 mkdir -p "$work"
 export TMPDIR=${TMPDIR:-$PWD/.work/tmp}
-odin build tests/webp_decode.odin -file -out:"$work/webp_decode" -o:speed -vet -strict-style || exit 1
-odin build tests/webp_anim.odin -file -out:"$work/webp_anim" -o:speed -vet -strict-style || exit 1
-odin build tests/webp_fuzz.odin -file -sanitize:address -debug -out:"$work/webp_fuzz" || exit 1
+odin build tests/webp_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/webp_decode" -o:speed -vet -strict-style || exit 1
+odin build tests/webp_anim.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/webp_anim" -o:speed -vet -strict-style || exit 1
+odin build tests/webp_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -sanitize:address -debug -out:"$work/webp_fuzz" || exit 1
 pass=0 fail=0
 result() { # ok? message
 	if [ "$1" = 0 ]; then pass=$((pass + 1)); else echo "FAIL $2"; fail=$((fail + 1)); fi

@@ -1,7 +1,7 @@
 package media_native
 
+import work "deps:oplat/work"
 import media ".."
-import common "../../common"
 import avce "../../video/h264/encoder"
 import "core:slice"
 import "core:testing"
@@ -17,8 +17,7 @@ test_native_options_admit_only_relevant_encode_geometry :: proc(t: ^testing.T) {
 		bit_depth  = 8,
 		qp         = 26,
 	}
-	bad_pool: common.Work_Pool
-	for &options in ([]Options{{h264_slice_count = -1}, {h264_slice_count = 9}, {h265_tile_rows = -1}, {pool = &bad_pool}}) {
+	for &options in ([]Options{{h264_slice_count = -1}, {h264_slice_count = 9}, {h265_tile_rows = -1}}) {
 		testing.expect_value(t, probe(cfg, &options), media.Error.Invalid_Config)
 	}
 	// The same binding can carry settings for both video encoders and audio;
@@ -56,26 +55,6 @@ test_native_options_admit_only_relevant_encode_geometry :: proc(t: ^testing.T) {
 		channels    = 1,
 	}
 	testing.expect_value(t, probe(cfg, &options), media.Error.None)
-}
-
-@(private)
-Observed_Native_Pool :: struct {
-	work:                 common.Work_Pool,
-	delegate:             ^common.Work_Pool,
-	calls, largest_range: int,
-}
-
-@(private)
-observed_native_run :: proc(
-	p: ^common.Work_Pool,
-	count: int,
-	task: common.Range_Proc,
-	data: rawptr,
-) {
-	s := (^Observed_Native_Pool)(p.user)
-	s.calls += 1
-	s.largest_range = max(s.largest_range, count)
-	s.delegate.run(s.delegate, count, task, data)
 }
 
 // Native, deterministic planar samples. Starts can deliberately be aligned or
@@ -173,23 +152,16 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 			qp         = 26,
 			gop_size   = 3,
 		}
-		pool: common.Static_Pool
-		common.init_static_pool(&pool, 2)
-		defer common.destroy_static_pool(&pool)
-		observed := Observed_Native_Pool {
-			delegate = &pool.work_pool,
-		}
-		observed.work = {
-			run  = observed_native_run,
-			user = &observed,
-		}
+		pool: work.Pool
+		work.pool_init(&pool, 2)
+		defer work.pool_destroy(&pool)
 		serial_options := Options {
 			h264_slice_count = 4,
 			h265_tile_cols   = 2,
 			h265_tile_rows   = 2,
 		}
 		parallel_options := serial_options
-		parallel_options.pool = &observed.work
+		parallel_options.pool = &pool
 		serial, parallel: media.Session
 		defer media.close(&serial)
 		defer media.close(&parallel)
@@ -212,12 +184,12 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 			h265_tile_rows   = 1,
 		}
 		state := (^State)(parallel.state)
-		testing.expect(t, state.pool == &observed.work)
+		testing.expect(t, state.pool == &pool)
 		if codec == .H264 {
 			testing.expect_value(t, state.avc_encoder.config.slice_count, 4)
 			testing.expect_value(t, state.avc_encoder.config.checkpoint_capacity, 0)
 		} else {
-			testing.expect(t, state.hevc_encoder.config.pool == &observed.work)
+			testing.expect(t, state.hevc_encoder.config.pool == &pool)
 			testing.expect(
 				t,
 				state.hevc_encoder.config.tiles_cols == 2 &&
@@ -304,7 +276,6 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 			}
 			testing.expect(t, slice.equal(serial_output.data[:], parallel_output.output.data[:]))
 		}
-		testing.expect(t, observed.calls > 0 && observed.largest_range == 4)
 		testing.expect_value(t, media.drain(&serial, {}), media.Error.None)
 		testing.expect_value(t, media.drain(&parallel, {}), media.Error.None)
 	}

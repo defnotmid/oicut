@@ -1,6 +1,6 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
 import h264 "../video/h264"
 import avc_dec "../video/h264/decoder"
 import avc_enc "../video/h264/encoder"
@@ -96,16 +96,16 @@ main :: proc() {
 	MB_H :: HEIGHT / 16
 	TOTAL_MBS :: MB_W * MB_H
 
-	// 1. Caller initializes one fixed-range Work_Pool adapter. Each map joins
-	// its slice items before the next phase reuses their preallocated state.
-	worker_count := clamp(os.get_processor_core_count() - 1, 0, common.MAX_STATIC_POOL_THREADS)
+	// 1. Caller initializes one work.Pool. Each map joins its slice items
+	// before the next phase reuses their preallocated state.
+	worker_count := work.default_threads()
 	fmt.printfln(
-		"Initializing caller-donated Static_Pool with %d background workers plus caller...",
+		"Initializing work.Pool with %d background workers plus caller...",
 		worker_count,
 	)
-	caller_pool: common.Static_Pool
-	common.init_static_pool(&caller_pool, worker_count)
-	defer common.destroy_static_pool(&caller_pool)
+	caller_pool: work.Pool
+	work.pool_init(&caller_pool, worker_count)
+	defer work.pool_destroy(&caller_pool)
 
 	// 2. Preallocate all image memory and encoder state
 	config := avc_enc.Encoder_Config {
@@ -151,7 +151,7 @@ main :: proc() {
 			scratch_yuv.uv_stride,
 			true,
 			&stream,
-			&caller_pool.work_pool,
+			&caller_pool,
 		) ==
 		.None,
 	)

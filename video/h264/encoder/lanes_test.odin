@@ -1,7 +1,7 @@
 package h264_encoder
 
+import work "deps:oplat/work"
 import h264 ".."
-import common "../../../common"
 import decoder "../decoder"
 import "core:slice"
 import "core:testing"
@@ -44,11 +44,11 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 	// Uneven row bands and periodic IDR exercise both ordered parameter lanes
 	// and references. Worker count changes scheduling, never bitstream layout.
 	for workers in ([2]int{0, 3}) {
-		pool: common.Static_Pool
-		common.init_static_pool(&pool, workers)
-		defer common.destroy_static_pool(&pool)
-		work: ^common.Work_Pool
-		if workers != 0 do work = &pool.work_pool
+		pool: work.Pool
+		work.pool_init(&pool, workers)
+		defer work.pool_destroy(&pool)
+		work: ^work.Pool
+		if workers != 0 do work = &pool
 		config := Encoder_Config {
 			width          = 48,
 			height         = 80,

@@ -1,7 +1,7 @@
 package h264_encoder
 
+import work "deps:oplat/work"
 import h264 ".."
-import common "../../../common"
 
 import "core:math"
 import "core:mem"
@@ -394,8 +394,9 @@ rate_control_update :: proc(state: ^Encoder_State, bits: int, qp: i32, is_idr: b
 }
 
 // Synchronous convenience entrypoint over the same begin/advance/commit path.
-// The caller's Work_Pool runs each preallocated slice item once and joins all
-// items before returning; nil runs the same items serially.
+// The caller's work.Pool runs each preallocated slice item once and joins all
+// items before returning; nil runs the same items serially. A stop (oplat:work)
+// cancels the frame and returns Stopped.
 encode_frame :: proc(
 	state: ^Encoder_State,
 	src_y: [^]u8,
@@ -405,7 +406,7 @@ encode_frame :: proc(
 	src_uv_stride: int,
 	is_idr: bool,
 	out_stream: ^[dynamic]u8,
-	pool: ^common.Work_Pool = nil,
+	pool: ^work.Pool = nil,
 ) -> Error {
 	if out_stream == nil do return .Output_Required
 	if state.borrowed_output do return .Output_Owner_Mismatch
@@ -423,7 +424,7 @@ encode_frame_lanes :: proc(
 	src_y, src_u, src_v: [^]u8,
 	src_y_stride, src_uv_stride: int,
 	is_idr: bool,
-	pool: ^common.Work_Pool = nil,
+	pool: ^work.Pool = nil,
 ) -> (
 	lanes: [][]u8,
 	err: Error,
@@ -435,7 +436,7 @@ encode_frame_lanes :: proc(
 }
 
 @(private)
-complete_encode_frame_work :: proc(state: ^Encoder_State, pool: ^common.Work_Pool) -> Error {
+complete_encode_frame_work :: proc(state: ^Encoder_State, pool: ^work.Pool) -> Error {
 	for {
 		ready, err := advance_encode_frame(state, state.macroblock_count, pool)
 		if err != .None {cancel_encode_frame(state); return err}
@@ -530,7 +531,7 @@ begin_encode_frame :: proc(
 advance_encode_frame :: proc(
 	state: ^Encoder_State,
 	macroblocks_per_slice: int = 32,
-	pool: ^common.Work_Pool = nil,
+	pool: ^work.Pool = nil,
 ) -> (
 	ready: bool,
 	err: Error,
@@ -542,7 +543,8 @@ advance_encode_frame :: proc(
 	if state.frame.phase == .Coding {
 		for &task in slices do task.work_limit = min(task.next_macroblock + macroblocks_per_slice, task.first_macroblock + task.macroblock_count)
 		if pool != nil {
-			pool.run(pool, len(slices), slice_encode_range, raw_data(slices))
+			// Slices a stop skipped resume at the next advance.
+			if work.run(pool, len(slices), slice_encode_range, raw_data(slices)) do return false, .Stopped
 		} else {
 			slice_encode_range(raw_data(slices), 0, len(slices))
 		}
@@ -550,12 +552,16 @@ advance_encode_frame :: proc(
 		state.frame.phase = .Filtering
 		return false, .None
 	}
-	if !state.config.disable_deblocking {
-		h264.deblock_picture(state.macroblocks, &state.curr.buf, state.macroblock_columns, state.macroblock_rows, {0, 0})
+	if state.frame.phase == .Filtering {
+		if !state.config.disable_deblocking {
+			h264.deblock_picture(state.macroblocks, &state.curr.buf, state.macroblock_columns, state.macroblock_rows, {0, 0})
+		}
+		h264.expand_picture(&state.curr.buf)
+		state.frame.phase = .Interpolating
 	}
-	h264.expand_picture(&state.curr.buf)
 	if pool != nil {
-		pool.run(pool, len(slices), prepare_reference_interpolation_range, raw_data(slices))
+		// Interpolation reads only the filtered picture: a stopped one reruns.
+		if work.run(pool, len(slices), prepare_reference_interpolation_range, raw_data(slices)) do return false, .Stopped
 	} else {
 		prepare_reference_interpolation_range(raw_data(slices), 0, len(slices))
 	}

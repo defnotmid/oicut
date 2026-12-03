@@ -1,10 +1,10 @@
 // Native encoder + muxer oracle harness. No reference library is linked.
 package vp9_encode_check
 
+import work "deps:oplat/work"
 import encoder "../video/vp9/encoder"
 import decoder "../video/vp9/decoder"
 import webm "../container/webm"
-import common "../common"
 import video "../video"
 import "core:fmt"
 import "core:os"
@@ -30,11 +30,11 @@ main :: proc() {
 	block_log2 := len(os.args) > 9 ? number(os.args[9]) : 3
 	gop := len(os.args) > 10 ? number(os.args[10]) : 3
 	require(frames > 0 && workers > 0, "positive frames and workers required")
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, workers - 1)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, workers - 1)
+	defer work.pool_destroy(&pool)
 	e, ae: encoder.Encoder
-	config := encoder.Encoder_Config{width = w, height = h, base_q_idx = q, keyframe_interval = gop, block_log2 = block_log2, tile_cols_log2 = 2, pool = &pool.work_pool}
+	config := encoder.Encoder_Config{width = w, height = h, base_q_idx = q, keyframe_interval = gop, block_log2 = block_log2, tile_cols_log2 = 2, pool = &pool}
 	require(encoder.init_encoder(&e, config) == .None, "init colour")
 	defer encoder.destroy_encoder(&e)
 	if alpha do require(encoder.init_encoder(&ae, config) == .None, "init alpha")

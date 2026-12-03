@@ -1,5 +1,7 @@
 package h265_encoder
 
+import work "deps:oplat/work"
+
 // ---------------------------------------------------------------------------
 // In-loop deblocking filter (H.265 8.7.2), bit-exact with the reference
 // decoder. It runs after the whole picture is reconstructed so that intra
@@ -514,8 +516,8 @@ deblock_chroma_rows :: proc(enc: ^Encoder, plane: Plane(Sample), y0, y_end: int,
 }
 
 // Apply the in-loop filter to the reconstructed picture.
-deblock_frame :: proc(enc: ^Encoder) {
-	deblock_frame_on(enc, &enc.rec)
+deblock_frame :: proc(enc: ^Encoder) -> (stopped: bool) {
+	return deblock_frame_on(enc, &enc.rec)
 }
 
 @(private)
@@ -558,7 +560,7 @@ deblock_horizontal_range :: proc(data: rawptr, first, end: int) {
 // pre-SAO snapshot. The immutable CU grid is shared. A synchronous pool map
 // joins each orientation before the next one reads its filtered samples;
 // the request lives on the caller's stack and no callback allocates.
-deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) {
+deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) -> (stopped: bool) {
 	rows := Deblock_Rows {
 		enc   = enc,
 		frame = frame,
@@ -567,8 +569,8 @@ deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) {
 	if pool == nil {
 		deblock_rows(&rows, 0, enc.ctu_rows, true)
 		deblock_rows(&rows, 0, enc.ctu_rows, false)
-		return
+		return false
 	}
-	pool.run(pool, enc.ctu_rows, deblock_vertical_range, &rows)
-	pool.run(pool, enc.ctu_rows, deblock_horizontal_range, &rows)
+	// A stop (oplat:work) leaves the frame part filtered.
+	return work.run(pool, enc.ctu_rows, deblock_vertical_range, &rows) || work.run(pool, enc.ctu_rows, deblock_horizontal_range, &rows)
 }

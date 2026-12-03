@@ -11,7 +11,7 @@ already builds the unit test frames.
 import proresd "../prores/decoder"
 
 d: proresd.Decoder
-proresd.init_decoder(&d, pool)        // optional caller Work_Pool for slices
+proresd.init_decoder(&d, pool)        // optional caller work.Pool for slices
 f, err := proresd.decode_frame(&d, sample) // one QuickTime sample = one frame
 // f.planes[0..2] Y, Cb, Cr and f.alpha: u16 samples, f.strides in samples
 proresd.destroy_decoder(&d)
@@ -31,7 +31,7 @@ proresd.destroy_decoder(&d)
   the picture (Apple's encoder does this in a partial bottom macroblock
   row); the rows below the picture repeat the last value.
 - **Slices** are independent, so `decode_frame` runs them on the caller's
-  `Work_Pool`. Each slice keeps its coefficients on its own stack; the
+  `work.Pool`. Each slice keeps its coefficients on its own stack; the
   decoder keeps its planes and slice records between frames and allocates
   again only when a larger frame arrives.
 - **Errors:** a truncated or malformed frame returns `Invalid_Data` without

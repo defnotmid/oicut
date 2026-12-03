@@ -24,18 +24,14 @@ encoder_filter_levels :: proc(e: ^Encoder) -> vp9.Filter_Levels {
 }
 
 @(private)
-filter_frame :: proc(e: ^Encoder) {
-	if e.lossless || e.config.disable_loop_filter do return
-	if e.bit_depth == 8 {
-		filter_frame_typed(e, u8)
-	} else {
-		filter_frame_typed(e, u16)
-	}
+filter_frame :: proc(e: ^Encoder) -> (stopped: bool) {
+	if e.lossless || e.config.disable_loop_filter do return false
+	return e.bit_depth == 8 ? filter_frame_typed(e, u8) : filter_frame_typed(e, u16)
 }
 
 @(private)
-filter_frame_typed :: proc(e: ^Encoder, $T: typeid) {
+filter_frame_typed :: proc(e: ^Encoder, $T: typeid) -> (stopped: bool) {
 	planes := [3][]T{plane_t(e.planes[0], T), plane_t(e.planes[1], T), plane_t(e.planes[2], T)}
 	f := vp9.Loop_Filter_Frame(T){planes = planes, strides = e.strides, cells = e.filter_cells, mi_cols = e.mi_cols, mi_rows = e.mi_rows, ss_x = e.ss_x, ss_y = e.ss_y, bit_depth = e.bit_depth, limits = vp9.filter_limits(0)}
-	vp9.loop_filter_frame(&f, e.sb_rows, e.sb_cols, e.config.pool)
+	return vp9.loop_filter_frame(&f, e.sb_rows, e.sb_cols, e.config.pool)
 }

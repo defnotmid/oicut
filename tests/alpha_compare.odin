@@ -7,7 +7,7 @@
 //   /tmp/oicut-alpha-compare FIXTURE.mov|webm [ORACLE.yuv] [THREADS]
 package alpha_compare
 
-import common "../common"
+import work "deps:oplat/work"
 import mp4 "../container/mp4"
 import webm "../container/webm"
 import prores "../video/prores/decoder"
@@ -17,8 +17,8 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 
-pool: common.Static_Pool
-work_pool: ^common.Work_Pool
+pool: work.Pool
+work_pool: ^work.Pool
 
 Stats :: struct {
 	max_diff:      int,
@@ -33,8 +33,8 @@ main :: proc() {
 	if len(os.args) > 3 {
 		threads, _ := strconv.parse_int(os.args[3])
 		if threads > 1 {
-			common.init_static_pool(&pool, threads - 1)
-			work_pool = &pool.work_pool
+			work.pool_init(&pool, threads - 1)
+			work_pool = &pool
 		}
 	}
 	oracle, read_err := os.read_entire_file(oracle_path, context.allocator)

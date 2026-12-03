@@ -1,6 +1,6 @@
 package av1_encoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import av1 ".."
 import decoder "../decoder"
 import "core:fmt"
@@ -9,20 +9,20 @@ import "core:testing"
 
 @(test)
 roundtrip :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	for size in ([][2]int{{1, 1}, {7, 5}, {8, 8}, {17, 19}, {64, 64}, {65, 67}, {257, 73}, {513, 65}}) {
 		for q in ([]int{0, 1, 4, 32, 100, 200, 255}) {
 			for block_log2 in 2 ..= 6 {
-				if !roundtrip_case(t, &pool.work_pool, size, q, block_log2) do return
+				if !roundtrip_case(t, &pool, size, q, block_log2) do return
 			}
 		}
 	}
 }
 
 @(private = "file")
-roundtrip_case :: proc(t: ^testing.T, pool: ^common.Work_Pool, size: [2]int, q, block_log2: int) -> bool {
+roundtrip_case :: proc(t: ^testing.T, pool: ^work.Pool, size: [2]int, q, block_log2: int) -> bool {
 	e: Encoder
 	cfg := Encoder_Config{
 		width             = size[0],
@@ -434,14 +434,14 @@ encode_allocation_failure :: proc(t: ^testing.T) {
 
 @(test)
 pool_packet_identity :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	a, b: Encoder
 	config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, tile_cols_log2 = 2, block_log2 = 5}
 	testing.expect_value(t, init_encoder(&a, config), .None)
 	defer destroy_encoder(&a)
-	config.pool = &pool.work_pool
+	config.pool = &pool
 	testing.expect_value(t, init_encoder(&b, config), .None)
 	defer destroy_encoder(&b)
 	input: [3][]u8

@@ -28,20 +28,20 @@ if [ ! -f "$fx/CGATS001Compat-v2-micro.icc" ]; then
 	cp "$repo"/profiles/*.icc "$fx/"
 fi
 
-timeout 300 odin test icc -out:"$work/icc_test" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
+timeout 300 odin test icc -collection:deps="${OICUT_DEPS:-..}" -out:"$work/icc_test" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
 profiles=("$fx"/*.icc)
 for dir in /usr/share/ghostscript/iccprofiles /usr/share/blender/*/datafiles/colormanagement/icc; do
 	[ -d "$dir" ] && profiles+=("$dir"/*.icc)
 done
 
 echo "== against Little CMS (${#profiles[@]} profiles)"
-odin build tests/icc_compare.odin -file -o:speed -out:"$work/icc_compare"
+odin build tests/icc_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/icc_compare"
 "$work/icc_compare" "${profiles[@]}" > "$work/compare.log" || fail=1
 grep FAIL "$work/compare.log" || true
 echo "  $(grep -c ' ok' "$work/compare.log") cases within reach; $(tail -1 "$work/compare.log")"
 
 echo "== fuzz"
-odin build tests/icc_compare.odin -file -o:speed -sanitize:address -out:"$work/icc_fuzz"
+odin build tests/icc_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/icc_fuzz"
 # The tool keeps its buffers to the end; leaks in icc show in odin test.
 ASAN_OPTIONS=detect_leaks=0 "$work/icc_fuzz" -fuzz "${profiles[@]}" || fail=1
 

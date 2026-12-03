@@ -1,6 +1,6 @@
 package webp
 
-import common "../../common"
+import work "deps:oplat/work"
 import "base:intrinsics"
 import "base:runtime"
 import "core:math"
@@ -179,7 +179,7 @@ distance_code :: #force_inline proc(e: ^Lossless_Encoder, width, dist: int) -> i
 // Appends the VP8L bitstream of an image to e.w.out. `rgba` holds rows of
 // `width` RGBA8 pixels `stride` bytes apart.
 @(private)
-encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, pool: ^common.Work_Pool) -> Error {
+encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, pool: ^work.Pool) -> Error {
 	total := width * height
 	argb := sized(e, &e.argb, total)
 	coded := sized(e, &e.coded, total)
@@ -227,8 +227,8 @@ encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int
 		modes := sized(e, &e.modes, blocks_x * blocks_y)
 		if e.failed do return .Out_Of_Memory
 		job := Predict_Job{argb, coded, modes, &e.log2, width, height, blocks_x}
-		if pool != nil && pool.run != nil && blocks_y > 1 {
-			pool.run(pool, blocks_y, predict_block_rows, &job)
+		if pool != nil && blocks_y > 1 {
+			if work.run(pool, blocks_y, predict_block_rows, &job) do return .Stopped
 		} else {
 			predict_block_rows(&job, 0, blocks_y)
 		}

@@ -1,6 +1,6 @@
 package h265_encoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import "core:testing"
 
 // Preserve the original CTU raster/band schedule independently of the new
@@ -48,31 +48,26 @@ deblock_test_raster_oracle :: proc(enc: ^Encoder, frame: ^Frame) {
 	}
 }
 
+// deblock_frame_on's two maps under adversarial schedules a pool may use:
+// schedule 1 runs every single-row range in reverse, schedule 2 unequal
+// contiguous ranges from right to left.
 @(private)
-Deblock_Test_Pool :: struct {
-	work:  common.Work_Pool,
-	mode:  int,
-	calls: int,
-}
-
-@(private)
-deblock_test_map :: proc(
-	pool: ^common.Work_Pool,
-	count: int,
-	task: common.Range_Proc,
-	data: rawptr,
-) {
-	p := cast(^Deblock_Test_Pool)pool.user
-	p.calls += 1
-	if p.mode == 0 {
-		// Reverse every single-row lane. The horizontal lane can write above
-		// its nominal CTU rectangle; the edge support proof must still hold.
-		for row := count - 1; row >= 0; row -= 1 do task(data, row, row + 1)
-	} else {
-		// Unequal contiguous ranges, scheduled from right to left.
-		mid := count / 2
-		if mid < count do task(data, mid, count)
-		if mid > 0 do task(data, 0, mid)
+deblock_test_schedule :: proc(enc: ^Encoder, frame: ^Frame, schedule: int) {
+	rows := Deblock_Rows {
+		enc   = enc,
+		frame = frame,
+	}
+	for task in ([2]work.Range_Proc{deblock_vertical_range, deblock_horizontal_range}) {
+		count := enc.ctu_rows
+		if schedule == 1 {
+			// The horizontal lane can write above its nominal CTU rectangle;
+			// the edge support proof must still hold.
+			for row := count - 1; row >= 0; row -= 1 do task(&rows, row, row + 1)
+		} else {
+			mid := count / 2
+			if mid < count do task(&rows, mid, count)
+			if mid > 0 do task(&rows, 0, mid)
+		}
 	}
 }
 
@@ -215,11 +210,6 @@ test_deblock_orientation_row_schedule_and_guards :: proc(t: ^testing.T) {
 	storage := new(Deblock_Test_Storage)
 	defer free(enc)
 	defer free(storage)
-	pool_state: Deblock_Test_Pool
-	pool_state.work = {
-		run  = deblock_test_map,
-		user = &pool_state,
-	}
 	shapes := [8][2]int {
 		{1, 1},
 		{7, 9},
@@ -243,10 +233,9 @@ test_deblock_orientation_row_schedule_and_guards :: proc(t: ^testing.T) {
 			for mode in 0 ..< 3 {
 				storage.actual = storage.initial
 				got := deblock_test_frame(&storage.actual, enc)
-				pool_state.calls, pool_state.mode = 0, mode - 1
-				enc.config.pool = mode == 0 ? nil : &pool_state.work
-				deblock_frame_on(enc, &got)
-				testing.expect_value(t, pool_state.calls, mode == 0 ? 0 : 2)
+				enc.config.pool = nil
+				if mode == 0 do deblock_frame_on(enc, &got)
+				else do deblock_test_schedule(enc, &got, mode)
 				for plane, component in storage.actual do for value, index in plane {
 					if value != storage.expected[component][index] {
 						testing.expectf(t, false, "deblock shape=%v layout=%v depth=%d scenario=%d pattern=%d qp=%d schedule=%d plane=%d index=%d", shape, layout, depth, scenario, pattern, qp, mode, component, index)
@@ -266,21 +255,21 @@ test_deblock_orientation_row_schedule_and_guards :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_deblock_caller_static_pool_matches_raster :: proc(t: ^testing.T) {
+test_deblock_on_a_pool_matches_raster :: proc(t: ^testing.T) {
 	enc := new(Encoder)
 	storage := new(Deblock_Test_Storage)
 	defer free(enc)
 	defer free(storage)
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 2)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 2)
+	defer work.pool_destroy(&pool)
 	for layout in ([4]Chroma_Layout{.Monochrome, .YUV_420, .YUV_422, .YUV_444}) do for depth in ([2]int{8, 10}) do for scenario in 0 ..< 4 do for pattern in 0 ..< 2 {
 		deblock_test_prepare(enc, storage, {129, 131}, layout, depth, scenario, pattern)
 		enc.qp = 26
 		storage.expected, storage.actual = storage.initial, storage.initial
 		want, got := deblock_test_frame(&storage.expected, enc), deblock_test_frame(&storage.actual, enc)
 		deblock_test_raster_oracle(enc, &want)
-		enc.config.pool = &pool.work_pool
+		enc.config.pool = &pool
 		deblock_frame_on(enc, &got)
 		for plane, component in storage.actual do for value, index in plane {
 			if value != storage.expected[component][index] {

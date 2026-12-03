@@ -1,5 +1,8 @@
 package benchmark_support
 
+import work "deps:oplat/work"
+import "base:intrinsics"
+
 // Benchmark placement is optional and never changes codec scheduling policy.
 // Unset VIDEO_CPUS leaves every thread's inherited affinity unchanged.
 Pin_Error :: enum {
@@ -18,7 +21,7 @@ pin_error_description :: proc(err: Pin_Error) -> string {
 	case .None:
 		return ""
 	case .Invalid_Worker_Count:
-		return "worker count must be between 1 and 33"
+		return "worker count must be between 1 and 64"
 	case .Invalid_CPU_List:
 		return(
 			"VIDEO_CPUS requires exactly workers decimal CPU IDs below 1024, without whitespace or signs" \
@@ -35,4 +38,26 @@ pin_error_description :: proc(err: Pin_Error) -> string {
 		return "pinning requires one fixed caller/worker slot per item"
 	}
 	return "unknown benchmark pin error"
+}
+
+// The most slots a placement names.
+MAX_WORKERS :: 64
+
+// Runs task(data, slot) once for each slot 0 ..< slots, each on a thread of
+// its own: the caller and the slots - 1 threads of a pool made with
+// work.pool_init(pool, slots - 1). Each range waits until every slot has
+// run, so no thread takes a second one.
+on_each_thread :: proc(pool: ^work.Pool, slots: int, task: proc(data: rawptr, slot: int), data: rawptr) {
+	Barrier :: struct {
+		task:           proc(data: rawptr, slot: int),
+		data:           rawptr,
+		slots, arrived: int,
+	}
+	b := Barrier{task, data, slots, 0}
+	work.run(pool, slots, proc(p: rawptr, first, end: int) {
+		b := (^Barrier)(p)
+		for slot in first ..< end do b.task(b.data, slot)
+		intrinsics.atomic_add(&b.arrived, end - first)
+		for intrinsics.atomic_load(&b.arrived) < b.slots do intrinsics.cpu_relax()
+	}, &b)
 }

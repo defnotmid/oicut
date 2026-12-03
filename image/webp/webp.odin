@@ -6,7 +6,7 @@
 // notice in LICENSE-libwebp.txt), whose tables tables.odin copies.
 package webp
 
-import "../../common"
+import work "deps:oplat/work"
 import "base:intrinsics"
 import "core:slice"
 import "core:simd"
@@ -18,6 +18,7 @@ Error :: enum {
 	Invalid,
 	Unsupported,
 	Out_Of_Memory,
+	Stopped, // the stop flag of the job it ran in cut its work short
 }
 
 // A decoded picture: width * height RGBA8 pixels, straight alpha, rows top
@@ -225,7 +226,7 @@ get_features :: proc(data: []u8) -> (ft: Features, err: Error) {
 
 // Decodes a still image, or an animation's first frame on its canvas.
 // `pool` (optional) converts rows in parallel.
-decode :: proc(data: []u8, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (img: Image, err: Error) {
+decode :: proc(data: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> (img: Image, err: Error) {
 	ft := get_features(data) or_return
 	pixels, perr := make([]u8, ft.width * ft.height * 4, allocator)
 	if perr != nil do return {}, .Out_Of_Memory
@@ -238,7 +239,7 @@ decode :: proc(data: []u8, pool: ^common.Work_Pool = nil, allocator := context.a
 
 // Decodes into `pixels`, width * height * 4 bytes (from get_features).
 // Scratch comes from `allocator` and is freed before returning.
-decode_into :: proc(data: []u8, pixels: []u8, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> Error {
+decode_into :: proc(data: []u8, pixels: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> Error {
 	ft := get_features(data) or_return
 	if len(pixels) < ft.width * ft.height * 4 do return .Invalid
 	if ft.animated {
@@ -285,7 +286,7 @@ destroy_image :: proc(img: ^Image, allocator := context.allocator) {
 }
 
 @(private)
-decode_frame :: proc(f: ^Frame_Chunks, pool: ^common.Work_Pool, allocator: Allocator) -> (img: Image, err: Error) {
+decode_frame :: proc(f: ^Frame_Chunks, pool: ^work.Pool, allocator: Allocator) -> (img: Image, err: Error) {
 	pixels, perr := make([]u8, f.width * f.height * 4, allocator)
 	if perr != nil do return {}, .Out_Of_Memory
 	if err = frame_into(f, pixels, pool, allocator); err != .None {
@@ -297,7 +298,7 @@ decode_frame :: proc(f: ^Frame_Chunks, pool: ^common.Work_Pool, allocator: Alloc
 
 // A frame's RGBA into `pixels` (f.width * f.height * 4 bytes).
 @(private)
-frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, pool: ^common.Work_Pool, allocator: Allocator) -> Error {
+frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, pool: ^work.Pool, allocator: Allocator) -> Error {
 	if f.lossless {
 		// Decoded into `pixels` as ARGB words, then made RGBA bytes in place.
 		out := slice.reinterpret([]u32, pixels)
@@ -315,7 +316,7 @@ frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, pool: ^common.Work_Pool, allo
 	}
 	defer delete(alpha, allocator)
 	if yuv.width * yuv.height * 4 > len(pixels) do return .Invalid
-	yuv_to_rgba(&yuv, alpha, pixels, pool)
+	if yuv_to_rgba(&yuv, alpha, pixels, pool) do return .Stopped
 	return .None
 }
 
@@ -377,7 +378,7 @@ unfilter_alpha :: proc(a: []u8, width, height: int, filter: u8) {
 // converted in one flat loop the compiler vectorizes. Rows are independent:
 // they run on the pool.
 @(private)
-yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^common.Work_Pool) {
+yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^work.Pool) -> (stopped: bool) {
 	Job :: struct {
 		f:     ^Yuv,
 		alpha: []u8,
@@ -400,11 +401,9 @@ yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^common.Work_Pool) {
 			convert_row(f.y[y * f.y_stride:][:f.width], u_row[:f.width], v_row[:f.width], a, dst)
 		}
 	}
-	if pool != nil && f.height >= 64 {
-		pool.run(pool, f.height, rows, &job)
-	} else {
-		rows(&job, 0, f.height)
-	}
+	if pool != nil && f.height >= 64 do return work.run(pool, f.height, rows, &job)
+	rows(&job, 0, f.height)
+	return false
 }
 
 // One plane's chroma for an output row: between the near and far chroma

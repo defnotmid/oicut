@@ -19,11 +19,11 @@ work=.work/opusenc-gate
 mkdir -p "$work"
 export TMPDIR=${TMPDIR:-$PWD/.work/tmp}
 mkdir -p "$TMPDIR"
-odin build tests/opus_encode.odin -file -out:"$work/opus_encode" -o:speed -vet -strict-style || exit 1
-odin build tests/opus_encode.odin -file -out:"$work/opus_encode_native" -o:speed -microarch:native || exit 1
-odin build tests/opus_decode.odin -file -out:"$work/opus_decode" -o:speed || exit 1
-odin build tests/audio_compare.odin -file -out:"$work/audio_compare" -o:speed || exit 1
-odin build tests/opus_webm_write.odin -file -out:"$work/opus_webm_write" -o:speed -vet -strict-style || exit 1
+odin build tests/opus_encode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/opus_encode" -o:speed -vet -strict-style || exit 1
+odin build tests/opus_encode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/opus_encode_native" -o:speed -microarch:native || exit 1
+odin build tests/opus_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/opus_decode" -o:speed || exit 1
+odin build tests/audio_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/audio_compare" -o:speed || exit 1
+odin build tests/opus_webm_write.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/opus_webm_write" -o:speed -vet -strict-style || exit 1
 demo=$fx/opus-build/opus_demo
 v=$fx/vectors/opus_newvectors
 ff=(ffmpeg -hide_banner -loglevel error -y)

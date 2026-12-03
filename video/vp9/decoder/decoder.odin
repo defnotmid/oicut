@@ -2,10 +2,11 @@
 // profiles 0-3 (8/10/12-bit, 4:2:0/4:2:2/4:4:0/4:4:4), key, intra-only and
 // inter frames, compound prediction, scaled references, segmentation,
 // show_existing_frame and superframes. Tile columns of a tile row decode
-// in parallel on the caller's Work_Pool; each tile owns its contexts,
+// in parallel on the caller's work.Pool; each tile owns its contexts,
 // counts and scratch, and tile results are combined in tile order.
 package vp9_decoder
 
+import work "deps:oplat/work"
 import vp9 ".."
 import common "../../../common"
 import "core:slice"
@@ -15,6 +16,7 @@ Error :: enum {
 	Invalid_Data,  // malformed, truncated, or refers to missing references
 	Unsupported,   // valid but outside the implemented scope
 	Out_Of_Memory,
+	Stopped,       // the stop flag of the job it ran in cut its work short
 }
 
 // A decoded picture, valid until the next decode call. Samples are bytes
@@ -33,7 +35,7 @@ Picture :: struct {
 
 // One decoder per stream; an alpha stream uses a second decoder.
 Decoder :: struct {
-	pool:              ^common.Work_Pool,
+	pool:              ^work.Pool,
 	// State carried between frames.
 	contexts:          [4]vp9.Probabilities,
 	probs:             vp9.Probabilities,
@@ -49,7 +51,6 @@ Decoder :: struct {
 	last_width:        int,
 	last_height:       int,
 	last_show_frame:   bool,
-	frame_type:        int,
 	last_frame_type:   int,
 	clear_segment_map: bool,
 	// Current frame.
@@ -91,7 +92,7 @@ Frame :: struct {
 	refs:        int, // reference slots holding it
 }
 
-init_decoder :: proc(d: ^Decoder, pool: ^common.Work_Pool = nil) {
+init_decoder :: proc(d: ^Decoder, pool: ^work.Pool = nil) {
 	d^ = {
 		pool = pool,
 	}
@@ -217,7 +218,7 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> Error {
 	if common.bool_overrun(&b) do return .Invalid_Data
 
 	decode_tiles(d, data[h.uncompressed_size + h.compressed_size:]) or_return
-	if d.loop_filter.level != 0 do apply_loop_filter(d)
+	if d.loop_filter.level != 0 && apply_loop_filter(d) do return .Stopped
 
 	// Backward adaptation (6.1.2) from the context loaded before this frame.
 	if !h.error_resilient && !h.frame_parallel {
@@ -244,6 +245,9 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> Error {
 	}
 	d.motion, d.prev_motion = d.prev_motion, d.motion
 	d.last_show_frame = h.show_frame
+	d.last_frame_type = h.frame_type
+	d.sized = true
+	d.last_width, d.last_height = h.width, h.height
 	if h.show_frame do d.shown = d.cur
 	return .None
 }
@@ -305,16 +309,12 @@ allocate_grids :: proc(d: ^Decoder) -> Error {
 }
 
 @(private)
-apply_loop_filter :: proc(d: ^Decoder) {
-	if d.bit_depth == 8 {
-		filter_frame(d, u8)
-	} else {
-		filter_frame(d, u16)
-	}
+apply_loop_filter :: proc(d: ^Decoder) -> (stopped: bool) {
+	return d.bit_depth == 8 ? filter_frame(d, u8) : filter_frame(d, u16)
 }
 
 @(private)
-filter_frame :: proc(d: ^Decoder, $T: typeid) {
+filter_frame :: proc(d: ^Decoder, $T: typeid) -> (stopped: bool) {
 	h := &d.h
 	f := vp9.Loop_Filter_Frame(T) {
 		cells     = d.filter_cells[:],
@@ -329,7 +329,7 @@ filter_frame :: proc(d: ^Decoder, $T: typeid) {
 		f.planes[i] = plane(d.cur, i, T)
 		f.strides[i] = d.cur.strides[i]
 	}
-	vp9.loop_filter_frame(&f, h.sb64_rows, h.sb64_cols, d.pool)
+	return vp9.loop_filter_frame(&f, h.sb64_rows, h.sb64_cols, d.pool)
 }
 
 // ---- Tiles --------------------------------------------------------------------------
@@ -377,8 +377,9 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 			rest = rest[size:]
 		}
 		job := Tile_Job{d, d.tiles[:cols]}
+		stopped := false
 		if d.pool != nil && cols > 1 {
-			d.pool.run(d.pool, cols, run_tiles, &job)
+			stopped = work.run(d.pool, cols, run_tiles, &job)
 		} else {
 			run_tiles(&job, 0, cols)
 		}
@@ -389,6 +390,8 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 			}
 			vp9.add_counts(&d.counts, &t.counts)
 		}
+		// Tiles a stop skipped are untouched; the frame is dropped as on an error.
+		if stopped do return .Stopped
 	}
 	return .None
 }

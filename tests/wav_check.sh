@@ -14,9 +14,9 @@ fail=0
 pass() { printf '  %-40s ok\n' "$1"; }
 bad() { printf '  %-40s FAIL\n' "$1"; fail=1; }
 
-odin test audio/wav
-odin build tests/movie_alpha.odin -file -o:speed -out:"$work/movie_alpha"
-odin build tests/alpha_fuzz.odin -file -o:speed -sanitize:address -out:"$work/alpha_fuzz"
+odin test audio/wav -collection:deps="${OICUT_DEPS:-..}"
+odin build tests/movie_alpha.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/movie_alpha"
+odin build tests/alpha_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/alpha_fuzz"
 
 ff() { ffmpeg -v error -y "$@"; }
 tone="aevalsrc=0.8*sin(2*PI*440*t)+0.15*sin(2*PI*3000*t)*sin(2*PI*0.5*t)"

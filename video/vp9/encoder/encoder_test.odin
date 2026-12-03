@@ -1,26 +1,26 @@
 package vp9_encoder
 
+import work "deps:oplat/work"
 import "core:testing"
 import "core:fmt"
 import "core:mem"
 import vp9 ".."
 import decoder "../decoder"
-import common "../../../common"
 
 @(test)
 roundtrip :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	for size in ([][2]int{{1,1}, {7,5}, {8,8}, {17,19}, {64,64}, {65,67}, {257,73}, {513,65}}) {
 		for q in ([]int{0,1,4,32,100,200,255}) {
-			for block_log2 in 3 ..= 6 do if !roundtrip_case(t, &pool.work_pool, size, q, block_log2) do return
+			for block_log2 in 3 ..= 6 do if !roundtrip_case(t, &pool, size, q, block_log2) do return
 		}
 	}
 }
 
 @(private = "file")
-roundtrip_case :: proc(t: ^testing.T, pool: ^common.Work_Pool, size: [2]int, q, block_log2: int) -> bool {
+roundtrip_case :: proc(t: ^testing.T, pool: ^work.Pool, size: [2]int, q, block_log2: int) -> bool {
 	e: Encoder
 	if !testing.expect_value(t, init_encoder(&e, {width = size[0], height = size[1], base_q_idx = q, keyframe_interval = 3, block_log2 = block_log2, tile_cols_log2 = 2, pool = pool}), .None) do return false
 	defer destroy_encoder(&e)
@@ -335,14 +335,14 @@ encode_allocation_failure :: proc(t: ^testing.T) {
 
 @(test)
 pool_packet_identity :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 3)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
 	a, b: Encoder
 	config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, tile_cols_log2 = 2, block_log2 = 5}
 	testing.expect_value(t, init_encoder(&a, config), .None)
 	defer destroy_encoder(&a)
-	config.pool = &pool.work_pool
+	config.pool = &pool
 	testing.expect_value(t, init_encoder(&b, config), .None)
 	defer destroy_encoder(&b)
 	input: [3][]u8
@@ -420,5 +420,81 @@ high_depth_extremes_match_the_decoder :: proc(t: ^testing.T) {
 				return
 			}
 		}
+	}
+}
+
+// A stop (oplat:work) drops the frame it cut short, in the encoder and the
+// decoder alike: each returns Stopped with its references untouched, and the
+// next call goes on as if the stopped one had never come.
+@(test)
+stop_drops_the_frame :: proc(t: ^testing.T) {
+	pool: work.Pool
+	work.pool_init(&pool, 3)
+	defer work.pool_destroy(&pool)
+	Call :: struct {
+		e:       ^Encoder,
+		d:       ^decoder.Decoder,
+		input:   [3][]u8,
+		strides: [3]int,
+		packet:  []u8,
+		err:     Error,
+		derr:    decoder.Error,
+	}
+	// As a cancelled job runs it: every map inside claims nothing.
+	stopped :: proc(pool: ^work.Pool, c: ^Call, call: proc(data: rawptr)) {
+		stop := true
+		job := work.Job {
+			procedure = call,
+			data      = c,
+			stop      = &stop,
+		}
+		// The job lives on this stack: join returns before the frame does.
+		work.spawn(pool, (^work.Job)(rawptr(&job)), .High)
+		work.join(&job)
+	}
+	a, b: Encoder
+	config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 2, block_log2 = 5, pool = &pool}
+	testing.expect_value(t, init_encoder(&a, config), .None)
+	defer destroy_encoder(&a)
+	testing.expect_value(t, init_encoder(&b, config), .None)
+	defer destroy_encoder(&b)
+	plain, cut: decoder.Decoder
+	decoder.init_decoder(&plain, &pool)
+	defer decoder.destroy_decoder(&plain)
+	decoder.init_decoder(&cut, &pool)
+	defer decoder.destroy_decoder(&cut)
+	input: [3][]u8
+	strides := [3]int{1031, 521, 521}
+	for p in 0 ..< 3 do input[p] = make([]u8, strides[p] * (p == 0 ? 73 : 37))
+	defer for v in input do delete(v)
+	for f in 0 ..< 6 {
+		for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 7 + f * 17) & 255)
+		want, kw, ew := encode_frame(&a, input, strides)
+		testing.expect_value(t, ew, .None)
+		c := Call{e = &b, d = &cut, input = input, strides = strides}
+		if f == 0 || f == 4 {
+			stopped(&pool, &c, proc(data: rawptr) {
+				c := (^Call)(data)
+				_, _, c.err = encode_frame(c.e, c.input, c.strides)
+			})
+			testing.expect_value(t, c.err, Error.Stopped)
+		}
+		got, kg, eg := encode_frame(&b, input, strides)
+		testing.expect_value(t, eg, .None)
+		testing.expect_value(t, kg, kw)
+		if !testing.expect_value(t, string(got), string(want)) do return
+
+		if f == 1 || f == 5 {
+			c.packet = want
+			stopped(&pool, &c, proc(data: rawptr) {
+				c := (^Call)(data)
+				_, _, c.derr = decoder.decode_packet(c.d, c.packet)
+			})
+			testing.expect_value(t, c.derr, decoder.Error.Stopped)
+		}
+		p, ps, pe := decoder.decode_packet(&plain, want)
+		q, qs, qe := decoder.decode_packet(&cut, want)
+		testing.expect(t, pe == .None && qe == .None && ps && qs)
+		for i in 0 ..< 3 do if !testing.expect(t, string(p.planes8[i]) == string(q.planes8[i]), "a stopped decode changed later pictures") do return
 	}
 }

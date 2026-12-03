@@ -20,6 +20,7 @@ Error :: enum {
 	Codec_Error,
 	End_Of_Stream,
 	Closed,
+	Stopped, // the stop flag of the job it ran in (oplat:work) cut its work short
 }
 
 // Decoded audio: frames * channels samples, interleaved.

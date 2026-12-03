@@ -10,7 +10,7 @@
 // an animation's canvases go through an Animation_Writer with their durations.
 package main
 
-import "../common"
+import work "deps:oplat/work"
 import webp "../image/webp"
 import "core:fmt"
 import "core:math"
@@ -94,11 +94,11 @@ main :: proc() {
 	threads, repeat := 1, 1
 	if len(args) > 2 do threads, _ = strconv.parse_int(args[2])
 	if len(args) > 3 do repeat, _ = strconv.parse_int(args[3])
-	pool: common.Static_Pool
-	work_pool: ^common.Work_Pool
+	pool: work.Pool
+	work_pool: ^work.Pool
 	if threads > 1 {
-		common.init_static_pool(&pool, threads - 1)
-		work_pool = &pool.work_pool
+		work.pool_init(&pool, threads - 1)
+		work_pool = &pool
 	}
 	ft, ferr := webp.get_features(data)
 	if ferr != .None do fail("features:", ferr)

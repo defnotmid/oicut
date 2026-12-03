@@ -10,6 +10,7 @@ Error :: enum {
 	None,
 	Invalid_Data, // malformed or out of spec
 	Unsupported,  // valid, outside the implemented scope (tile lists, large scale tile)
+	Stopped,      // the stop flag of the job it ran in cut its work short
 }
 
 NUM_REF_FRAMES :: 8

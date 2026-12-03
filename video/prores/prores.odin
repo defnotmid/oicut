@@ -11,6 +11,7 @@ Error :: enum {
 	Invalid_Data, // malformed or truncated
 	Unsupported,  // valid, outside the implemented scope
 	Out_Of_Memory,
+	Stopped,      // the stop flag of the job it ran in cut its work short
 }
 
 Chroma :: enum u8 {

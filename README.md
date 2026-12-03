@@ -62,8 +62,10 @@ decodes audio through `audio`), then `video`. `image` stands on the image
 codecs alone. Neither facade imports the other or anything of video's, so an
 audio-only or image-only program links no video codec.
 
-Parallel work runs on the caller's `common.Work_Pool`; the codecs never create
-threads of their own.
+Parallel work runs on the caller's pool, oplat's `work.Pool` (imported as
+`deps:oplat/work`, so a build passes `-collection:deps=` the directory holding
+oplat); the codecs never create threads of their own. When the job a codec
+call runs in is stopped, the call returns `Stopped` with its frame dropped.
 
 ## Using it
 

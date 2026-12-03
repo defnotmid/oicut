@@ -4,9 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 D=${WORK:-.work/aac-check}
 mkdir -p "$D"
-odin build tests/encode_aac.odin -file -o:speed -out:"$D/encode"
-odin build tests/decode_aac.odin -file -o:speed -out:"$D/decode"
-odin build tests/aac_check.odin -file -out:"$D/check"
+odin build tests/encode_aac.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$D/encode"
+odin build tests/decode_aac.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$D/decode"
+odin build tests/aac_check.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$D/check"
 for rate in 44100 48000; do
  for channels in 1 2; do
   for signal in tone transient noise; do

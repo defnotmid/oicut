@@ -13,13 +13,13 @@ fx=.work/image-fixtures
 mkdir -p "$work/frames"
 fail=0
 
-for p in image/bmp image/gif image/hdr image/jpeg image/png/encoder audio/wav image/webp; do odin test "$p" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }; done
+for p in image/bmp image/gif image/hdr image/jpeg image/png/encoder audio/wav image/webp; do odin test "$p" -collection:deps="${OICUT_DEPS:-..}" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }; done
 bash tests/image_fixtures.sh "$fx" > /dev/null
 files=$(ls "$fx"/*.{png,jpg,gif,bmp,tga,qoi,webp,hdr} 2>/dev/null)
 
 echo "== against stb_image"
 # shellcheck disable=SC2086
-odin run tests/image_compare.odin -file -o:speed -- $files || fail=1
+odin run tests/image_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -- $files || fail=1
 
 # Chromium's composited frames, as NAME.K.rgba: the page decodes the file
 # with ImageDecoder and prints each frame's pixels in base64.
@@ -62,7 +62,7 @@ if [ -d third_party/libjpeg-turbo ]; then
 		cmake -S third_party/libjpeg-turbo -B .work/libjpeg-turbo -DENABLE_SHARED=OFF -DCMAKE_BUILD_TYPE=Release > "$work/turbo.log" 2>&1
 		make -C .work/libjpeg-turbo -j8 turbojpeg-static >> "$work/turbo.log" 2>&1
 	fi
-	odin run tests/jpeg_compare.odin -file -o:speed -microarch:native -extra-linker-flags:-L.work/libjpeg-turbo -out:"$work/jpeg_compare" -- "$fx"/jpeg_*.jpg || fail=1
+	odin run tests/jpeg_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -microarch:native -extra-linker-flags:-L.work/libjpeg-turbo -out:"$work/jpeg_compare" -- "$fx"/jpeg_*.jpg || fail=1
 else
 	echo "  skipped: bash tools/fetch_third_party.sh libjpeg-turbo"
 fi
@@ -70,13 +70,13 @@ fi
 echo "== GIF animations against Chromium"
 if command -v chromium > /dev/null; then
 	for f in "$fx"/gif_anim_*.gif; do chromium_frames "$f"; done
-	odin run tests/gif_animation_compare.odin -file -o:speed -- "$work/frames" "$fx"/gif_anim_*.gif || fail=1
+	odin run tests/gif_animation_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -- "$work/frames" "$fx"/gif_anim_*.gif || fail=1
 else
 	echo "  chromium not installed: skipped"
 fi
 
 echo "== fuzz"
-odin build tests/image_fuzz.odin -file -o:speed -sanitize:address -out:"$work/image_fuzz"
+odin build tests/image_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/image_fuzz"
 # shellcheck disable=SC2086
 "$work/image_fuzz" 300 $files || fail=1
 

@@ -1,6 +1,6 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -37,7 +37,7 @@ main :: proc() {
 		os.exit(2)
 	}
 	count, workers, maps := integer(os.args[1]), integer(os.args[2]), integer(os.args[3])
-	if count <= 0 || count > 1 << 26 || workers < 1 || workers > common.MAX_STATIC_POOL_THREADS + 1 || maps <= 0 do os.exit(2)
+	if count <= 0 || count > 1 << 26 || workers < 1 || maps <= 0 do os.exit(2)
 	b := Batch {
 		input  = make([]u64, count),
 		output = make([]u64, count),
@@ -45,13 +45,13 @@ main :: proc() {
 	defer delete(b.input)
 	defer delete(b.output)
 	for &value, i in b.input do value = u64(i + 1) * 0x1000193
-	p: common.Static_Pool
-	common.init_static_pool(&p, workers - 1)
-	defer common.destroy_static_pool(&p)
+	p: work.Pool
+	work.pool_init(&p, workers - 1)
+	defer work.pool_destroy(&p)
 	times: [7]f64
 	for &elapsed in times {
 		start := time.tick_now()
-		for _ in 0 ..< maps do p.work_pool.run(&p.work_pool, count, process_range, &b)
+		for _ in 0 ..< maps do work.run(&p, count, process_range, &b)
 		elapsed = time.duration_milliseconds(time.tick_since(start))
 		for value, i in b.input do assert(b.output[i] == value_for(value))
 	}

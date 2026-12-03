@@ -45,7 +45,7 @@ file := webp.finish_animation(&w) or_return
 ```
 
 `decode`, `init_animation`, `encode`, `encode_lossy` and
-`init_animation_writer` take an optional `^common.Work_Pool`. Lossy RGBA
+`init_animation_writer` take an optional `^work.Pool` (oplat). Lossy RGBA
 conversion (both ways), segment susceptibility analysis, and the lossless
 encoder's choice of predictors run on it, row by row, deterministically.
 

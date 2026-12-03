@@ -16,10 +16,10 @@ fail=0
 pass() { printf '  %-50s ok\n' "$1"; }
 bad() { printf '  %-50s FAIL\n' "$1"; fail=1; }
 
-odin test audio/mp3
-odin build tests/mp3_compare.odin -file -o:speed -out:"$work/mp3_compare"
-odin build tests/movie_alpha.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
-odin build tests/alpha_fuzz.odin -file -o:speed -sanitize:address -out:"$work/alpha_fuzz"
+odin test audio/mp3 -collection:deps="${OICUT_DEPS:-..}"
+odin build tests/mp3_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/mp3_compare"
+odin build tests/movie_alpha.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
+odin build tests/alpha_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/alpha_fuzz"
 bash tests/mp3_fixtures.sh "$fx"
 
 if [ -d "$vectors" ]; then

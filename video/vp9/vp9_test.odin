@@ -1,6 +1,6 @@
 package vp9
 
-import common "../../common"
+import work "deps:oplat/work"
 import "core:slice"
 import "core:testing"
 
@@ -58,13 +58,10 @@ adaptation_without_counts_keeps_probabilities :: proc(t: ^testing.T) {
 }
 
 // The loop filter on a pool gives the frame raster order gives: on worker
-// threads, and on a pool that runs its ranges one at a time from the last.
+// threads, and on a pool without threads, where one range runs every row.
 @(test)
 loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
-	reversed :: proc(_: ^common.Work_Pool, count: int, task: common.Range_Proc, data: rawptr) {
-		for i := count - 1; i >= 0; i -= 1 do task(data, i, i + 1)
-	}
-	check :: proc(t: ^testing.T, $T: typeid, bit_depth, sb_rows, sb_cols: int, threads: ^common.Work_Pool) {
+	check :: proc(t: ^testing.T, $T: typeid, bit_depth, sb_rows, sb_cols: int, threads, serial: ^work.Pool) {
 		mi_rows, mi_cols := sb_rows * 8, sb_cols * 8
 		cells := make([]Filter_Cell, mi_rows * mi_cols)
 		defer delete(cells)
@@ -81,8 +78,7 @@ loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
 			for &s in p do s = T((128 + next(&seed) % 9) << uint(bit_depth - 8))
 		}
 		defer for p in source do delete(p)
-		reverse_pool := common.Work_Pool{run = reversed}
-		pools := [3]^common.Work_Pool{nil, threads, &reverse_pool}
+		pools := [3]^work.Pool{nil, threads, serial}
 		results: [3][3][]T
 		defer for r in results do for p in r do delete(p)
 		for pool, k in pools {
@@ -93,16 +89,18 @@ loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
 		for i in 0 ..< 3 {
 			testing.expect(t, !slice.equal(results[0][i], source[i]), "the filter changed nothing")
 			testing.expect(t, slice.equal(results[1][i], results[0][i]), "worker threads differ from raster order")
-			testing.expect(t, slice.equal(results[2][i], results[0][i]), "reversed ranges differ from raster order")
+			testing.expect(t, slice.equal(results[2][i], results[0][i]), "one range differs from raster order")
 		}
 	}
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 5)
-	defer common.destroy_static_pool(&pool)
+	pool, serial: work.Pool
+	work.pool_init(&pool, 5)
+	defer work.pool_destroy(&pool)
+	work.pool_init(&serial, 0)
+	defer work.pool_destroy(&serial)
 	for size in ([?][2]int{{5, 7}, {6, 1}, {2, 2}, {1, 4}, {9, 3}}) {
 		for _ in 0 ..< 20 {
-			check(t, u8, 8, size[0], size[1], &pool.work_pool)
-			check(t, u16, 10, size[0], size[1], &pool.work_pool)
+			check(t, u8, 8, size[0], size[1], &pool, &serial)
+			check(t, u16, 10, size[0], size[1], &pool, &serial)
 		}
 	}
 }

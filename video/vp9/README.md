@@ -16,7 +16,7 @@ tables, checked against their declared dimensions.
 import vp9d "../vp9/decoder"
 
 d: vp9d.Decoder
-vp9d.init_decoder(&d, pool)                 // optional caller Work_Pool
+vp9d.init_decoder(&d, pool)                 // optional caller work.Pool
 picture, shown, err := vp9d.decode_packet(&d, packet) // frame or superframe
 // picture.planes8 (8-bit) or planes16, strides in samples; valid until the next call
 vp9d.destroy_decoder(&d)
@@ -53,7 +53,7 @@ are implemented to the specification but had no libvpx fixture.
 ## Parallelism and performance
 
 Tile columns of a tile row decode in parallel. The loop filter runs as a
-superblock wavefront in one `Work_Pool` dispatch: superblock (r, c) needs
+superblock wavefront in one `work.run`: superblock (r, c) needs
 (r, c - 1) and (r - 1, c + 1), so workers claim superblock rows in order and
 follow the row above by two columns. Motion compensation (8-tap filters in
 native-width lanes) and the loop filter (sixteen edge lines as

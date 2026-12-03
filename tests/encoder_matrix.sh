@@ -6,9 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUILD=${BUILD:-build}
 mkdir -p $BUILD/enc
-odin build tests/encode_clip.odin -file -o:speed -out:$BUILD/encode_clip || exit 1
-odin build tests/yuv_dump.odin -file -o:speed -out:$BUILD/yuv_dump || exit 1
-odin build tests/yuv_compare.odin -file -o:speed -out:$BUILD/yuv_compare || exit 1
+odin build tests/encode_clip.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/encode_clip || exit 1
+odin build tests/yuv_dump.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/yuv_dump || exit 1
+odin build tests/yuv_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/yuv_compare || exit 1
 SRC=$BUILD/enc/src.yuv
 [ -f $SRC ] || ffmpeg -v error -i third_party/openh264/res/Zhling_1280x720.264 -frames:v 19 -f rawvideo -pix_fmt yuv420p -y $SRC
 # Average PSNR of a decoded raw file against the source, both read as raw so no container timing is involved

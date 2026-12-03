@@ -8,7 +8,7 @@
 //   [THREADS=n] decode_benchmark FILE video|audio|image
 package decode_benchmark
 
-import common "../common"
+import work "deps:oplat/work"
 import flac "../audio/flac"
 import media "../media"
 import native "../media/native"
@@ -59,11 +59,11 @@ main :: proc() {
 	} else {
 		config = audio_track(&r, &packets)
 	}
-	pool: common.Static_Pool
+	pool: work.Pool
 	options: native.Options
 	if threads, _ := strconv.parse_int(os.get_env("THREADS", context.temp_allocator)); threads > 1 {
-		common.init_static_pool(&pool, threads - 1)
-		options.pool = &pool.work_pool
+		work.pool_init(&pool, threads - 1)
+		options.pool = &pool
 	}
 	providers := [1]media.Provider{native.provider(&options)}
 	count: Count

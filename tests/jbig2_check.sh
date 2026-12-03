@@ -33,8 +33,8 @@ if [ ! -f "$fx/$inputs/bmp/bitmap.bmp" ]; then
 	git -C "$fx" checkout -q FETCH_HEAD
 fi
 
-timeout 300 odin test image/jbig2 -out:"$work/jbig2_test" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
-odin build tests/jbig2_compare.odin -file -o:speed -out:"$work/jbig2_compare"
+timeout 300 odin test image/jbig2 -collection:deps="${OICUT_DEPS:-..}" -out:"$work/jbig2_test" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
+odin build tests/jbig2_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/jbig2_compare"
 
 # The references: the one picture for bitmap-*, jbig2dec for annex H.
 magick "$fx/$inputs/bmp/bitmap.bmp" -threshold 50% -monochrome pbm:"$work/truth.pbm"
@@ -63,7 +63,7 @@ grep FAIL "$work/embedded.log" || true
 tail -1 "$work/embedded.log"
 
 echo "== fuzz"
-odin build tests/jbig2_compare.odin -file -o:speed -sanitize:address -out:"$work/jbig2_fuzz"
+odin build tests/jbig2_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/jbig2_fuzz"
 # The tool keeps its buffers to the end; leaks in the decoder show in odin test.
 ASAN_OPTIONS=detect_leaks=0 "$work/jbig2_fuzz" -fuzz "$work"/cases/*.jbig2 || fail=1
 

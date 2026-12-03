@@ -1,5 +1,6 @@
 package h265_encoder
 
+import work "deps:oplat/work"
 import common "../../../common"
 import "core:math"
 import "core:mem"
@@ -8,8 +9,17 @@ import "core:mem"
 // Encoder top level: parameter sets, slice header, frame encode.
 // ---------------------------------------------------------------------------
 
+Error :: enum {
+	None,
+	// The stop flag of the job it ran in (oplat:work) cut a map short. The
+	// call's output is taken back and the encoder is done: destroy it.
+	Stopped,
+}
+
 Encoder :: struct {
 	config:           Config,
+	// A map was stopped: every later call returns Stopped.
+	stopped:          bool,
 	width:            int,
 	height:           int,
 	coded_width:      int,
@@ -121,6 +131,7 @@ Encoder :: struct {
 init_encoder :: proc(enc: ^Encoder, config: Config, allocator := context.allocator) {
 	enc.allocator = allocator
 	enc.config = config
+	enc.stopped = false
 	enc.width = config.width
 	enc.height = config.height
 	enc.coded_width = (config.width + 7) / 8 * 8
@@ -834,7 +845,7 @@ build_tiles :: proc(enc: ^Encoder) {
 // ---------------------------------------------------------------------------
 // Parallel tile search. A tile's decisions read only their own tile (6.4.1
 // never reaches across tiles and the reference gathering clips at tile
-// edges), so the caller's Work_Pool runs the tiles concurrently over the
+// edges), so the caller's work.Pool runs the tiles concurrently over the
 // shared disjoint reconstruction and CU grid. Each tile's scratch is
 // preallocated at init and each item writes only its own tile. The trial
 // stream mirrors the contexts of the tile's real substream (9.3.2.2), which
@@ -886,16 +897,16 @@ tile_search_range :: proc(data: rawptr, first, end: int) {
 }
 
 @(private)
-search_tiles :: proc(enc: ^Encoder) {
+search_tiles :: proc(enc: ^Encoder) -> (stopped: bool) {
 	tasks := enc.tile_tasks
 	pool := enc.config.pool
 
 	if pool == nil {
 		tile_search_range(&tasks, 0, len(tasks))
-		return
+		return false
 	}
 
-	pool.run(pool, len(tasks), tile_search_range, &tasks)
+	return work.run(pool, len(tasks), tile_search_range, &tasks)
 }
 
 // tile_at_ts is the tile number of the coding tree block at tile-scan index ts.
@@ -1392,7 +1403,7 @@ encode_picture :: proc(enc: ^Encoder, poc: int, slice_type: Slice_Type, out: ^[d
 	// Search pass. With tiles each tile gets a trial stream mirroring its
 	// substream and the tiles search in parallel when threads allow.
 	if enc.tiles_on {
-		search_tiles(enc)
+		if search_tiles(enc) {enc.stopped = true; return}
 	} else {
 		common.init_bit_writer(&enc.trial_buf)
 		enc.trial_writer = common.Bit_Writer {
@@ -1423,7 +1434,7 @@ encode_picture :: proc(enc: ^Encoder, poc: int, slice_type: Slice_Type, out: ^[d
 		copy(enc.sao_src.y.data, enc.rec.y.data)
 		copy(enc.sao_src.u.data, enc.rec.u.data)
 		copy(enc.sao_src.v.data, enc.rec.v.data)
-		if enc.config.deblock do deblock_frame_on(enc, &enc.sao_src)
+		if enc.config.deblock && deblock_frame_on(enc, &enc.sao_src) {enc.stopped = true; return}
 		sao_decide_frame(enc)
 	}
 
@@ -1502,8 +1513,9 @@ encode_picture :: proc(enc: ^Encoder, poc: int, slice_type: Slice_Type, out: ^[d
 		copy(enc.rec.u.data, enc.sao_src.u.data)
 		copy(enc.rec.v.data, enc.sao_src.v.data)
 		sao_apply_frame(enc)
-	} else if enc.config.deblock {
-		deblock_frame(enc)
+	} else if enc.config.deblock && deblock_frame(enc) {
+		enc.stopped = true
+		return
 	}
 
 	// The suffix picture hash covers the filtered reconstruction, so it is
@@ -1539,7 +1551,22 @@ reset_lowdelay_gop :: proc(enc: ^Encoder) {
 // frame 0 is I and every later frame is B, predicting from list 0 = [t-1] and
 // list 1 = [t-1, t-2]. Without B frames this is the historical I/P path
 // (frame_index is the picture order count unless idr_period restarts a GOP).
+// Stopped leaves out as it was.
 encode_frame :: proc(
+	enc: ^Encoder,
+	y, u, v: [^]Sample,
+	y_stride, c_stride: int,
+	out: ^[dynamic]u8,
+) -> Error {
+	if enc.stopped do return .Stopped
+	start := len(out^)
+	code_frame(enc, y, u, v, y_stride, c_stride, out)
+	if enc.stopped {resize(out, start); return .Stopped}
+	return .None
+}
+
+@(private)
+code_frame :: proc(
 	enc: ^Encoder,
 	y, u, v: [^]Sample,
 	y_stride, c_stride: int,
@@ -1562,6 +1589,7 @@ encode_frame :: proc(
 		slice_type :=
 			enc.frame_index == 0 || idr || enc.config.intra_only_i_slices ? Slice_Type.I : Slice_Type.P
 		encode_picture(enc, poc, slice_type, out)
+		if enc.stopped do return
 		if !enc.config.intra_only_i_slices do promote_rec(enc, poc)
 		enc.frame_index += 1
 		return
@@ -1569,6 +1597,7 @@ encode_frame :: proc(
 
 	slice_type := enc.frame_index == 0 ? Slice_Type.I : Slice_Type.B
 	encode_picture(enc, enc.frame_index, slice_type, out)
+	if enc.stopped do return
 	promote_lowdelay(enc, enc.frame_index)
 	enc.frame_index += 1
 }
@@ -1576,6 +1605,10 @@ encode_frame :: proc(
 // Low-delay B needs no reordering: every input frame is coded as it arrives, so
 // there is never a buffered picture left to flush. The hierarchical GOP does
 // buffer, so it emits its partial final group here.
-flush_encoder :: proc(enc: ^Encoder, out: ^[dynamic]u8) {
+flush_encoder :: proc(enc: ^Encoder, out: ^[dynamic]u8) -> Error {
+	if enc.stopped do return .Stopped
+	start := len(out^)
 	if enc.config.hierarchical do flush_hier(enc, out)
+	if enc.stopped {resize(out, start); return .Stopped}
+	return .None
 }

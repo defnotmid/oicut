@@ -13,7 +13,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-# viewer/ runs on oplat (github.com/defnotmid/oplat), imported as deps:oplat/...:
+# The codecs' worker pool and viewer/ come from oplat (github.com/defnotmid/oplat),
+# imported as deps:oplat/...:
 # from the directory beside oicut, or from $OICUT_DEPS (CI checks it out there).
 deps=${OICUT_DEPS:-..}
 out=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oicut-ci
@@ -70,7 +71,7 @@ layers() {
 # only the parsing the hardware providers use (mp4_smoke reads and writes
 # through the video facade).
 patent_free() {
-	odin build tools/mp4_smoke -o:none -out:"$out/mp4_smoke" || return 1
+	odin build tools/mp4_smoke -collection:deps="$deps" -o:none -out:"$out/mp4_smoke" || return 1
 	! nm "$out/mp4_smoke" | grep -E 'h26[45]_decoder::decode_|h264_encoder::|h265_encoder::encode'
 }
 
@@ -89,18 +90,18 @@ check)
 	# Native H.264 and H.265 are compiled out by default: check and test those
 	# branches with -define:OICUT_PATENTED=true as well.
 	for p in $(git grep -l OICUT_PATENTED -- '*.odin' ':!tests' | xargs -n1 dirname | sort -u); do
-		run "check $p OICUT_PATENTED" odin check "$p" -vet -strict-style -no-entry-point -define:OICUT_PATENTED=true
+		run "check $p OICUT_PATENTED" odin check "$p" -collection:deps="$deps" -vet -strict-style -no-entry-point -define:OICUT_PATENTED=true
 	done
 	if [ "${2:-}" = --programs ]; then
-		for f in tests/*.odin; do run "check $f" odin check "$f" -file -vet -strict-style; done
+		for f in tests/*.odin; do run "check $f" odin check "$f" -collection:deps="$deps" -file -vet -strict-style; done
 		run "patent-free default build" patent_free
 	fi
 	;;
 test)
-	for p in $(test_packages); do run "test $p" odin test "$p" -o:none -out:"$out/oicut-test$exe"; done
+	for p in $(test_packages); do run "test $p" odin test "$p" -collection:deps="$deps" -o:none -out:"$out/oicut-test$exe"; done
 	# The packages whose tests change with the native H.264/H.265 gate, again with it on.
 	for p in $(git grep -l OICUT_NATIVE_H26 -- '*_test.odin' | xargs -n1 dirname | sort -u); do
-		run "test $p OICUT_PATENTED" odin test "$p" -o:none -define:OICUT_PATENTED=true -out:"$out/oicut-test$exe"
+		run "test $p OICUT_PATENTED" odin test "$p" -collection:deps="$deps" -o:none -define:OICUT_PATENTED=true -out:"$out/oicut-test$exe"
 	done
 	;;
 *)

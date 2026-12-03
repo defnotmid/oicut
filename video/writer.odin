@@ -133,6 +133,8 @@ media_error :: proc(e: media.Error) -> Error {
 		return .Codec_Error
 	case .Closed, .Wrong_Operation, .Busy, .Ended:
 		return .Closed
+	case .Stopped:
+		return .Stopped
 	}
 	return .Codec_Error
 }

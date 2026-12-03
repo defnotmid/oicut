@@ -1,6 +1,6 @@
 package webp
 
-import "../../common"
+import work "deps:oplat/work"
 import "base:intrinsics"
 import "core:os"
 
@@ -27,7 +27,7 @@ import "core:os"
 
 MAX_ENCODE_SIZE :: 16384
 
-encode :: proc(pixels: []u8, width, height: int, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (data: []u8, err: Error) {
+encode :: proc(pixels: []u8, width, height: int, pool: ^work.Pool = nil, allocator := context.allocator) -> (data: []u8, err: Error) {
 	if !encodable(pixels, width, height) do return nil, .Invalid
 	e: Lossless_Encoder
 	defer destroy_lossless_encoder(&e)
@@ -39,13 +39,13 @@ encode :: proc(pixels: []u8, width, height: int, pool: ^common.Work_Pool = nil, 
 	return take_output(&e)
 }
 
-write_file :: proc(path: string, pixels: []u8, width, height: int, pool: ^common.Work_Pool = nil) -> Error {
+write_file :: proc(path: string, pixels: []u8, width, height: int, pool: ^work.Pool = nil) -> Error {
 	data := encode(pixels, width, height, pool) or_return
 	defer delete(data)
 	return os.write_entire_file(path, data) == nil ? .None : .Invalid
 }
 
-encode_lossy :: proc(pixels: []u8, width, height: int, quality := 75, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (data: []u8, err: Error) {
+encode_lossy :: proc(pixels: []u8, width, height: int, quality := 75, pool: ^work.Pool = nil, allocator := context.allocator) -> (data: []u8, err: Error) {
 	if !lossy_encodable(pixels, width, height, quality) do return nil, .Invalid
 	e: Lossy_Encoder
 	defer destroy_lossy_encoder(&e)
@@ -54,7 +54,7 @@ encode_lossy :: proc(pixels: []u8, width, height: int, quality := 75, pool: ^com
 	return take_lossy_output(&e)
 }
 
-write_lossy_file :: proc(path: string, pixels: []u8, width, height: int, quality := 75, pool: ^common.Work_Pool = nil) -> Error {
+write_lossy_file :: proc(path: string, pixels: []u8, width, height: int, quality := 75, pool: ^work.Pool = nil) -> Error {
 	data := encode_lossy(pixels, width, height, quality, pool) or_return
 	defer delete(data)
 	return os.write_entire_file(path, data) == nil ? .None : .Invalid
@@ -71,11 +71,11 @@ Animation_Writer :: struct {
 	has_alpha:     bool,
 	lossy_ready:   bool,
 	prev_lossy:    bool,
-	pool:          ^common.Work_Pool,
+	pool:          ^work.Pool,
 }
 
 // loop_count 0 repeats forever.
-init_animation_writer :: proc(w: ^Animation_Writer, width, height: int, loop_count := 0, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> Error {
+init_animation_writer :: proc(w: ^Animation_Writer, width, height: int, loop_count := 0, pool: ^work.Pool = nil, allocator := context.allocator) -> Error {
 	if width < 1 || height < 1 || width > MAX_ENCODE_SIZE || height > MAX_ENCODE_SIZE || loop_count < 0 || loop_count > 0xffff do return .Invalid
 	w^ = {width = width, height = height, pool = pool}
 	init_lossless_encoder(&w.encoder, allocator) or_return
@@ -216,7 +216,7 @@ changed_rectangle :: proc(a, b: []u8, width, height: int) -> (x0, y0, x1, y1: in
 
 // Appends a VP8L chunk, padded to an even size.
 @(private)
-write_vp8l_chunk :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, pool: ^common.Work_Pool) -> Error {
+write_vp8l_chunk :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, pool: ^work.Pool) -> Error {
 	out := &e.w.out
 	if _, oom := append(out, "VP8L\x00\x00\x00\x00"); oom != nil do return .Out_Of_Memory
 	start := len(out)

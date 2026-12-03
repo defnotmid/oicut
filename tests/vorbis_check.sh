@@ -13,7 +13,7 @@ oracle=$PWD/.work/vorbis-oracle
 mkdir -p "$work"
 fail=0
 
-odin test audio/vorbis > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
+odin test audio/vorbis -collection:deps="${OICUT_DEPS:-..}" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
 bash tests/vorbis_fixtures.sh "$fx" > /dev/null
 
 if [ ! -f "$oracle/lib/libvorbisfile.a" ]; then
@@ -28,10 +28,10 @@ if [ ! -f "$oracle/lib/libvorbisfile.a" ]; then
 fi
 
 echo "== against libvorbis"
-odin run tests/vorbis_compare.odin -file -o:speed -microarch:native -extra-linker-flags:"-L$oracle/lib" -out:"$work/vorbis_compare" -- "$fx"/*.ogg || fail=1
+odin run tests/vorbis_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -microarch:native -extra-linker-flags:"-L$oracle/lib" -out:"$work/vorbis_compare" -- "$fx"/*.ogg || fail=1
 
 echo "== fuzz"
-odin build tests/audio_fuzz.odin -file -o:speed -sanitize:address -out:"$work/audio_fuzz"
+odin build tests/audio_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/audio_fuzz"
 "$work/audio_fuzz" 300 "$fx"/*.ogg || fail=1
 
 [ $fail = 0 ] && echo "vorbis gate: ok" || echo "vorbis gate: FAILED"

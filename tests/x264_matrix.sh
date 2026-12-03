@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUILD=${BUILD:-build}
 mkdir -p $BUILD/x264
-odin build tests/yuv_dump.odin -file -o:speed -out:$BUILD/yuv_dump || exit 1
-odin build tests/yuv_compare.odin -file -o:speed -out:$BUILD/yuv_compare || exit 1
+odin build tests/yuv_dump.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/yuv_dump || exit 1
+odin build tests/yuv_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/yuv_compare || exit 1
 SRC=$BUILD/x264/src.yuv
 [ -f $SRC ] || ffmpeg -v error -i third_party/openh264/res/Zhling_1280x720.264 -frames:v 8 -f rawvideo -pix_fmt yuv420p -y $SRC
 # High 10 and 4:2:2 runs (PIX, the stream's format as FFmpeg names it) encode

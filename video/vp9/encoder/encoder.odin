@@ -1,11 +1,11 @@
 package vp9_encoder
 
+import work "deps:oplat/work"
 import vp9 ".."
-import common "../../../common"
 import "core:mem"
 import "core:slice"
 
-Error :: enum {None, Invalid_Argument, Out_Of_Memory, Closed}
+Error :: enum {None, Invalid_Argument, Out_Of_Memory, Closed, Stopped} // Stopped: the stop flag of the job it ran in cut its work short
 
 Chroma_Subsampling :: enum {
 	YUV420, // ss_x = 1, ss_y = 1 (default)
@@ -26,7 +26,7 @@ Encoder_Config :: struct {
 	search_range: int, // integer pixels; zero selects 16
 	tile_cols_log2: int, // clipped to the VP9 limits for the width
 	ultrafast: bool, // prefer encode speed over size
-	pool: ^common.Work_Pool,
+	pool: ^work.Pool,
 }
 
 @(private)
@@ -345,12 +345,15 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 		for &v in t.above_context do v = {}
 		for &a in t.above_nonzero do for &v in a do v = 0
 	}
-	if e.config.pool != nil && e.config.pool.run != nil {
-		e.config.pool.run(e.config.pool, len(e.tiles), encode_tiles, raw_data(e.tiles))
+	stopped := false
+	if e.config.pool != nil {
+		stopped = work.run(e.config.pool, len(e.tiles), encode_tiles, raw_data(e.tiles))
 	} else {
 		encode_tiles(raw_data(e.tiles), 0, len(e.tiles))
 	}
-	filter_frame(e)
+	// A stop, as a failed append below, leaves the references and frame
+	// counter untouched.
+	if stopped || filter_frame(e) do return nil, false, .Stopped
 	extend_borders(e)
 	e.counts = {}
 	for &t in e.tiles {
@@ -362,8 +365,8 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	update_segmentation_probs(e)
 	build_compressed_header(e)
 	build_sym_probs(e)
-	if e.config.pool != nil && e.config.pool.run != nil {
-		e.config.pool.run(e.config.pool, len(e.tiles), flush_tiles, raw_data(e.tiles))
+	if e.config.pool != nil {
+		if work.run(e.config.pool, len(e.tiles), flush_tiles, raw_data(e.tiles)) {e.probs = saved; return nil, false, .Stopped}
 	} else {
 		flush_tiles(raw_data(e.tiles), 0, len(e.tiles))
 	}

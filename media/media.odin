@@ -97,6 +97,7 @@ Error :: enum {
 	Busy,
 	Ended,
 	Failed,
+	Stopped, // the stop flag of the job it ran in cut its work short (oplat:work)
 }
 
 Config :: struct {

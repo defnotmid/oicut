@@ -10,10 +10,10 @@ fail=0
 pass() { printf '  %-44s ok\n' "$1"; }
 bad() { printf '  %-44s FAIL\n' "$1"; fail=1; }
 
-odin test container/mp4
-odin test video -o:speed -define:OICUT_PATENTED=true
-odin build tools/mp4_smoke -o:speed -define:OICUT_PATENTED=true -out:"$work/mp4_smoke"
-odin build tests/mp4_interop.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/mp4_interop"
+odin test container/mp4 -collection:deps="${OICUT_DEPS:-..}"
+odin test video -collection:deps="${OICUT_DEPS:-..}" -o:speed -define:OICUT_PATENTED=true
+odin build tools/mp4_smoke -collection:deps="${OICUT_DEPS:-..}" -o:speed -define:OICUT_PATENTED=true -out:"$work/mp4_smoke"
+odin build tests/mp4_interop.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/mp4_interop"
 
 reference() { # file -> ref.rgba / ref.pcm next to it
 	if ffprobe -v error -select_streams v -show_entries stream=index -of csv=p=0 "$1" | grep -q .; then

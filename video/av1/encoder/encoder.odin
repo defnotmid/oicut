@@ -5,7 +5,7 @@ package av1_encoder
 // transforms, quantization/dequantization, intra/inter prediction, motion vector
 // referencing, loop filter, and CDEF with `video/av1` and `video/av1/decoder`.
 
-import common "../../../common"
+import work "deps:oplat/work"
 import av1 ".."
 import "core:mem"
 import "core:slice"
@@ -15,6 +15,7 @@ Error :: enum {
 	Invalid_Argument,
 	Out_Of_Memory,
 	Closed,
+	Stopped, // the stop flag of the job it ran in cut its work short
 }
 
 Chroma_Subsampling :: enum {
@@ -42,7 +43,7 @@ Encoder_Config :: struct {
 	tile_cols_log2:      int, // clipped to AV1 limits for the width
 	tile_rows_log2:      int, // clipped to AV1 limits for the height
 	ultrafast:           bool, // prefer encode speed over size
-	pool:                ^common.Work_Pool,
+	pool:                ^work.Pool,
 }
 
 @(private)
@@ -505,8 +506,9 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 		t.cdfs = e.cdfs
 	}
 
-	if e.config.pool != nil && e.config.pool.run != nil && len(e.tiles) > 1 {
-		e.config.pool.run(e.config.pool, len(e.tiles), encode_tiles, raw_data(e.tiles))
+	if e.config.pool != nil && len(e.tiles) > 1 {
+		// A stop, as a failed append, returns before the references change.
+		if work.run(e.config.pool, len(e.tiles), encode_tiles, raw_data(e.tiles)) do return nil, false, .Stopped
 	} else {
 		encode_tiles(raw_data(e.tiles), 0, len(e.tiles))
 	}

@@ -15,9 +15,10 @@ permissions:
 
 env:
   ODIN_RELEASE: dev-2026-12
-  # viewer/ runs on oplat, which each job checks out at this tag into deps/oplat
-  # for -collection:deps (.github/ci.sh).
-  OPLAT_REF: v0.1.12
+  # The codecs' worker pool (oplat:work) and viewer/ come from oplat, which
+  # each job checks out at this tag into deps/oplat for -collection:deps
+  # (.github/ci.sh).
+  OPLAT_REF: v0.1.15
   OICUT_DEPS: deps
 
 defaults:

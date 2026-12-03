@@ -1,9 +1,10 @@
 // Apple ProRes decoding (SMPTE RDD 36): 4:2:2 Proxy/LT/Standard/HQ and 4:4:4
 // 4444/4444 XQ with 8- or 16-bit alpha, progressive or interlaced. Slices are
-// independent, so a caller's Work_Pool decodes them in parallel; each slice
+// independent, so a caller's work.Pool decodes them in parallel; each slice
 // keeps its coefficients on its own stack and writes only its own samples.
 package prores_decoder
 
+import work "deps:oplat/work"
 import prores ".."
 import common "../../../common"
 import "base:intrinsics"
@@ -28,7 +29,7 @@ Frame :: struct {
 // One decoder per stream. Planes and slice records persist across frames and
 // grow only when a larger frame arrives.
 Decoder :: struct {
-	pool:    ^common.Work_Pool, // optional: slices run on the caller's pool
+	pool:    ^work.Pool, // optional: slices run on the caller's pool
 	samples: [dynamic]u16, // Y, Cb, Cr and alpha planes, macroblock aligned
 	slices:  [dynamic]Slice,
 }
@@ -67,7 +68,7 @@ Output :: struct {
 	depth:    uint,
 }
 
-init_decoder :: proc(d: ^Decoder, pool: ^common.Work_Pool = nil) {
+init_decoder :: proc(d: ^Decoder, pool: ^work.Pool = nil) {
 	d^ = {
 		pool = pool,
 	}
@@ -151,7 +152,7 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
 			picture.planes[i] = planes[i][parity * widths[i]:]
 		}
 		if d.pool != nil {
-			d.pool.run(d.pool, len(picture.slices), decode_slices, &picture)
+			if work.run(d.pool, len(picture.slices), decode_slices, &picture) do return f, .Stopped
 		} else {
 			decode_slices(&picture, 0, len(picture.slices))
 		}

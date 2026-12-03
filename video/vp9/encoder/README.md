@@ -60,7 +60,7 @@ vp9e.destroy_encoder(&e)
   intra modes (`DC`, `V`, `H`, `TM`).
 - `tile_cols_log2`: clipped to the specification's width-dependent limits.
   Zero normally means one tile; 2 permits four at 1080p. Tiles run on the
-  caller's `common.Work_Pool`. A nil pool executes exactly the same tile
+  caller's `work.Pool` (oplat). A nil pool executes exactly the same tile
   jobs serially, and produces identical bytes. The codec creates no threads.
 - Loop-filter level follows libvpx's AC-quantizer curve (`0.316 * ac_q + 3.87`,
   minus 4 on keyframes), capped at 63; lossless disables it.

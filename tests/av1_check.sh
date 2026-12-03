@@ -8,10 +8,10 @@ fx=${1:-.work/av1fx}
 work=.work/av1gate
 mkdir -p "$work"
 export TMPDIR=${TMPDIR:-$PWD/.work/tmp}
-odin build tests/av1_headers.odin -file -out:"$work/av1_headers" -o:speed -vet -strict-style
-odin build tests/av1_decode.odin -file -out:"$work/av1_decode" -o:speed
-odin build tests/av1_native_decode.odin -file -out:"$work/av1_native_decode" -o:speed -vet -strict-style
-odin build tests/movie_av1.odin -file -out:"$work/movie_av1" -o:speed
+odin build tests/av1_headers.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/av1_headers" -o:speed -vet -strict-style
+odin build tests/av1_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/av1_decode" -o:speed
+odin build tests/av1_native_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/av1_native_decode" -o:speed -vet -strict-style
+odin build tests/movie_av1.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/movie_av1" -o:speed
 pass=0 fail=0
 for f in "$fx"/*.obu; do
 	name=$(basename "$f" .obu)

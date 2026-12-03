@@ -85,6 +85,7 @@ Encoder_Phase :: enum {
 	Idle,
 	Coding,
 	Filtering,
+	Interpolating, // deblocked and expanded; a stop may leave interpolation to redo
 	Ready,
 }
 

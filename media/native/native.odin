@@ -1,10 +1,10 @@
 package media_native
 
+import work "deps:oplat/work"
 import media ".."
 import aac "../../audio/aac"
 import audio "../../audio"
 import aace "../../audio/aac/encoder"
-import common "../../common"
 import avcd "../../video/h264/decoder"
 import avce "../../video/h264/encoder"
 import hevcd "../../video/h265/decoder"
@@ -30,7 +30,7 @@ OICUT_NATIVE_H265 :: #config(OICUT_NATIVE_H265, OICUT_PATENTED)
 // borrows only the caller's persistent pool until close. Calls remain serial
 // per session, and the same pool must not be used by concurrent codec calls.
 Options :: struct {
-	pool:                           ^common.Work_Pool,
+	pool:                           ^work.Pool,
 	h264_slice_count:               int, // zero preserves the native default of four slices
 	h264_cabac:                     bool,
 	h264_transform_8x8:             bool,
@@ -93,7 +93,6 @@ aac_framing :: proc(transport: media.Audio_Transport) -> media.Framing {
 
 @(private)
 options_error :: proc(config: media.Config, options: Options) -> media.Error {
-	if options.pool != nil && options.pool.run == nil do return .Invalid_Config
 	if options.h264_slice_count < 0 || options.h265_tile_cols < 0 || options.h265_tile_rows < 0 do return .Invalid_Config
 	if config.operation != .Encode do return .None
 	if config.codec == .H264 && options.h264_slice_count > (config.height + 15) / 16 do return .Invalid_Config
@@ -135,7 +134,7 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 		case .None:
 		case .Unsupported:
 			return .Unsupported
-		case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .Out_Of_Memory, .Codec_Error, .End_Of_Stream, .Closed:
+		case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .Out_Of_Memory, .Codec_Error, .End_Of_Stream, .Closed, .Stopped:
 			return .Invalid_Config
 		}
 	case .AAC:
@@ -207,7 +206,7 @@ State :: struct {
 	pcm:                [dynamic]f32, // decoded audio, reserved at open
 	audio_sample_index: i64,
 	nal_scratch:        hevcd.Nal_Scratch,
-	pool:               ^common.Work_Pool,
+	pool:               ^work.Pool,
 }
 
 @(private)
@@ -409,6 +408,8 @@ decode_prores :: proc(session: ^media.Session, s: ^State, packet: media.Packet, 
 	f, err := proresd.decode_frame(s.prores_decoder, packet.data)
 	switch err {
 	case .None:
+	case .Stopped:
+		return .Stopped
 	case .Unsupported:
 		session.error_detail = "ProRes frame uses unsupported syntax"
 		return .Unsupported
@@ -464,6 +465,8 @@ decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, rec
 		switch err {
 		case .None:
 			return .None
+		case .Stopped:
+			return .Stopped
 		case .Unsupported:
 			session.error_detail = "VP9 frame uses unsupported features"
 			return .Unsupported
@@ -567,6 +570,8 @@ decode_audio :: proc(session: ^media.Session, s: ^State, packet: media.Packet, r
 	case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .End_Of_Stream, .Closed:
 		session.error_detail = s.audio_decoder.error_detail
 		return .Invalid_Input
+	case .Stopped:
+		return .Stopped
 	}
 	if receiver.audio == nil do return .None
 	ch := session.config.channels
@@ -789,6 +794,8 @@ map_avc_encoder_error :: proc(session: ^media.Session, err: avce.Error) -> media
 		return .Invalid_Input
 	case .Busy:
 		return .Busy
+	case .Stopped:
+		return .Stopped
 	case:
 		return .Codec_Error
 	}
@@ -851,7 +858,7 @@ encode_video_native :: proc(
 			}
 			// Source planes are borrowed only until encode_frame returns. The
 			// native encoder retains its own padded source; no alias is assumed.
-			hevce.encode_frame(
+			if hevce.encode_frame(
 				s.hevc_encoder,
 				planes[0],
 				planes[1],
@@ -859,7 +866,9 @@ encode_video_native :: proc(
 				frame.planes[0].stride / 2,
 				chroma_samples == 0 ? 0 : frame.planes[1].stride / 2,
 				&s.encoded,
-			)
+			) != .None {
+				return .Stopped
+			}
 			if e := encode_alpha_layer(s, frame); e != .None do return e
 			emit_packet(s, .Annex_B, receiver)
 			return .None
@@ -886,7 +895,7 @@ encode_video_native :: proc(
 			dst_offset += w * h
 		}
 		base := raw_data(s.input)
-		hevce.encode_frame(
+		if hevce.encode_frame(
 			s.hevc_encoder,
 			base,
 			chroma_samples == 0 ? nil : &base[frame.width * frame.height],
@@ -894,7 +903,9 @@ encode_video_native :: proc(
 			frame.width,
 			cw,
 			&s.encoded,
-		)
+		) != .None {
+			return .Stopped
+		}
 		if e := encode_alpha_layer(s, frame); e != .None do return e
 		emit_packet(s, .Annex_B, receiver)
 		return .None
@@ -946,7 +957,7 @@ encode_alpha_layer :: proc(s: ^State, frame: media.Video_Frame) -> media.Error {
 	chroma := frame.chroma == .Monochrome ? 0 : cw * ch
 	luma := frame.width * frame.height
 	base := raw_data(s.alpha_input)
-	hevce.encode_frame(
+	if hevce.encode_frame(
 		s.hevc_alpha_encoder,
 		base,
 		chroma == 0 ? nil : &base[luma],
@@ -954,7 +965,9 @@ encode_alpha_layer :: proc(s: ^State, frame: media.Video_Frame) -> media.Error {
 		frame.width,
 		cw,
 		&s.alpha_encoded,
-	)
+	) != .None {
+		return .Stopped
+	}
 	clear(&s.joined)
 	hevce.interleave_alpha(s.encoded[:], s.alpha_encoded[:], &s.joined)
 	clear(&s.alpha_encoded)
@@ -992,7 +1005,7 @@ drain_native :: proc(session: ^media.Session, receiver: media.Receiver) -> media
 	s := (^State)(session.state)
 	if session.config.operation == .Encode {
 		when OICUT_NATIVE_H265 {
-			if s.hevc_encoder != nil do hevce.flush_encoder(s.hevc_encoder, &s.encoded)
+			if s.hevc_encoder != nil && hevce.flush_encoder(s.hevc_encoder, &s.encoded) != .None do return .Stopped
 		}
 		if s.opus_encoder != nil {
 			// One frame of silence: the last input is in the MDCT overlap.
@@ -1128,7 +1141,7 @@ encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 	}
 	strides := [3]int{frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
 	packet, keyframe, err := vp9e.encode_frame(s.vp9_encoders[0], {frame.planes[0].data, frame.planes[1].data, frame.planes[2].data}, strides)
-	if err != .None do return err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
+	if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 	out := media.Packet {
 		data     = packet,
 		framing  = .Frame,
@@ -1138,7 +1151,7 @@ encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 		cw, ch := (w + 1) / 2, (h + 1) / 2
 		planes := s.vp9_alpha_planes
 		alpha, alpha_key, alpha_err := vp9e.encode_frame(s.vp9_encoders[1], {planes[:w * h], planes[w * h:][:cw * ch], planes[w * h + cw * ch:]}, {w, cw, cw})
-		if alpha_err != .None do return alpha_err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
+		if alpha_err != .None do return alpha_err == .Stopped ? .Stopped : alpha_err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 		if alpha_key != keyframe {session.error_detail = "VP9 colour and alpha keyframes disagree"; return .Codec_Error}
 		out.alpha = alpha
 	}
@@ -1152,6 +1165,8 @@ decode_av1 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, rec
 	p, shown, err := av1d.decode_packet(s.av1_decoder, packet.data)
 	switch err {
 	case .None:
+	case .Stopped:
+		return .Stopped
 	case .Unsupported:
 		session.error_detail = "AV1 frame uses unsupported features"
 		return .Unsupported
@@ -1253,7 +1268,7 @@ encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 			{frame.planes[0].data, frame.planes[1].data, frame.planes[2].data},
 			strides,
 		)
-		if err != .None do return err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
+		if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 		if receiver.packet != nil do receiver.packet({data = packet, framing = .Frame, keyframe = keyframe}, receiver.user)
 		return .None
 	}
@@ -1285,7 +1300,7 @@ encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 		dst_offset += w * h
 	}
 	packet, keyframe, err := av1e.encode_frame16(s.av1_encoder, planes16, strides16)
-	if err != .None do return err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
+	if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 	if receiver.packet != nil do receiver.packet({data = packet, framing = .Frame, keyframe = keyframe}, receiver.user)
 	return .None
 }

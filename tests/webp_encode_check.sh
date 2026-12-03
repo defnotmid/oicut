@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # WebP encoder gate: every file of libwebp's test corpus re-encoded
 # losslessly and lossily (-q 75) by webp, checked with dwebp and webp's own
-# decoder; the largest again on a Work_Pool; and the animations re-encoded
+# decoder; the largest again on a work.Pool; and the animations re-encoded
 # both ways, checked in anim_dump and webp_anim. Prints total sizes and
 # visible-pixel RGB PSNR against cwebp.
 # Fixtures: tests/webp_fixtures.sh.
@@ -11,9 +11,9 @@ fx=${1:-.work/webpfx}
 work=.work/webpencgate
 b=$fx/build
 rm -rf "${work:?}" && mkdir -p "$work/out" "$work/cwebp" "$work/lossy" "$work/cwebp_lossy"
-odin build tests/webp_encode.odin -file -out:"$work/webp_encode" -o:speed -vet -strict-style || exit 1
-odin build tests/webp_decode.odin -file -out:"$work/webp_decode" -o:speed -vet -strict-style || exit 1
-odin build tests/webp_anim.odin -file -out:"$work/webp_anim" -o:speed -vet -strict-style || exit 1
+odin build tests/webp_encode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/webp_encode" -o:speed -vet -strict-style || exit 1
+odin build tests/webp_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/webp_decode" -o:speed -vet -strict-style || exit 1
+odin build tests/webp_anim.odin -collection:deps="${OICUT_DEPS:-..}" -file -out:"$work/webp_anim" -o:speed -vet -strict-style || exit 1
 pass=0 fail=0 ours=0 default=0 fastest=0 count=0
 for f in "$fx"/testdata/*.webp; do
 	n=$(basename "$f" .webp)

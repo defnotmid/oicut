@@ -28,7 +28,7 @@ if [ ! -d "$repo/input/conformance" ]; then
 	git -C "$repo" checkout -q FETCH_HEAD
 fi
 
-odin build tests/jpx_compare.odin -file -o:speed -out:"$work/jpx_compare"
+odin build tests/jpx_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/jpx_compare"
 
 echo "== conformance"
 conformance=("$repo"/input/conformance/*.j2k "$repo"/input/conformance/*.j2c "$repo"/input/conformance/*.jp2)
@@ -72,7 +72,7 @@ code rgb.jp2 rgb.ppm -r 25
 grep -v "identical\|within" "$work/coded.log" || true
 
 echo "== fuzz"
-odin build tests/jpx_compare.odin -file -o:speed -sanitize:address -out:"$work/jpx_fuzz"
+odin build tests/jpx_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/jpx_fuzz"
 # The small files: every conformance stream under 300 KB, and the coded ones.
 small=()
 for f in "${conformance[@]}" "$work"/coded/*.j2k; do [ "$(stat -c %s "$f")" -lt 300000 ] && small+=("$f"); done

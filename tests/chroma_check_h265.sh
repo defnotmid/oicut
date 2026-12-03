@@ -17,8 +17,8 @@ if [ -n "$BASELINE_ENCODER" ] && { [ "$BASELINE_ENCODER" -ef "$WORK/encode" ] ||
     exit 1
 fi
 mkdir -p "$WORK"
-odin build tests/encode_h265.odin -file -o:speed -out:"$WORK/encode"
-odin build tests/decode_h265.odin -file -o:speed -out:"$WORK/decode"
+odin build tests/encode_h265.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$WORK/encode"
+odin build tests/decode_h265.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$WORK/decode"
 passed=0
 check() {
     local layout=$1 depth=$2 qp=$3 width=$4 height=$5 mode=$6 frames=${FRAMES:-6}

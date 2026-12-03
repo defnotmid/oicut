@@ -1,6 +1,6 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
 import h265 "../video/h265/encoder"
 import "core:fmt"
 import "core:os"
@@ -262,15 +262,15 @@ main :: proc() {
 	enc: h265.Encoder
 	// The thread pool is the caller's: the encoder never owns threads, so
 	// the application keeps control of scheduling and contention.
-	pool: common.Static_Pool
+	pool: work.Pool
 	pool_on := threads > 0
 	if pool_on {
-		common.init_static_pool(&pool, threads)
-		config.pool = &pool.work_pool
+		work.pool_init(&pool, threads)
+		config.pool = &pool
 	}
 	// The pool lives for the whole encode (an Odin defer is scoped to its
 	// block, so this one must sit at main scope).
-	defer if pool_on do common.destroy_static_pool(&pool)
+	defer if pool_on do work.pool_destroy(&pool)
 
 	h265.init_encoder(&enc, config)
 	defer h265.destroy_encoder(&enc)

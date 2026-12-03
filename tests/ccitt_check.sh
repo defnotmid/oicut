@@ -18,8 +18,8 @@ work=${1:-.work/ccitt-check}
 mkdir -p "$work/img" "$work/cases"
 fail=0
 
-odin test image/ccitt -out:"$work/ccitt_test" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
-odin build tests/ccitt_compare.odin -file -o:speed -out:"$work/ccitt_compare"
+odin test image/ccitt -collection:deps="${OICUT_DEPS:-..}" -out:"$work/ccitt_test" > "$work/test.log" 2>&1 || { cat "$work/test.log"; fail=1; }
+odin build tests/ccitt_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/ccitt_compare"
 "$work/ccitt_compare" pictures "$work/img"
 font=$(fc-match -f '%{file}' sans)
 magick -size 1728x1100 -background white -fill black -font "$font" -pointsize 22 caption:"$(sed -n 1,60p image/jpeg/README.md)" -threshold 50% -monochrome "$work/img/text.pbm"
@@ -94,7 +94,7 @@ grep FAIL "$work/tiff.log" || true
 tail -1 "$work/tiff.log"
 
 echo "== fuzz"
-odin build tests/ccitt_compare.odin -file -o:speed -sanitize:address -out:"$work/ccitt_fuzz"
+odin build tests/ccitt_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/ccitt_fuzz"
 cat "$work/gs.tsv" "$work/tiff.tsv" > "$work/all.tsv"
 # The tool keeps its manifest to the end; leaks in the decoder show in odin test.
 ASAN_OPTIONS=detect_leaks=0 "$work/ccitt_fuzz" fuzz "$work/all.tsv" || fail=1

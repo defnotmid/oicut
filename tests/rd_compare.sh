@@ -10,8 +10,8 @@ fi
 BUILD=${BUILD:-build}
 src=$1; width=$2; height=$3; frames=$4; name=$5
 mkdir -p "$BUILD/rd"
-odin build tests/encode_clip.odin -file -o:speed -out:"$BUILD/encode_clip"
-odin build tests/yuv_dump.odin -file -o:speed -out:"$BUILD/yuv_dump"
+odin build tests/encode_clip.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$BUILD/encode_clip"
+odin build tests/yuv_dump.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$BUILD/yuv_dump"
 for qp in 22 26 30; do
     for mode in shortlist exhaustive; do
         flags=()

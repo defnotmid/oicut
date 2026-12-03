@@ -104,6 +104,7 @@ code_hier_picture :: proc(
 	ref_left, ref_right: int,
 	out: ^[dynamic]u8,
 ) {
+	if enc.stopped do return
 	idx := poc - int(enc.queue_poc0)
 	slot := (enc.queue_head + idx) % MAX_HIER_FRAMES
 	copy_frame(&enc.source, &enc.hier_queue[slot])
@@ -129,6 +130,7 @@ code_hier_picture :: proc(
 	enc.search_ref = {0, 0}
 
 	encode_picture(enc, poc, slice_type, out)
+	if enc.stopped do return
 	hier_dpb_store(enc, i32(poc))
 }
 

@@ -14,10 +14,10 @@ fail=0
 pass() { printf '  %-44s ok\n' "$1"; }
 bad() { printf '  %-44s FAIL\n' "$1"; fail=1; }
 
-odin test audio/flac
-odin build tests/flac_compare.odin -file -o:speed -out:"$work/flac_compare"
-odin build tests/movie_alpha.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
-odin build tests/alpha_fuzz.odin -file -o:speed -sanitize:address -out:"$work/alpha_fuzz"
+odin test audio/flac -collection:deps="${OICUT_DEPS:-..}"
+odin build tests/flac_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/flac_compare"
+odin build tests/movie_alpha.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
+odin build tests/alpha_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -sanitize:address -out:"$work/alpha_fuzz"
 bash tests/flac_fixtures.sh "$fx"
 
 echo "== native decode: streaminfo MD5, FFmpeg bit-exact, 50 seeks"

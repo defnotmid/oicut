@@ -6,7 +6,7 @@
 //   webp_decode in.webp [ref.pam|-] [ref.pgm|-] [repeat] [threads]
 package main
 
-import "../common"
+import work "deps:oplat/work"
 import webp "../image/webp"
 import "core:fmt"
 import "core:math"
@@ -44,13 +44,13 @@ main :: proc() {
 	if len(os.args) > 4 do repeat, _ = strconv.parse_int(os.args[4])
 	threads := 1
 	if len(os.args) > 5 do threads, _ = strconv.parse_int(os.args[5])
-	pool: common.Static_Pool
-	work_pool: ^common.Work_Pool
+	pool: work.Pool
+	work_pool: ^work.Pool
 	if threads > 1 {
-		common.init_static_pool(&pool, threads - 1)
-		work_pool = &pool.work_pool
+		work.pool_init(&pool, threads - 1)
+		work_pool = &pool
 	}
-	defer if threads > 1 do common.destroy_static_pool(&pool)
+	defer if threads > 1 do work.pool_destroy(&pool)
 	ft, ferr := webp.get_features(data)
 	if ferr != .None do fail("features:", ferr)
 	img: webp.Image

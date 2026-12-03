@@ -12,16 +12,16 @@ fail=0
 pass() { printf '  %-48s ok\n' "$1"; }
 bad() { printf '  %-48s FAIL\n' "$1"; fail=1; }
 
-odin test video/prores/decoder
-odin test video/vp9
-odin test video/vp9/decoder
-odin test container/webm
-odin test container/mp4
-odin test video -o:speed -define:OICUT_PATENTED=true
-odin build tests/alpha_compare.odin -file -o:speed -out:"$work/alpha_compare"
-odin build tests/movie_alpha.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
-odin build tests/alpha_fuzz.odin -file -o:speed -define:OICUT_PATENTED=true -sanitize:address -out:"$work/alpha_fuzz"
-odin build tests/movie_planar.odin -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_planar"
+odin test video/prores/decoder -collection:deps="${OICUT_DEPS:-..}"
+odin test video/vp9 -collection:deps="${OICUT_DEPS:-..}"
+odin test video/vp9/decoder -collection:deps="${OICUT_DEPS:-..}"
+odin test container/webm -collection:deps="${OICUT_DEPS:-..}"
+odin test container/mp4 -collection:deps="${OICUT_DEPS:-..}"
+odin test video -collection:deps="${OICUT_DEPS:-..}" -o:speed -define:OICUT_PATENTED=true
+odin build tests/alpha_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/alpha_compare"
+odin build tests/movie_alpha.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_alpha"
+odin build tests/alpha_fuzz.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -sanitize:address -out:"$work/alpha_fuzz"
+odin build tests/movie_planar.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -define:OICUT_PATENTED=true -out:"$work/movie_planar"
 bash tests/alpha_fixtures.sh "$work/fx" $large > /dev/null
 
 echo "== decoded planes against FFmpeg (ProRes colour within 1, VP9 and alpha exact)"

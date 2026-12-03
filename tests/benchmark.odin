@@ -1,5 +1,5 @@
 package main
-import common "../common"
+import work "deps:oplat/work"
 import avc_enc "../video/h264/encoder"
 import "core:fmt"
 import "core:mem"
@@ -32,17 +32,17 @@ main :: proc() {
 			fmt.eprintln("unknown option:", arg); os.exit(2)
 		}
 	}
-	if w <= 0 || h <= 0 || w > 16384 || h > 16384 || (w | h) & 1 != 0 || frames < 2 || frames > 100000 || workers < 1 || workers > common.MAX_STATIC_POOL_THREADS + 1 || slices < 1 || qp < 0 || qp > 51 do os.exit(2)
+	if w <= 0 || h <= 0 || w > 16384 || h > 16384 || (w | h) & 1 != 0 || frames < 2 || frames > 100000 || workers < 1 || workers > benchmark_support.MAX_WORKERS || slices < 1 || qp < 0 || qp > 51 do os.exit(2)
 	data, err := os.read_entire_file(os.args[1], context.allocator)
 	if err != nil {fmt.eprintln(err); os.exit(1)}
 	defer delete(data)
 	frame_bytes := w * h * 3 / 2
 	if len(data) % frame_bytes != 0 ||
 	   frames > len(data) / frame_bytes {fmt.eprintln("incomplete input frames"); os.exit(1)}
-	pool: common.Static_Pool
-	if workers > 1 do common.init_static_pool(&pool, workers - 1)
-	defer if workers > 1 do common.destroy_static_pool(&pool)
-	if err := benchmark_support.pin_video_cpus(workers > 1 ? &pool.work_pool : nil, workers);
+	pool: work.Pool
+	if workers > 1 do work.pool_init(&pool, workers - 1)
+	defer if workers > 1 do work.pool_destroy(&pool)
+	if err := benchmark_support.pin_video_cpus(workers > 1 ? &pool : nil, workers);
 	   err != .None {
 		fmt.eprintln(benchmark_support.pin_error_description(err)); os.exit(2)
 	}
@@ -86,7 +86,7 @@ main :: proc() {
 				w / 2,
 				frame % 15 == 0,
 				&out,
-				workers > 1 ? &pool.work_pool : nil,
+				workers > 1 ? &pool : nil,
 			)
 			frame_times[rep * frames + frame] = time.duration_milliseconds(time.tick_since(start))
 			if err != .None {fmt.eprintln(err); os.exit(1)}

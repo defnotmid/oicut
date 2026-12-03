@@ -1,7 +1,7 @@
 package h264_encoder
 
+import work "deps:oplat/work"
 import h264 ".."
-import common "../../../common"
 import decoder "../decoder"
 import "core:mem"
 import "core:testing"
@@ -32,11 +32,11 @@ test_cpu_buffer_allocator_survives_foreign_caller_and_workers :: proc(t: ^testin
 	for workers in ([2]int{0, 2}) {
 		// Worker contexts and source/output ownership deliberately differ from
 		// the allocator captured by both codec states at initialization.
-		pool: common.Static_Pool
-		common.init_static_pool(&pool, workers)
-		defer common.destroy_static_pool(&pool)
-		work: ^common.Work_Pool
-		if workers != 0 do work = &pool.work_pool
+		pool: work.Pool
+		work.pool_init(&pool, workers)
+		defer work.pool_destroy(&pool)
+		work: ^work.Pool
+		if workers != 0 do work = &pool
 		owner, ambient: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&owner, context.allocator)
 		mem.tracking_allocator_init(&ambient, context.allocator)

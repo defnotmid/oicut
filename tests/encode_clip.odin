@@ -1,6 +1,6 @@
 package main
 
-import common "../common"
+import work "deps:oplat/work"
 import avc_enc "../video/h264/encoder"
 import "core:fmt"
 import "core:os"
@@ -39,7 +39,7 @@ main :: proc() {
 		num_ref_frames = 1,
 	}
 	use_threads, verbose := false, false
-	workers := clamp(os.get_processor_core_count(), 1, common.MAX_STATIC_POOL_THREADS + 1)
+	workers := work.default_threads() + 1
 	for i := 6; i < len(os.args); i += 1 {
 		next :: proc(i: ^int) -> int {i^ += 1; if i^ >= len(os.args) {fmt.eprintln(
 					"missing option value",
@@ -84,10 +84,7 @@ main :: proc() {
 	   config.num_ref_frames > 4 ||
 	   config.bitrate_kbps < 0 ||
 	   config.slice_count < 0 ||
-	   workers < 1 ||
-	   workers >
-		   common.MAX_STATIC_POOL_THREADS +
-			   1 {fmt.eprintln("invalid encoder configuration"); os.exit(2)}
+	   workers < 1 {fmt.eprintln("invalid encoder configuration"); os.exit(2)}
 	data, err := os.read_entire_file(os.args[1], context.allocator)
 	if err != nil {
 		fmt.println("cannot read", os.args[1])
@@ -99,9 +96,9 @@ main :: proc() {
 	   frames >
 		   len(data) /
 			   frame_size {fmt.eprintln("input does not contain the requested complete frames"); os.exit(1)}
-	pool: common.Static_Pool
-	if use_threads do common.init_static_pool(&pool, workers - 1)
-	defer if use_threads do common.destroy_static_pool(&pool)
+	pool: work.Pool
+	if use_threads do work.pool_init(&pool, workers - 1)
+	defer if use_threads do work.pool_destroy(&pool)
 	encoder: avc_enc.Encoder_State
 	avc_enc.init_encoder(&encoder, config)
 	defer avc_enc.destroy_encoder(&encoder)
@@ -119,7 +116,7 @@ main :: proc() {
 			width / 2,
 			f % config.gop_size == 0,
 			&out,
-			use_threads ? &pool.work_pool : nil,
+			use_threads ? &pool : nil,
 		); err != .None {fmt.eprintln(err); os.exit(1)}
 		if verbose do fmt.printfln("frame %d: %d bytes, next qp %v", f, len(out) - before, encoder.rate.qp)
 	}

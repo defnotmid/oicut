@@ -1,6 +1,6 @@
 package webp
 
-import "../../common"
+import work "deps:oplat/work"
 
 // Animated WebP (RFC 9649, "Animation"): frames decoded in order onto a
 // canvas, each a rectangle that overwrites or alpha-blends what the previous
@@ -22,7 +22,7 @@ Animation :: struct {
 	time:      int, // milliseconds, the next frame's start
 	canvas:    []u8, // RGBA, the current frame
 	disposed:  []u8, // the previous canvas after its frame's disposal
-	pool:      ^common.Work_Pool,
+	pool:      ^work.Pool,
 	allocator: Allocator,
 }
 
@@ -32,7 +32,7 @@ Frame :: struct {
 	duration: int,
 }
 
-init_animation :: proc(a: ^Animation, data: []u8, pool: ^common.Work_Pool = nil, allocator := context.allocator) -> (err: Error) {
+init_animation :: proc(a: ^Animation, data: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> (err: Error) {
 	a^ = {pool = pool, allocator = allocator}
 	defer if err != .None do destroy_animation(a)
 	a.features = get_features(data) or_return

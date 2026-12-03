@@ -108,7 +108,7 @@ decode_av1_temporal_unit :: proc(d: ^AV1_Decoder, data: []u8, receiver: AV1_Rece
 	case .None:
 	case .Unsupported:
 		return .Unsupported
-	case .Invalid_Data:
+	case .Invalid_Data, .Stopped: // the parser runs no maps: never Stopped
 		return .Invalid_Argument
 	}
 	for &frame in d.frames {

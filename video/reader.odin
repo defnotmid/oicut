@@ -694,7 +694,11 @@ on_frame :: proc(f: media.Video_Frame, user: rawptr) {
 		prepare_conversion(&r.conversion, &job, color)
 	}
 	// Bands of rows convert (or copy) independently on the caller's pool.
-	run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil)
+	if run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil) {
+		append(&r.free, buffer)
+		r.err = .Stopped
+		return
+	}
 	append(&r.queue, queued)
 }
 

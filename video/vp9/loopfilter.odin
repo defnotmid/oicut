@@ -1,5 +1,6 @@
 package vp9
 
+import work "deps:oplat/work"
 import common "../../common"
 import "base:intrinsics"
 import "core:simd"
@@ -112,14 +113,14 @@ Filter_Wavefront :: struct($T: typeid) {
 // superblock rows in order and filters (r, c) once row r - 1 has finished
 // column min(c + 1, sb_cols - 1), spinning until it has. A claimed row always
 // has a running owner and row 0 waits for nothing, so the run finishes on any
-// pool, also one that runs its ranges one after another. This is the one
-// Work_Pool task whose ranges are not independent items (see common/parallel.odin):
-// the count only says how many rows can be in progress at once, which is
-// (sb_cols + 1) / 2 since each row trails the one above by two columns.
-loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool: ^common.Work_Pool) {
-	if pool == nil || pool.run == nil || sb_rows <= 1 {
+// pool, also when one range runs every row. Its ranges are not independent
+// items: the count only says how many rows can be in progress at once, which
+// is (sb_cols + 1) / 2 since each row trails the one above by two columns.
+// stopped: a stop (oplat:work) skipped ranges, and rows may be unfiltered.
+loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool: ^work.Pool) -> (stopped: bool) {
+	if pool == nil || sb_rows <= 1 {
 		for r in 0 ..< sb_rows do for c in 0 ..< sb_cols do loop_filter_superblock(f, r, c)
-		return
+		return false
 	}
 	assert(sb_rows <= MAX_SB_ROWS)
 	done_col: [MAX_SB_ROWS]i32 = ---
@@ -145,7 +146,7 @@ loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool
 			}
 		}
 	}
-	pool.run(pool, min(sb_rows, (sb_cols + 1) / 2), run, &job)
+	return work.run(pool, min(sb_rows, (sb_cols + 1) / 2), run, &job)
 }
 
 @(private)

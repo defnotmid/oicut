@@ -99,13 +99,13 @@ or the decoder's `is_unsupported` predicate.
 Native video scheduling is an explicit provider binding:
 
 ```odin
-import common "../common"
+import work "deps:oplat/work"
 
-pool: common.Static_Pool
-common.init_static_pool(&pool, 2)
-defer common.destroy_static_pool(&pool) // after every bound session closes
+pool: work.Pool
+work.pool_init(&pool, work.default_threads())
+defer work.pool_destroy(&pool) // after every bound session closes
 options := native.Options{
-    pool=&pool.work_pool,
+    pool=&pool,
     h264_slice_count=4,
     h264_cabac=true, h264_transform_8x8=true,
     h265_tile_cols=2, h265_tile_rows=2,

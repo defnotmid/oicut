@@ -12,7 +12,7 @@
 // letters are the keyboard layout's, wherever they sit.
 package viewer
 
-import common "../common"
+import work "deps:oplat/work"
 import media "../media"
 import native "../media/native"
 import "core:fmt"
@@ -81,10 +81,10 @@ main :: proc() {
 		os.exit(2)
 	}
 
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 7)
-	defer common.destroy_static_pool(&pool)
-	options := native.Options{pool = &pool.work_pool}
+	pool: work.Pool
+	work.pool_init(&pool, 7)
+	defer work.pool_destroy(&pool)
+	options := native.Options{pool = &pool}
 
 	p: Player
 	s := &p.source

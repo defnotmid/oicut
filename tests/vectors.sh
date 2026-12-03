@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 BUILD=${BUILD:-build}
 mkdir -p $BUILD/vectors
-odin build tests/yuv_dump.odin -file -o:speed -out:$BUILD/yuv_dump || exit 1
-odin build tests/yuv_compare.odin -file -o:speed -out:$BUILD/yuv_compare || exit 1
+odin build tests/yuv_dump.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/yuv_dump || exit 1
+odin build tests/yuv_compare.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:$BUILD/yuv_compare || exit 1
 exact=0; total=0; failures=0
 shopt -s nullglob
 for f in third_party/openh264/res/*.264 third_party/openh264/res/*.jsv third_party/openh264/res/*.h264; do

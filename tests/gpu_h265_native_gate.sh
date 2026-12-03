@@ -18,9 +18,9 @@ fi
 mkdir -p "$3"
 work="$(realpath "$3")"
 cd "$root"
-odin build tests/encode_h265.odin -file -o:speed -out:"$work/encode-h265"
-odin build tests/decode_h265.odin -file -o:speed -out:"$work/decode-h265"
-odin build tests/gpu_h265_decode.odin -file -o:speed -out:"$work/gpu-h265"
+odin build tests/encode_h265.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/encode-h265"
+odin build tests/decode_h265.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/decode-h265"
+odin build tests/gpu_h265_decode.odin -collection:deps="${OICUT_DEPS:-..}" -file -o:speed -out:"$work/gpu-h265"
 passed=0
 refused=0
 failed=0
