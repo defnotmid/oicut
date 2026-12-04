@@ -34,17 +34,19 @@ main :: proc() {
 
 	frames := 0
 	spent: [2]time.Duration
+	buf_a, buf_b: [dynamic]u8
+	defer {delete(buf_a); delete(buf_b)}
 	for {
 		start := time.tick_now()
-		a, ea := video.next_frame(&hardware)
+		a, ea := video.read_rgba(&hardware, &buf_a)
 		spent[0] += time.tick_since(start)
 		start = time.tick_now()
-		b, eb := video.next_frame(&native)
+		b, eb := video.read_rgba(&native, &buf_b)
 		spent[1] += time.tick_since(start)
 		if ea != eb do fail("frame", frames, ea, hardware.error_detail, "vs", eb, native.error_detail)
 		if ea == .End_Of_Stream do break
 		if ea != .None do fail("frame", frames, ea, hardware.error_detail)
-		if a.index != b.index || string(a.rgba) != string(b.rgba) do fail("frame", frames, "differs")
+		if a.index != b.index || string(buf_a[:]) != string(buf_b[:]) do fail("frame", frames, "differs")
 		frames += 1
 	}
 	if frames != v.frame_count do fail("decoded", frames, "frames, expected", v.frame_count)
@@ -52,10 +54,10 @@ main :: proc() {
 
 	// Seeks, backwards included, land on the same frames.
 	for t in ([]f64{v.duration * 0.7, v.duration * 0.2, v.duration * 0.9, 0}) {
-		a, ea := video.frame_at(&hardware, t)
-		b, eb := video.frame_at(&native, t)
+		a, ea := video.read_rgba_at(&hardware, t, &buf_a)
+		b, eb := video.read_rgba_at(&native, t, &buf_b)
 		if ea != .None || eb != .None do fail("seek", t, ea, hardware.error_detail, eb, native.error_detail)
-		if a.index != b.index || string(a.rgba) != string(b.rgba) do fail("seek to", t, "differs: frames", a.index, b.index)
+		if a.index != b.index || string(buf_a[:]) != string(buf_b[:]) do fail("seek to", t, "differs: frames", a.index, b.index)
 	}
 	fmt.println("  seeks identical")
 }

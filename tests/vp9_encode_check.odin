@@ -162,7 +162,7 @@ verify :: proc(path: string, expected, expected_alpha: []u8, w, h, frames, gop: 
 	decoder.init_decoder(&d); decoder.init_decoder(&ad)
 	defer {decoder.destroy_decoder(&d); decoder.destroy_decoder(&ad)}
 	mr: video.Reader
-	require(video.open_reader(&mr, path, {preference = .Native, format = .Planar}) == .None, "movie open")
+	require(video.open_reader(&mr, path, {preference = .Native}) == .None, "movie open")
 	defer video.close_reader(&mr)
 	require(mr.video.has_alpha == alpha, "movie alpha metadata")
 	if frames >= 8 {
@@ -173,31 +173,35 @@ verify :: proc(path: string, expected, expected_alpha: []u8, w, h, frames, gop: 
 		}
 	}
 	at := 0
+	buf: [dynamic]u8
+	defer delete(buf)
 	for f in 0 ..< frames {
 		packet, err := webm.read_sample(&r, 0, f)
 		require(err == .None && packet.sync == (f % gop == 0), "read packet/keyframe")
 		pic, shown, de := decoder.decode_packet(&d, packet.data)
 		require(de == .None && shown, "native decode colour")
-		frame, me := video.next_frame(&mr)
+		p, me := video.read_planar(&mr, &buf)
 		require(me == .None, "movie decode")
 		ap: decoder.Picture
 		if alpha {
 			ap, shown, de = decoder.decode_packet(&ad, packet.additional)
 			require(de == .None && shown, "native decode alpha")
 		}
-		for p in 0 ..< 3 {
-			pw, ph := p == 0 ? w : (w + 1) / 2, p == 0 ? h : (h + 1) / 2
+		for plane_idx in 0 ..< 3 {
+			pw, ph := plane_idx == 0 ? w : (w + 1) / 2, plane_idx == 0 ? h : (h + 1) / 2
+			plane := buf[p.offsets[plane_idx]:]
+			alpha_plane := p.alpha_stride != 0 ? buf[p.alpha_offset:] : nil
 			for y in 0 ..< ph {
-				require(string(pic.planes8[p][y * pic.strides[p]:][:pw]) == string(expected[at:][:pw]), "decoder != encoder reconstruction")
-				require(string(frame.planar.planes[p][y * pw:][:pw]) == string(expected[at:][:pw]), "movie != encoder reconstruction")
+				require(string(pic.planes8[plane_idx][y * pic.strides[plane_idx]:][:pw]) == string(expected[at:][:pw]), "decoder != encoder reconstruction")
+				require(string(plane[y * p.strides[plane_idx]:][:pw]) == string(expected[at:][:pw]), "movie != encoder reconstruction")
 				if alpha {
-					require(string(ap.planes8[p][y * ap.strides[p]:][:pw]) == string(expected_alpha[at:][:pw]), "alpha decoder != encoder reconstruction")
-					if p == 0 do require(string(frame.planar.alpha[y * pw:][:pw]) == string(expected_alpha[at:][:pw]), "movie alpha != encoder reconstruction")
+					require(string(ap.planes8[plane_idx][y * ap.strides[plane_idx]:][:pw]) == string(expected_alpha[at:][:pw]), "alpha decoder != encoder reconstruction")
+					if plane_idx == 0 do require(string(alpha_plane[y * p.alpha_stride:][:pw]) == string(expected_alpha[at:][:pw]), "movie alpha != encoder reconstruction")
 				}
 				at += pw
 			}
 		}
 	}
-	_, end := video.next_frame(&mr)
+	_, end := video.read_planar(&mr, &buf)
 	require(end == .End_Of_Stream, "movie frame count")
 }

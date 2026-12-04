@@ -134,7 +134,7 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 		case .None:
 		case .Unsupported:
 			return .Unsupported
-		case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .Out_Of_Memory, .Codec_Error, .End_Of_Stream, .Closed, .Stopped:
+		case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .Out_Of_Memory, .Codec_Error, .End_Of_Stream, .Closed, .Output_Too_Small, .Stopped:
 			return .Invalid_Config
 		}
 	case .AAC:
@@ -715,7 +715,7 @@ decode_audio :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -
 	case .Codec_Error, .Out_Of_Memory:
 		session.error_detail = s.audio_decoder.error_detail
 		return .Codec_Error
-	case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .End_Of_Stream, .Closed:
+	case .Invalid_Config, .Invalid_Input, .Invalid_Data, .IO_Error, .End_Of_Stream, .Closed, .Output_Too_Small:
 		session.error_detail = s.audio_decoder.error_detail
 		return .Invalid_Input
 	case .Stopped:

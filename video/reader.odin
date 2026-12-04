@@ -21,8 +21,7 @@ Reader_Config :: struct {
 	preference:          media.Preference, // Automatic decodes with Vulkan Video when admitted
 	native_options:      ^native.Options, // its pool also runs ProRes slices and VP9 tiles
 	gpu_context:         ^vulkan.Context,
-	premultiplied_alpha: bool, // Frame.rgba premultiplied by alpha instead of straight
-	format:              Frame_Format, // RGBA (default) or Planar
+	premultiplied_alpha: bool, // read_rgba output premultiplied by alpha instead of straight
 }
 
 // The container, the audio codecs and the audio track's description are
@@ -46,18 +45,15 @@ Video_Info :: struct {
 	decodable:        bool, // a decoder admits the track (probed at open); else error_detail says why
 }
 
-// A decoded frame: RGBA8, top-down, tight rows. Alpha comes from the video
-// when Video_Info.has_alpha (else 255), straight or premultiplied as
-// configured. With Reader_Config.format = .Planar, `planar` holds the
-// decoded planes instead and rgba is empty. Both are valid until the next
-// frame call on the reader.
+// A decoded RGBA8 frame written into the caller's destination buffer:
+// top-down, tight rows (stride = width * 4, size = height * stride). Alpha
+// comes from the video when Video_Info.has_alpha (else 255), straight or
+// premultiplied as configured.
 Frame :: struct {
-	rgba:                  []u8,
-	planar:                Planar,
-	width, height, stride: int,
-	pts:                   i64, // Video_Info.timescale ticks; the frame shows from pts until the next frame
-	time:                  f64, // seconds
-	index:                 int, // presentation-order frame number
+	width, height, stride, size: int,
+	pts:                         i64, // Video_Info.timescale ticks; the frame shows from pts until the next frame
+	time:                        f64, // seconds
+	index:                       int, // presentation-order frame number
 }
 
 Reader :: struct {
@@ -95,11 +91,6 @@ Reader :: struct {
 	last_output:    i64,
 	want_from:      i64, // earlier output is dropped without conversion
 	drained:        bool,
-	queue:          [dynamic]Queued_Frame,
-	queue_head:     int,
-	current:        Queued_Frame,
-	has_current:    bool,
-	free:           [dynamic][]u8,
 	err:            Error,
 }
 
@@ -110,14 +101,6 @@ Sample_Index :: struct {
 	pts:          []i64,
 	sync:         []bool,
 	presentation: []i32,
-}
-
-@(private)
-Queued_Frame :: struct {
-	pts:           i64,
-	data:          []u8, // RGBA, or the planes of `planar`
-	planar:        Planar,
-	width, height: int,
 }
 
 open_reader :: proc(r: ^Reader, path: string, config := Reader_Config{}) -> Error {
@@ -489,11 +472,6 @@ close_reader :: proc(r: ^Reader) {
 		free(r.own_context)
 	}
 	audio.close(&r.audio)
-	for q in r.queue[r.queue_head:] do delete(q.data)
-	if r.has_current do delete(r.current.data)
-	for b in r.free do delete(b)
-	delete(r.free)
-	delete(r.queue)
 	delete(r.decoded)
 	delete(r.parameter_sets)
 	delete(r.keyframes)
@@ -586,9 +564,6 @@ reset_video :: proc(r: ^Reader, k: int) -> Error {
 	}
 	r.next_feed = k
 	r.skip_before = r.index.pts[k]
-	for q in r.queue[r.queue_head:] do append(&r.free, q.data)
-	clear(&r.queue)
-	r.queue_head = 0
 	r.last_output = min(i64)
 	r.drained = false
 	r.err = .None
@@ -656,16 +631,25 @@ open_video :: proc(r: ^Reader) -> Error {
 	return .None
 }
 
-// Receives every picture the decoder has ready. Those at or after want_from
-// are queued: for Planar as received, else converted to RGBA.
+// Peeks the next picture the decoder has ready, feeding samples (or draining)
+// until one at or after want_from arrives. Earlier pictures are dropped
+// without conversion; the ready picture stays unconsumed in the session.
 @(private)
-receive_frames :: proc(r: ^Reader) -> Error {
+next_ready_picture :: proc(r: ^Reader) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
 	for {
 		// An empty destination asks for the next picture's layout.
-		f, ready, e := media.receive_video(&r.session, []u8{})
-		if e == .None && !ready do return .None
-		if e != .Output_Too_Small {r.error_detail = r.session.error_detail; return media_error(e)}
-		r.last_output = f.pts
+		ready: bool
+		e: media.Error
+		f, ready, e = media.receive_video(&r.session, []u8{})
+		if e == .None && !ready {
+			if r.drained do return {}, {}, .End_Of_Stream
+			feed_video(r) or_return
+			continue
+		}
+		if e != .Output_Too_Small {
+			r.error_detail = r.session.error_detail
+			return {}, {}, media_error(e)
+		}
 		if r.video.bit_depth == 0 || r.video.codec == .VP9 {
 			r.video.bit_depth = f.bit_depth
 			r.video.chroma = f.chroma
@@ -677,48 +661,18 @@ receive_frames :: proc(r: ^Reader) -> Error {
 			r.video.color = c
 			r.color_from_frames = false
 		}
-		planar := r.config.format == .Planar
-		if f.pts < r.want_from || !planar {
-			if _, _, re := media.receive_video(&r.session, &r.decoded); re != .None {r.error_detail = r.session.error_detail; return media_error(re)}
-			if f.pts < r.want_from do continue
-		}
-		color := r.video.color
-		// Matrix 0, H.273's identity, marks G, B, R planes (VP9 sRGB).
-		if f.color.primaries != 0 && f.color.matrix_coeffs == 0 do color.matrix_coeffs = 0
-		size := planar ? f.size : f.width * f.height * 4
-		buffer: []u8
-		for len(r.free) > 0 {
-			b := pop(&r.free)
-			if len(b) == size {buffer = b; break}
-			delete(b)
-		}
-		if buffer == nil do buffer = make([]u8, size)
-		queued := Queued_Frame{pts = f.pts, data = buffer, width = f.width, height = f.height}
-		if planar {
-			if _, _, re := media.receive_video(&r.session, buffer); re != .None {
-				append(&r.free, buffer)
+		if f.pts < r.want_from {
+			r.last_output = max(r.last_output, f.pts)
+			if _, _, re := media.receive_video(&r.session, &r.decoded); re != .None {
 				r.error_detail = r.session.error_detail
-				return media_error(re)
+				return {}, {}, media_error(re)
 			}
-			queued.planar = planar_view(f, color, r.video.has_alpha, buffer)
-			append(&r.queue, queued)
 			continue
 		}
-		frame := frame_view(f, r.decoded[:])
-		if !r.video.has_alpha do frame.alpha = {}
-		job := Convert_Job {
-			frame = frame,
-			dst   = buffer,
-		}
-		set_alpha(&job, {frame.alpha.data, frame.alpha.stride, r.config.premultiplied_alpha}, frame.alpha_premultiplied)
-		prepare_conversion(&r.conversion, &job, color)
-		// Bands of rows convert independently on the caller's pool.
-		if run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil) {
-			append(&r.free, buffer)
-			r.err = .Stopped
-			return .Stopped
-		}
-		append(&r.queue, queued)
+		color = r.video.color
+		// Matrix 0, H.273's identity, marks G, B, R planes (VP9 sRGB).
+		if f.color.primaries != 0 && f.color.matrix_coeffs == 0 do color.matrix_coeffs = 0
+		return f, color, .None
 	}
 }
 
@@ -805,17 +759,17 @@ read_video_sample :: proc(r: ^Reader, i: int) -> (data, alpha: []u8, err: Error)
 	return p.data, nil, .None
 }
 
-// Feeds one decode-order sample, or drains after the last, and receives
-// what that makes ready. A sample presented before want_from is decoded for
-// reference only.
+// Feeds one decode-order sample, or drains after the last. A sample
+// presented before want_from is decoded for reference only.
 @(private)
-advance_video :: proc(r: ^Reader) -> Error {
-	// What a stopped conversion left waiting goes first.
-	receive_frames(r) or_return
+feed_video :: proc(r: ^Reader) -> Error {
 	if r.next_feed >= len(r.index.pts) {
-		if e := media.drain(&r.session); e != .None {r.error_detail = r.session.error_detail; return media_error(e)}
+		if e := media.drain(&r.session); e != .None {
+			r.error_detail = r.session.error_detail
+			return media_error(e)
+		}
 		r.drained = true
-		return receive_frames(r)
+		return .None
 	}
 	i := r.next_feed
 	r.next_feed += 1
@@ -834,7 +788,7 @@ advance_video :: proc(r: ^Reader) -> Error {
 		r.error_detail = r.session.error_detail
 		return media_error(e)
 	}
-	return receive_frames(r)
+	return .None
 }
 
 // Number of samples presented before pts (its rank in the pts order).
@@ -874,110 +828,295 @@ keyframe_at :: proc(ix: ^Sample_Index, pts: i64) -> int {
 }
 
 @(private)
-present :: proc(r: ^Reader) -> Frame {
-	q := r.current
-	planar := r.config.format == .Planar
+rgba_descriptor :: proc(r: ^Reader, f: media.Decoded_Video) -> Frame {
+	stride := f.width * 4
 	return {
-		rgba = planar ? nil : q.data,
-		planar = q.planar,
-		width = q.width,
-		height = q.height,
-		stride = planar ? 0 : q.width * 4,
-		pts = q.pts,
-		time = f64(q.pts) / f64(r.video.timescale),
-		index = rank_of(&r.index, q.pts) - r.first_rank,
+		width  = f.width,
+		height = f.height,
+		stride = stride,
+		size   = f.height * stride,
+		pts    = f.pts,
+		time   = f64(f.pts) / f64(r.video.timescale),
+		index  = rank_of(&r.index, f.pts) - r.first_rank,
 	}
 }
 
 @(private)
-take_queued :: proc(r: ^Reader) {
-	if r.has_current do append(&r.free, r.current.data)
-	r.current = r.queue[r.queue_head]
-	r.has_current = true
-	r.queue_head += 1
-	if r.queue_head == len(r.queue) {
-		clear(&r.queue)
-		r.queue_head = 0
+planar_descriptor :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color) -> (p: Planar) {
+	p = {
+		offsets      = f.offsets,
+		strides      = f.strides,
+		size         = f.size,
+		width        = f.width,
+		height       = f.height,
+		chroma       = f.chroma,
+		bit_depth    = f.bit_depth,
+		storage_bits = f.storage_bits,
+		color        = color,
+		pts          = f.pts,
+		time         = f64(f.pts) / f64(r.video.timescale),
+		index        = rank_of(&r.index, f.pts) - r.first_rank,
 	}
+	if r.video.has_alpha && f.alpha_stride != 0 {
+		p.alpha_offset = f.alpha_offset
+		p.alpha_stride = f.alpha_stride
+		p.alpha_premultiplied = f.alpha_premultiplied
+	}
+	return
 }
 
-// Returns the next frame in presentation order: first the frame shown at
-// time zero, then each following frame until the presented end (frames an
-// edit list hides are skipped). It continues from frame_at's frame.
-next_frame :: proc(r: ^Reader) -> (frame: Frame, err: Error) {
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	if r.video.frame_count == 0 do return {}, .End_Of_Stream
+@(private)
+prepare_next :: proc(r: ^Reader) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
+	if r == nil do return {}, {}, .Closed
+	if r.video_index < 0 do return {}, {}, .Unsupported // no decodable video track
+	if r.video.frame_count == 0 do return {}, {}, .End_Of_Stream
 	if !r.session_open {
 		target := r.index.pts[r.index.presentation[r.first_rank]]
 		reset_video(r, keyframe_at(&r.index, target)) or_return
 		r.want_from = target
 	}
-	for r.queue_head == len(r.queue) {
-		if r.drained do return {}, .End_Of_Stream
-		advance_video(r) or_return
+	f, color = next_ready_picture(r) or_return
+	if f.pts >= r.video_end {
+		r.last_output = max(r.last_output, f.pts)
+		return {}, {}, .End_Of_Stream
 	}
-	if r.queue[r.queue_head].pts >= r.video_end do return {}, .End_Of_Stream
-	take_queued(r)
-	return present(r), .None
+	return f, color, .None
 }
 
-// Returns the frame shown at `seconds`: the last presented frame whose pts
-// is at or before it, clamped to the first and last presented frames.
-// Requests that move forward within the decoded GOP continue decoding;
-// others restart at the keyframe (for intra-only ProRes, the frame itself).
-frame_at :: proc(r: ^Reader, seconds: f64) -> (Frame, Error) {
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	// Round to the nearest tick so a time computed from an exact frame
-	// boundary does not land one tick early.
-	ticks := clamp(seconds * f64(r.video.timescale), -9e18, 9e18)
-	return frame_at_pts(r, i64(ticks + (ticks >= 0 ? 0.5 : -0.5)))
-}
-
-frame_at_pts :: proc(r: ^Reader, pts: i64) -> (frame: Frame, err: Error) {
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	if r.video.frame_count == 0 do return {}, .End_Of_Stream
+@(private)
+prepare_seek :: proc(r: ^Reader, pts: i64) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
+	if r == nil do return {}, {}, .Closed
+	if r.video_index < 0 do return {}, {}, .Unsupported // no decodable video track
+	if r.video.frame_count == 0 do return {}, {}, .End_Of_Stream
 	ix := &r.index
 	rank := r.first_rank
 	if s := sample_at(ix, pts); s >= 0 do rank = clamp(rank_of(ix, ix.pts[s]), r.first_rank, r.last_rank)
 	target := ix.pts[ix.presentation[rank]]
-	if r.has_current && r.current.pts == target do return present(r), .None
 	k := keyframe_at(ix, target)
-	forward := r.session_open && !r.drained && r.err == .None && target > r.last_output && k <= r.next_feed
-	queued := false
-	for q in r.queue[r.queue_head:] do if q.pts == target do queued = true
-	if !forward && !queued {
+	head_ready := false
+	if r.session_open && !r.session.failed && r.drained {
+		if _, _, he := media.receive_video(&r.session, []u8{}); he == .Output_Too_Small {
+			head_ready = true
+		}
+	}
+	forward := r.session_open && !r.session.failed && r.err == .None && target > r.last_output && k <= r.next_feed && (!r.drained || head_ready)
+	if !forward {
 		reset_video(r, k) or_return
 	}
 	r.want_from = target
-	for {
-		for r.queue_head < len(r.queue) {
-			if r.queue[r.queue_head].pts < target {
-				append(&r.free, r.queue[r.queue_head].data)
-				r.queue_head += 1
-				continue
-			}
-			// The target itself, or the next frame when the decoder never
-			// produced the target's picture.
-			take_queued(r)
-			return present(r), .None
-		}
-		clear(&r.queue)
-		r.queue_head = 0
-		if r.drained do return {}, .Invalid_Data
-		advance_video(r) or_return
+	f, color, err = next_ready_picture(r)
+	if err == .End_Of_Stream do return {}, {}, .Invalid_Data
+	return
+}
+
+@(private)
+seconds_to_pts :: proc(r: ^Reader, seconds: f64) -> i64 {
+	// Round to the nearest tick so a time computed from an exact frame
+	// boundary does not land one tick early.
+	ticks := clamp(seconds * f64(r.video.timescale), -9e18, 9e18)
+	return i64(ticks + (ticks >= 0 ? 0.5 : -0.5))
+}
+
+@(private)
+take_rgba :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, dst: []u8) -> (frame: Frame, err: Error) {
+	frame = rgba_descriptor(r, f)
+	if len(dst) < frame.size do return frame, .Output_Too_Small
+	if _, _, re := media.receive_video(&r.session, &r.decoded); re != .None {
+		r.error_detail = r.session.error_detail
+		return {}, media_error(re)
 	}
+	r.last_output = max(r.last_output, f.pts)
+	fv := frame_view(f, r.decoded[:])
+	if !r.video.has_alpha do fv.alpha = {}
+	job := Convert_Job {
+		frame = fv,
+		dst   = dst[:frame.size],
+	}
+	set_alpha(&job, {fv.alpha.data, fv.alpha.stride, r.config.premultiplied_alpha}, fv.alpha_premultiplied)
+	prepare_conversion(&r.conversion, &job, color)
+	// Bands of rows convert independently on the caller's pool.
+	if run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil) {
+		r.err = .Stopped
+		return {}, .Stopped
+	}
+	return frame, .None
+}
+
+@(private)
+take_planar :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, dst: []u8) -> (frame: Planar, err: Error) {
+	frame = planar_descriptor(r, f, color)
+	if len(dst) < frame.size do return frame, .Output_Too_Small
+	if _, _, re := media.receive_video(&r.session, dst[:frame.size]); re != .None {
+		r.error_detail = r.session.error_detail
+		return {}, media_error(re)
+	}
+	r.last_output = max(r.last_output, f.pts)
+	return frame, .None
+}
+
+@(private)
+room_for :: proc(into: ^[dynamic]u8, need: int) -> (dst: []u8, used: int, err: Error) {
+	if into == nil do return nil, 0, .Invalid_Input
+	used = len(into^)
+	if cap(into^) < need {
+		if non_zero_resize(into, need) != nil {
+			non_zero_resize(into, used)
+			return nil, used, .Out_Of_Memory
+		}
+	}
+	return ([^]u8)(raw_data(into^))[:cap(into^)], used, .None
+}
+
+@(private)
+take_rgba_into :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
+	need := f.width * f.height * 4
+	dst, used := room_for(into, need) or_return
+	frame, err = take_rgba(r, f, color, dst)
+	non_zero_resize(into, err == .None ? need : used)
+	return
+}
+
+@(private)
+take_planar_into :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
+	dst, used := room_for(into, f.size) or_return
+	frame, err = take_planar(r, f, color, dst)
+	non_zero_resize(into, err == .None ? f.size : used)
+	return
+}
+
+// Writes the next frame in presentation order as RGBA8 into `dst`: first
+// the frame shown at time zero, then each following frame until the
+// presented end (frames an edit list hides are skipped). It continues from
+// read_rgba_at / read_planar_at. A `dst` shorter than frame.size returns
+// Output_Too_Small with the frame's layout and takes nothing.
+read_rgba_span :: proc(r: ^Reader, dst: []u8) -> (frame: Frame, err: Error) {
+	f, color := prepare_next(r) or_return
+	return take_rgba(r, f, color, dst)
+}
+
+// As read_rgba_span, into a buffer the caller owns: written up to its
+// capacity, grown only when that is short (never shrinking), and resized
+// to the frame; left as it was on an error.
+read_rgba_into :: proc(r: ^Reader, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
+	if into == nil do return {}, .Invalid_Input
+	f, color := prepare_next(r) or_return
+	return take_rgba_into(r, f, color, into)
+}
+
+read_rgba :: proc {
+	read_rgba_span,
+	read_rgba_into,
+}
+
+// Writes the frame shown at `seconds` as RGBA8 into `dst`: the last
+// presented frame whose pts is at or before it, clamped to the first and
+// last presented frames. Requests that move forward within the decoded GOP
+// continue decoding; others restart at the keyframe (for intra-only ProRes,
+// the frame itself). A `dst` shorter than frame.size returns
+// Output_Too_Small with the frame's layout and takes nothing.
+read_rgba_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Frame, Error) {
+	if r == nil do return {}, .Closed
+	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
+	return read_rgba_at_pts_span(r, seconds_to_pts(r, seconds), dst)
+}
+
+// As read_rgba_at_span, into a buffer the caller owns.
+read_rgba_at_into :: proc(r: ^Reader, seconds: f64, into: ^[dynamic]u8) -> (Frame, Error) {
+	if into == nil do return {}, .Invalid_Input
+	if r == nil do return {}, .Closed
+	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
+	return read_rgba_at_pts_into(r, seconds_to_pts(r, seconds), into)
+}
+
+read_rgba_at :: proc {
+	read_rgba_at_span,
+	read_rgba_at_into,
+}
+
+read_rgba_at_pts_span :: proc(r: ^Reader, pts: i64, dst: []u8) -> (frame: Frame, err: Error) {
+	f, color := prepare_seek(r, pts) or_return
+	return take_rgba(r, f, color, dst)
+}
+
+read_rgba_at_pts_into :: proc(r: ^Reader, pts: i64, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
+	if into == nil do return {}, .Invalid_Input
+	f, color := prepare_seek(r, pts) or_return
+	return take_rgba_into(r, f, color, into)
+}
+
+read_rgba_at_pts :: proc {
+	read_rgba_at_pts_span,
+	read_rgba_at_pts_into,
+}
+
+// Writes the next frame in presentation order as planar samples straight
+// into `dst` (for the caller to convert, e.g. in a shader). A `dst`
+// shorter than frame.size returns Output_Too_Small with the frame's layout
+// and takes nothing.
+read_planar_span :: proc(r: ^Reader, dst: []u8) -> (frame: Planar, err: Error) {
+	f, color := prepare_next(r) or_return
+	return take_planar(r, f, color, dst)
+}
+
+// As read_planar_span, into a buffer the caller owns: written up to its
+// capacity, grown only when that is short (never shrinking), and resized
+// to the frame; left as it was on an error.
+read_planar_into :: proc(r: ^Reader, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
+	if into == nil do return {}, .Invalid_Input
+	f, color := prepare_next(r) or_return
+	return take_planar_into(r, f, color, into)
+}
+
+read_planar :: proc {
+	read_planar_span,
+	read_planar_into,
+}
+
+// Writes the frame shown at `seconds` as planar samples straight into `dst`.
+// A `dst` shorter than frame.size returns Output_Too_Small with the
+// frame's layout and takes nothing.
+read_planar_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Planar, Error) {
+	if r == nil do return {}, .Closed
+	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
+	return read_planar_at_pts_span(r, seconds_to_pts(r, seconds), dst)
+}
+
+// As read_planar_at_span, into a buffer the caller owns.
+read_planar_at_into :: proc(r: ^Reader, seconds: f64, into: ^[dynamic]u8) -> (Planar, Error) {
+	if into == nil do return {}, .Invalid_Input
+	if r == nil do return {}, .Closed
+	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
+	return read_planar_at_pts_into(r, seconds_to_pts(r, seconds), into)
+}
+
+read_planar_at :: proc {
+	read_planar_at_span,
+	read_planar_at_into,
+}
+
+read_planar_at_pts_span :: proc(r: ^Reader, pts: i64, dst: []u8) -> (frame: Planar, err: Error) {
+	f, color := prepare_seek(r, pts) or_return
+	return take_planar(r, f, color, dst)
+}
+
+read_planar_at_pts_into :: proc(r: ^Reader, pts: i64, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
+	if into == nil do return {}, .Invalid_Input
+	f, color := prepare_seek(r, pts) or_return
+	return take_planar_into(r, f, color, into)
+}
+
+read_planar_at_pts :: proc {
+	read_planar_at_pts_span,
+	read_planar_at_pts_into,
 }
 
 // The presented times (Frame.time) at which decoding can restart, ascending:
 // the first presented frame, then each presented keyframe after it (every
-// frame for intra-only ProRes). frame_at one of these times decodes no
-// earlier frame, and next_frame from it returns the frames up to the next
-// time. The first frame is not a keyframe when an edit list starts mid-GOP;
-// its frame_at decodes from the hidden keyframe before it. Borrowed: valid
-// until close_reader.
+// frame for intra-only ProRes). read_rgba_at / read_planar_at one of these
+// times decodes no earlier frame, and reading from it returns the frames up
+// to the next time. The first frame is not a keyframe when an edit list
+// starts mid-GOP; seeking to it decodes from the hidden keyframe before it.
+// Borrowed: valid until close_reader.
 keyframe_times :: proc(r: ^Reader) -> []f64 {
 	if r == nil || r.video_index < 0 || r.video.frame_count == 0 do return nil
 	if len(r.keyframes) == 0 {

@@ -34,6 +34,7 @@ Source :: struct {
 	frame_count:           int, // 0 when unknown
 	sample_rate, channels: int,
 	reader:                video.Reader,
+	rgba:                  [dynamic]u8, // caller-owned RGBA buffer for video.Reader
 	// Raw streams: the whole file, a decoder session and its output.
 	data:                  []u8,
 	codec:                 media.Codec,
@@ -102,6 +103,7 @@ source_close :: proc(s: ^Source) {
 	delete(s.spare)
 	delete(s.pcm)
 	delete(s.planes)
+	delete(s.rgba)
 	delete(s.data)
 	delete(s.label)
 	delete(s.audio_label)
@@ -111,12 +113,12 @@ source_close :: proc(s: ^Source) {
 // The next frame in presentation order, or ok = false at the end.
 source_next_frame :: proc(s: ^Source) -> (f: Frame, ok: bool) {
 	if s.kind == .Movie {
-		mf, e := video.next_frame(&s.reader)
+		mf, e := video.read_rgba(&s.reader, &s.rgba)
 		if e != .None {
 			if e != .End_Of_Stream do s.error_detail = fmt.aprintf("decode: %v %s", e, s.reader.error_detail)
 			return {}, false
 		}
-		return {mf.rgba, mf.width, mf.height, mf.time, mf.index}, true
+		return {s.rgba[:], mf.width, mf.height, mf.time, mf.index}, true
 	}
 	if s.kind != .Raw_Video do return {}, false
 	for len(s.queue) == 0 {
@@ -135,9 +137,9 @@ source_seek :: proc(s: ^Source, seconds: f64) -> (f: Frame, ok: bool) {
 	case .Movie:
 		if s.has_audio do video.seek_audio(&s.reader, seconds)
 		if !s.has_video do return {}, false
-		mf, e := video.frame_at(&s.reader, seconds)
+		mf, e := video.read_rgba_at(&s.reader, seconds, &s.rgba)
 		if e != .None do return {}, false
-		return {mf.rgba, mf.width, mf.height, mf.time, mf.index}, true
+		return {s.rgba[:], mf.width, mf.height, mf.time, mf.index}, true
 	case .Raw_Video:
 		restart_raw(s) or_return
 		f = source_next_frame(s) or_return

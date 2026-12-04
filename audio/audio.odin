@@ -20,6 +20,7 @@ Error :: enum {
 	Codec_Error,
 	End_Of_Stream,
 	Closed,
+	Output_Too_Small, // destination slice is shorter than the output; nothing was taken
 	Stopped, // the stop flag of the job it ran in (oplat:work) cut its work short
 }
 

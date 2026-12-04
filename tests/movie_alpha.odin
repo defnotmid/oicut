@@ -1,6 +1,6 @@
 // End-to-end check of video.Reader on alpha video (ProRes .mov, VP9 .webm)
 // and QuickTime PCM: sequential decode, the RGBA alpha channel against
-// FFmpeg's decoded alpha plane, random frame_at seeks against the sequential
+// FFmpeg's decoded alpha plane, random read_rgba_at seeks against the sequential
 // frames, seek latency, and PCM against FFmpeg's f32 decode.
 //
 //   odin build tests/movie_alpha.odin -file -o:speed -out:/tmp/oicut-movie-alpha
@@ -60,38 +60,40 @@ main :: proc() {
 
 check_video :: proc(r: ^video.Reader, threads: int) {
 	v := r.video
+	rgba: [dynamic]u8
+	defer delete(rgba)
 	// Throughput: decode and convert every frame, nothing else timed.
 	start := time.tick_now()
 	timed := 0
 	for {
-		_, e := video.next_frame(r)
+		_, e := video.read_rgba(r, &rgba)
 		if e == .End_Of_Stream do break
-		if e != .None do fail("next_frame", timed, e, r.error_detail)
+		if e != .None do fail("read_rgba", timed, e, r.error_detail)
 		timed += 1
 	}
 	elapsed := time.duration_seconds(time.tick_since(start))
 	fmt.printfln("  sequential: %d frames, %.1f fps through RGBA (threads %d)", timed, f64(timed) / elapsed, threads)
-	video.frame_at(r, 0) // back to the start
+	video.read_rgba_at(r, 0, &rgba) // back to the start
 
 	// Sequential decode for checking.
 	hashes := make([dynamic]u64)
 	alphas := make([dynamic][]u8) // alpha channel of each frame
 	append(&hashes, 0)
 	{
-		f, _ := video.frame_at(r, 0)
-		hashes[0] = hash(f.rgba)
+		f, _ := video.read_rgba_at(r, 0, &rgba)
+		hashes[0] = hash(rgba[:])
 		a := make([]u8, f.width * f.height)
-		for i in 0 ..< len(a) do a[i] = f.rgba[i * 4 + 3]
+		for i in 0 ..< len(a) do a[i] = rgba[i * 4 + 3]
 		append(&alphas, a)
 	}
 	for {
-		f, e := video.next_frame(r)
+		f, e := video.read_rgba(r, &rgba)
 		if e == .End_Of_Stream do break
-		if e != .None do fail("next_frame", len(hashes), e, r.error_detail)
+		if e != .None do fail("read_rgba", len(hashes), e, r.error_detail)
 		if f.index != len(hashes) do fail("frame index", f.index, "expected", len(hashes))
-		append(&hashes, hash(f.rgba))
+		append(&hashes, hash(rgba[:]))
 		a := make([]u8, f.width * f.height)
-		for i in 0 ..< len(a) do a[i] = f.rgba[i * 4 + 3]
+		for i in 0 ..< len(a) do a[i] = rgba[i * 4 + 3]
 		append(&alphas, a)
 	}
 	if len(hashes) != v.frame_count do fail("decoded", len(hashes), "frames, expected", v.frame_count)
@@ -135,13 +137,13 @@ check_video :: proc(r: ^video.Reader, threads: int) {
 			if k == 0 do index = v.frame_count - 1
 			t := (f64(index) + 0.5) * f64(v.fps_den) / f64(v.fps_num)
 			seek_start := time.tick_now()
-			f, e := video.frame_at(r, t)
+			f, e := video.read_rgba_at(r, t, &rgba)
 			append(&latencies, time.duration_milliseconds(time.tick_since(seek_start)))
-			if e != .None do fail("frame_at", t, e, r.error_detail)
-			if f.index != index || hash(f.rgba) != hashes[index] do mismatches += 1
+			if e != .None do fail("read_rgba_at", t, e, r.error_detail)
+			if f.index != index || hash(rgba[:]) != hashes[index] do mismatches += 1
 		}
 		slice.sort(latencies[:])
-		fmt.printfln("  frame_at: %d random seeks, %d mismatches, latency median %.2f ms, max %.2f ms", len(latencies), mismatches, latencies[len(latencies) / 2], latencies[len(latencies) - 1])
+		fmt.printfln("  read_rgba_at: %d random seeks, %d mismatches, latency median %.2f ms, max %.2f ms", len(latencies), mismatches, latencies[len(latencies) / 2], latencies[len(latencies) - 1])
 		if mismatches != 0 do fail("seek mismatch")
 	}
 

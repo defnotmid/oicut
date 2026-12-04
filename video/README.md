@@ -122,7 +122,7 @@ video.destroy(&w)
     bit on edges and text (40 dB at about the size premultiplied needs for
     33).
   - The reader honours the SEI: premultiplied files are not multiplied
-    twice, and `Frame.planar.alpha_premultiplied` reports the form.
+    twice, and `Planar.alpha_premultiplied` reports the form.
   - Checked with `tests/movie_alpha_write.odin` (round trip, both forms),
     FFmpeg's and VideoToolbox's decoders (same pictures within 0.3 dB).
 - **Output:** `faststart` (on by default) puts `moov` first for progressive
@@ -142,12 +142,14 @@ err := video.open_reader(&r, "in.mov", {preference = .Native}) // or open_reader
 //          color, has_alpha, bit_depth, chroma, decodable
 // r.audio: codec, present, sample_rate, channels, samples
 // r.chapters: []Chapter{start, title} from MP4 or WebM/MKV
+rgba: [dynamic]u8
+defer delete(rgba)
 for {
-    f, e := video.next_frame(&r)     // sequential playback
+    f, e := video.read_rgba(&r, &rgba)     // sequential playback into rgba
     if e == .End_Of_Stream do break
-    // f.rgba (borrowed until the next call), f.pts, f.time, f.index
+    // f: width, height, stride, size, pts, time, index; pixels in rgba[:f.size]
 }
-f, e := video.frame_at(&r, 12.34)   // frame on screen at 12.34 s
+f, e := video.read_rgba_at(&r, 12.34, &rgba) // frame on screen at 12.34 s
 keys := video.keyframe_times(&r) // where decoding can restart, ascending
 n, e2 := video.read_audio(&r, pcm)  // interleaved f32 from the audio position
 video.seek_audio(&r, 12.34)
@@ -169,28 +171,39 @@ video.close_reader(&r)
   packets are placed by their frame sizes from the first timestamp, and
   `CodecDelay` priming is trimmed; Matroska has no reorder flag, so H.264
   from `.mkv` always decodes with reordering allowed.
-- **Frames:** RGBA8 with tight rows. Alpha is 255 unless `has_alpha` (ProRes
+- **Caller-owned destinations:** `read_rgba`, `read_rgba_at`,
+  `read_rgba_at_pts`, `read_planar`, `read_planar_at` and
+  `read_planar_at_pts` each take either a fixed `[]u8` span or a
+  `^[dynamic]u8`:
+  - With a fixed `[]u8` span shorter than the output (`frame.size`), the
+    call returns `.Output_Too_Small` with the frame's full layout (`Frame`
+    or `Planar`) and takes nothing; an empty span peeks.
+  - With a `^[dynamic]u8`, it writes up to `cap`, grows only when short
+    (never shrinking), sets `len` to the frame's size, and leaves the
+    buffer as it was on an error.
+- **Frames:** RGBA8 with tight rows (`stride = width * 4`). Alpha is 255 unless `has_alpha` (ProRes
   4444 with alpha, VP9 with an alpha stream, HEVC with an alpha layer). Alpha is then straight by
   default, or premultiplied with `Reader_Config.premultiplied_alpha`. It is
   scaled to 8 bits exactly at 0 and full scale, in the same Q16 pass as the
-  colour conversion. VP9 sRGB (G, B, R planes) converts directly. With a
-  pool in `native_options`, decoding and conversion (in bands of 64 rows)
-  both run on it.
-- **Planar output:** with `Reader_Config.format = .Planar`, frames carry
-  `Frame.planar` instead of RGBA: tight Y', Cb, Cr planes (G, B, R when
+  colour conversion. VP9 sRGB (G, B, R planes) converts directly into the
+  caller's buffer. With a pool in `native_options`, decoding and
+  conversion (in bands of 64 rows) both run on it.
+- **Planar output:** `read_planar`, `read_planar_at` and `read_planar_at_pts`
+  receive the decoded frame straight from the codec session into the
+  caller's memory with no intermediate copy and describe it by byte
+  offsets and strides (`Planar`): tight Y', Cb, Cr planes (G, B, R when
   `color.matrix_coeffs` is 0) at the decoder's subsampling, a luma-sized
-  straight alpha plane when the video has one, and the bit depth, storage
-  (bytes at 8 bits, little-endian `u16` above, LSB-aligned), resolved colour
-  description and chroma location. The planes are copied once per frame in
-  bands on the pool (8-bit content in Vulkan Video's 16-bit output narrows
-  to bytes), with no conversion. `planar_to_rgba` is the reader's own
-  conversion, a reference for a shader; `tests/movie_planar.odin` checks
-  that it reproduces the RGBA output exactly across 4:2:0/4:2:2/4:4:4,
-  alpha, G/B/R, 8 to 12 bits, HDR and Vulkan decode. Planar is smaller than
-  RGBA's 4 bytes/pixel for 4:2:0 (1.5 at 8 bits, 3 at 10), equal for
-  10-bit 4:2:2 and larger for 4:4:4 at 10/12 bits (6, or 8 with alpha). HDR
-  sources need their transfer handled by the consumer; the RGBA path tone
-  maps them.
+  straight alpha plane when the video has one (`alpha_stride > 0`), and
+  the bit depth, storage (bytes at 8 bits, little-endian `u16` above,
+  LSB-aligned), resolved colour description, chroma location and
+  presentation timing. `planar_to_rgba(p, src, dst, ...)` is the reader's
+  own conversion, a reference for a shader; `tests/movie_planar.odin`
+  checks that it reproduces `read_rgba` byte for byte across
+  4:2:0/4:2:2/4:4:4, alpha, G/B/R, 8 to 12 bits, HDR and Vulkan decode.
+  Planar is smaller than RGBA's 4 bytes/pixel for 4:2:0 (1.5 at 8 bits, 3
+  at 10), equal for 10-bit 4:2:2 and larger for 4:4:4 at 10/12 bits (6, or
+  8 with alpha). HDR sources need their transfer handled by the consumer;
+  `read_rgba` tone maps them.
 - **Colour:**
   - The conversion follows the file's `colr`. Fields it leaves unspecified,
     and the range that a QuickTime `nclc` box cannot carry, come from the

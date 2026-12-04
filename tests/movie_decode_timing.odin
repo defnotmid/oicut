@@ -1,5 +1,5 @@
 // video.Reader decode time per frame with planar output and the hardware
-// decoder required: the file opened once per round (not timed), next_frame
+// decoder required: the file opened once per round (not timed), read_planar
 // timed to the end of the stream, best of ROUNDS. -define:OICUT_DECODE_DEPTH=1
 // keeps one picture in flight instead of three. tests/compare.sh runs it
 // (the gpu/ cases) on its inputs.
@@ -20,16 +20,18 @@ main :: proc() {
 	best := max(f64)
 	frames := 0
 	backend: string
+	buf: [dynamic]u8
+	defer delete(buf)
 	for _ in 0 ..< ROUNDS {
 		r: video.Reader
-		if e := video.open_reader(&r, os.args[1], {format = .Planar, preference = .Require_Hardware}); e != .None {
+		if e := video.open_reader(&r, os.args[1], {preference = .Require_Hardware}); e != .None {
 			fmt.eprintln("open", e, r.error_detail)
 			os.exit(1)
 		}
 		frames = 0
 		start := time.tick_now()
 		for {
-			_, e := video.next_frame(&r)
+			_, e := video.read_planar(&r, &buf)
 			if e == .End_Of_Stream do break
 			if e != .None {fmt.eprintln("frame", frames, e, r.error_detail); os.exit(1)}
 			frames += 1

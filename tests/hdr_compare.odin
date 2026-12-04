@@ -31,9 +31,11 @@ main :: proc() {
 	histogram: [256]int
 	worst, total, frames := 0, 0, 0
 	elapsed: time.Duration
+	rgba: [dynamic]u8
+	defer delete(rgba)
 	for {
 		t0 := time.tick_now()
-		f, e := video.next_frame(&r)
+		_, e := video.read_rgba(&r, &rgba)
 		elapsed += time.tick_since(t0)
 		if e != .None do break
 		base := frames * 3 * plane
@@ -46,7 +48,7 @@ main :: proc() {
 			k := m > 0 ? video.tone(m) / m : 1
 			for c in 0 ..< 3 {
 				want := int(math.round(255 * math.pow(min(rgb[c] * k, 1), 1 / 2.4)))
-				d := abs(int(f.rgba[i * 4 + c]) - want)
+				d := abs(int(rgba[i * 4 + c]) - want)
 				histogram[d] += 1
 				worst = max(worst, d)
 				total += 1

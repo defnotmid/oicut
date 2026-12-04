@@ -133,14 +133,16 @@ compare :: proc(path: string, floor: f64, source: []u8, width, height, frames: i
 	defer video.close_reader(&r)
 	if !r.video.has_alpha || r.video.frame_count != frames do fail(path, "has_alpha", r.video.has_alpha, "frames", r.video.frame_count)
 	s: Stats
+	rgba: [dynamic]u8
+	defer delete(rgba)
 	for f in 0 ..< frames {
-		frame, e := video.next_frame(&r)
-		if e != .None do fail("next_frame", f, e, r.error_detail)
+		_, e := video.read_rgba(&r, &rgba)
+		if e != .None do fail("read_rgba", f, e, r.error_detail)
 		src := source[f * width * height * 4:][:width * height * 4]
 		for i := 0; i < len(src); i += 4 {
-			sa, da := int(src[i + 3]), int(frame.rgba[i + 3])
+			sa, da := int(src[i + 3]), int(rgba[i + 3])
 			for c in 0 ..< 3 {
-				sc, dc := int(src[i + c]), int(frame.rgba[i + c])
+				sc, dc := int(src[i + c]), int(rgba[i + c])
 				add(&s, 0, sc, dc)
 				add(&s, 1, sc + 255 - sa, dc + 255 - da)
 			}
@@ -158,20 +160,22 @@ compare :: proc(path: string, floor: f64, source: []u8, width, height, frames: i
 
 dump_planar :: proc(path, out_path: string) {
 	r: video.Reader
-	if e := video.open_reader(&r, path, {preference = .Native, format = .Planar}); e != .None do fail("open", path, e, r.error_detail)
+	if e := video.open_reader(&r, path, {preference = .Native}); e != .None do fail("open", path, e, r.error_detail)
 	defer video.close_reader(&r)
-	out: [dynamic]u8
+	out, buf: [dynamic]u8
+	defer {delete(out); delete(buf)}
 	for {
-		frame, e := video.next_frame(&r)
+		p, e := video.read_planar(&r, &buf)
 		if e == .End_Of_Stream do break
-		if e != .None do fail("next_frame", e, r.error_detail)
-		p := frame.planar
-		if p.storage_bits != 8 || p.chroma != .YUV420 || len(p.alpha) == 0 do fail("unexpected planar layout", p.storage_bits, p.chroma, len(p.alpha))
+		if e != .None do fail("read_planar", e, r.error_detail)
+		if p.storage_bits != 8 || p.chroma != .YUV420 || p.alpha_stride == 0 do fail("unexpected planar layout", p.storage_bits, p.chroma, p.alpha_stride)
 		for i in 0 ..< 3 {
 			w, h := i == 0 ? p.width : p.width / 2, i == 0 ? p.height : p.height / 2
-			for y in 0 ..< h do append(&out, ..p.planes[i][y * p.strides[i]:][:w])
+			plane := buf[p.offsets[i]:]
+			for y in 0 ..< h do append(&out, ..plane[y * p.strides[i]:][:w])
 		}
-		for y in 0 ..< p.height do append(&out, ..p.alpha[y * p.alpha_stride:][:p.width])
+		alpha := buf[p.alpha_offset:]
+		for y in 0 ..< p.height do append(&out, ..alpha[y * p.alpha_stride:][:p.width])
 	}
 	_ = os.write_entire_file(out_path, out[:])
 }

@@ -14,9 +14,7 @@ import "core:time"
 main :: proc() {
 	if len(os.args) < 3 {fmt.eprintln("usage: movie_av1 FILE OUT.yuv"); os.exit(2)}
 	r: video.Reader
-	config := video.Reader_Config {
-		format = .Planar,
-	}
+	config: video.Reader_Config
 	if len(os.args) > 3 && os.args[3] == "native" do config.preference = .Native
 	start := time.now()
 	if e := video.open_reader(&r, os.args[1], config); e != .None {fmt.eprintln("open", e, r.error_detail); os.exit(1)}
@@ -26,14 +24,17 @@ main :: proc() {
 	defer os.close(out)
 	frames := 0
 	p: video.Planar
+	buf: [dynamic]u8
+	defer delete(buf)
 	for {
-		f, e := video.next_frame(&r)
+		np, e := video.read_planar(&r, &buf)
 		if e == .End_Of_Stream do break
 		if e != .None {fmt.eprintln("frame", frames, e, r.error_detail); os.exit(1)}
-		p = f.planar
-		for plane, i in p.planes {
-			if len(plane) == 0 do continue
+		p = np
+		for i in 0 ..< (p.chroma == .Monochrome ? 1 : 3) {
+			if p.strides[i] == 0 do continue
 			rows := i == 0 ? p.height : (p.height + 1) / 2
+			plane := buf[p.offsets[i]:][:rows * p.strides[i]]
 			for y in 0 ..< rows {
 				row := plane[y * p.strides[i]:][:p.strides[i]]
 				os.write(out, row)

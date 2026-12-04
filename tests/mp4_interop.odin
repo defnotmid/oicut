@@ -7,7 +7,7 @@
 //
 // Video: every frame in presentation order must match the oracle frame of the
 // same index best among its neighbours (alignment) and reach the PSNR floor;
-// frame_at is checked in a shuffled order. Audio: the sample count must match
+// read_rgba_at is checked in a shuffled order. Audio: the sample count must match
 // and the decode must agree (SNR). Pass "-" to skip a reference.
 package mp4_interop
 
@@ -58,11 +58,13 @@ main :: proc() {
 		// zero, so the reader presents it; FFmpeg drops it. It is excluded
 		// from alignment: our frame i is the oracle's frame i - skip.
 		skip := 0
+		rgba: [dynamic]u8
+		defer delete(rgba)
 		for {
-			f, e := video.next_frame(&r)
+			f, e := video.read_rgba(&r, &rgba)
 			if e == .End_Of_Stream do break
-			if e != .None {fmt.printfln("next_frame %d: %v %s", decoded, e, r.error_detail); failures += 1; break}
-			if f.index != decoded {fmt.printfln("next_frame %d reports index %d", decoded, f.index); failures += 1}
+			if e != .None {fmt.printfln("read_rgba %d: %v %s", decoded, e, r.error_detail); failures += 1; break}
+			if f.index != decoded {fmt.printfln("read_rgba %d reports index %d", decoded, f.index); failures += 1}
 			append(&times, f.time)
 			decoded += 1
 			if decoded == 1 && f.time < -1e-9 {
@@ -78,12 +80,12 @@ main :: proc() {
 				failures += 1
 			}
 			if i >= count {failures += 1; continue}
-			q := psnr(frame(reference, size, i), f.rgba, v.width, v.height)
+			q := psnr(frame(reference, size, i), rgba[:], v.width, v.height)
 			worst = min(worst, q)
 			for j in ([2]int{i - 1, i + 1}) {
 				if j < 0 || j >= count do continue
 				// A neighbour can only match better if the timestamps are misaligned.
-				if n := psnr(frame(reference, size, j), f.rgba, v.width, v.height); n > q + 0.5 && n < 90 {
+				if n := psnr(frame(reference, size, j), rgba[:], v.width, v.height); n > q + 0.5 && n < 90 {
 					fmt.printfln("frame %d matches reference %d better (%.2f vs %.2f dB)", i, j, n, q)
 					failures += 1
 				}
@@ -92,24 +94,24 @@ main :: proc() {
 		ok := decoded - skip == count && decoded == v.frame_count && worst >= floor
 		if !ok do failures += 1
 		fmt.printfln("sequential: %d/%d frames (frame_count %d), worst PSNR %.2f dB %s", decoded - skip, count, v.frame_count, worst, ok ? "ok" : "FAIL")
-		// frame_at a quarter frame after each frame's own time, shuffled.
+		// read_rgba_at a quarter frame after each frame's own time, shuffled.
 		fps := f64(v.fps_num) / f64(v.fps_den)
 		bad := 0
 		lookups := min(len(times), 24)
 		for k in 0 ..< lookups {
 			i := (k * 7919) % len(times)
-			f, e := video.frame_at(&r, times[i] + 0.25 / fps)
+			f, e := video.read_rgba_at(&r, times[i] + 0.25 / fps, &rgba)
 			ri := i - skip
-			if e != .None || f.index != i || ri >= 0 && ri < count && psnr(frame(reference, size, ri), f.rgba, v.width, v.height) < floor {
-				fmt.printfln("frame_at %d: %v index %d", i, e, f.index)
+			if e != .None || f.index != i || ri >= 0 && ri < count && psnr(frame(reference, size, ri), rgba[:], v.width, v.height) < floor {
+				fmt.printfln("read_rgba_at %d: %v index %d", i, e, f.index)
 				bad += 1
 			}
 		}
 		// Outside the presented range, lookups clamp to its ends.
-		if f, e := video.frame_at(&r, -1000); e != .None || f.index != 0 do bad += 1
-		if f, e := video.frame_at(&r, 1e9); e != .None || f.index != v.frame_count - 1 do bad += 1
+		if f, e := video.read_rgba_at(&r, -1000, &rgba); e != .None || f.index != 0 do bad += 1
+		if f, e := video.read_rgba_at(&r, 1e9, &rgba); e != .None || f.index != v.frame_count - 1 do bad += 1
 		if bad > 0 do failures += 1
-		fmt.printfln("frame_at: %d shuffled lookups and both ends %s", lookups, bad == 0 ? "ok" : "FAIL")
+		fmt.printfln("read_rgba_at: %d shuffled lookups and both ends %s", lookups, bad == 0 ? "ok" : "FAIL")
 	}
 	if os.args[3] != "-" {
 		if !r.audio.present {

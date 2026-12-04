@@ -100,21 +100,23 @@ render :: proc(rgba: []u8, width, height, f: int) {
 // PSNR of the native decode of path against the reference planes.
 decoded_psnr :: proc(path: string, planes: []u8, width, height, frames: int) -> f64 {
 	r: video.Reader
-	if e := video.open_reader(&r, path, {preference = .Native, format = .Planar}); e != .None do fail("open", path, e, r.error_detail)
+	if e := video.open_reader(&r, path, {preference = .Native}); e != .None do fail("open", path, e, r.error_detail)
 	defer video.close_reader(&r)
 	if r.video.frame_count != frames do fail(path, "frames", r.video.frame_count)
 	luma, quarter := width * height, width * height / 4
 	sse: f64
+	buf: [dynamic]u8
+	defer delete(buf)
 	for f in 0 ..< frames {
-		frame, e := video.next_frame(&r)
-		if e != .None do fail("next_frame", path, f, e, r.error_detail)
+		p, e := video.read_planar(&r, &buf)
+		if e != .None do fail("read_planar", path, f, e, r.error_detail)
 		ref := planes[f * (luma + 2 * quarter):]
-		p := frame.planar
 		for i in 0 ..< 3 {
 			w, h := i == 0 ? width : width / 2, i == 0 ? height : height / 2
 			base := i == 0 ? 0 : (i == 1 ? luma : luma + quarter)
+			plane := buf[p.offsets[i]:]
 			for y in 0 ..< h do for x in 0 ..< w {
-				d := f64(p.planes[i][y * p.strides[i] + x]) - f64(ref[base + y * w + x])
+				d := f64(plane[y * p.strides[i] + x]) - f64(ref[base + y * w + x])
 				sse += d * d
 			}
 		}

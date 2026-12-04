@@ -204,36 +204,38 @@ round_trip :: proc(t: ^testing.T, codec: Video_Codec) {
 	if codec != .VP9 do testing.expect(t, r.audio.demux.tracks[r.video_index].no_reordering)
 
 	// Sequential playback.
+	buf: [dynamic]u8
+	defer delete(buf)
 	for i in 0 ..< FRAMES {
-		f, err := next_frame(&r)
+		f, err := read_rgba(&r, &buf)
 		testing.expect_value(t, err, Error.None)
 		testing.expect_value(t, f.index, i)
 		testing.expect(t, abs(f.time - f64(i) / FPS) < tolerance)
-		quality := psnr(frames[i], f.rgba, W, H)
+		quality := psnr(frames[i], buf[:], W, H)
 		testing.expectf(t, quality > 32, "frame %d psnr %v", i, quality)
 	}
-	_, end := next_frame(&r)
+	_, end := read_rgba(&r, &buf)
 	testing.expect_value(t, end, Error.End_Of_Stream)
 
 	// Random access lands on the exact frame shown at each instant.
 	order := [?]int{7, 3, 3, 4, 12, 0, 13, 9, 10, 2}
 	for i in order {
 		at := f64(i) / FPS + 0.5 / FPS // mid-frame
-		f, err := frame_at(&r, at)
+		f, err := read_rgba_at(&r, at, &buf)
 		testing.expect_value(t, err, Error.None)
 		testing.expect_value(t, f.index, i)
-		testing.expect(t, psnr(frames[i], f.rgba, W, H) > 32)
-		g, e2 := frame_at(&r, f64(i) / FPS) // exact boundary
+		testing.expect(t, psnr(frames[i], buf[:], W, H) > 32)
+		g, e2 := read_rgba_at(&r, f64(i) / FPS, &buf) // exact boundary
 		testing.expect_value(t, e2, Error.None)
 		testing.expect_value(t, g.index, i)
 	}
-	before, _ := frame_at(&r, -1)
+	before, _ := read_rgba_at(&r, -1, &buf)
 	testing.expect_value(t, before.index, 0)
-	after, _ := frame_at(&r, 100)
+	after, _ := read_rgba_at(&r, 100, &buf)
 	testing.expect_value(t, after.index, FRAMES - 1)
-	// next_frame continues after a random access.
-	frame_at(&r, 5.0 / FPS)
-	next, _ := next_frame(&r)
+	// read_rgba continues after a random access.
+	read_rgba_at(&r, 5.0 / FPS, &buf)
+	next, _ := read_rgba(&r, &buf)
 	testing.expect_value(t, next.index, 6)
 
 	// Audio: priming and padding trimmed to the exact input length.
@@ -441,36 +443,38 @@ test_edit_list_hidden_frames_are_not_presented :: proc(t: ^testing.T) {
 		r: Reader
 		testing.expect_value(t, open_reader_stream(&r, mp4.memory_stream(&dst), {preference = .Native}), Error.None)
 		defer close_reader(&r)
+		buf: [dynamic]u8
+		defer delete(buf)
 		count := 0
 		for {
-			f, e := next_frame(&r)
+			f, e := read_rgba(&r, &buf)
 			if e == .End_Of_Stream do break
 			testing.expect_value(t, e, Error.None)
 			testing.expect_value(t, f.index, count)
-			testing.expectf(t, psnr(frames[first + count], f.rgba, W, H) > 30, "shift %d frame %d", shift, count)
+			testing.expectf(t, psnr(frames[first + count], buf[:], W, H) > 30, "shift %d frame %d", shift, count)
 			count += 1
 		}
 		testing.expect_value(t, count, r.video.frame_count)
 		testing.expect_value(t, r.video.frame_count, last - first + 1)
-		before, e := frame_at(&r, -1)
+		before, e := read_rgba_at(&r, -1, &buf)
 		testing.expect_value(t, e, Error.None)
 		testing.expect_value(t, before.index, 0)
-		testing.expect(t, psnr(frames[first], before.rgba, W, H) > 30)
-		after, _ := frame_at(&r, 100)
+		testing.expect(t, psnr(frames[first], buf[:], W, H) > 30)
+		after, _ := read_rgba_at(&r, 100, &buf)
 		testing.expect_value(t, after.index, r.video.frame_count - 1)
-		testing.expect(t, psnr(frames[first + r.video.frame_count - 1], after.rgba, W, H) > 30)
+		testing.expect(t, psnr(frames[first + r.video.frame_count - 1], buf[:], W, H) > 30)
 		// The first presented frame, then source keyframes 5, 10 and 15.
 		times := keyframe_times(&r)
 		testing.expect_value(t, len(times), 4)
 		for k, j in ([4]int{first, 5, 10, 15}) do testing.expectf(t, abs(times[j] - (f64(k) * 512 - f64(shift)) / 15360) < 1e-9, "shift %d keyframe %d: %v", shift, j, times[j])
 		// Each span decodes forward from its start, walked last span first.
 		for j := len(times) - 1; j >= 0; j -= 1 {
-			f, fe := frame_at(&r, times[j])
+			f, fe := read_rgba_at(&r, times[j], &buf)
 			testing.expect_value(t, fe, Error.None)
 			testing.expect_value(t, f.time, times[j])
 			n := 1
 			for {
-				g, ge := next_frame(&r)
+				g, ge := read_rgba(&r, &buf)
 				if ge == .End_Of_Stream || j + 1 < len(times) && g.time >= times[j + 1] do break
 				testing.expect_value(t, g.index, f.index + n)
 				n += 1
@@ -517,27 +521,129 @@ test_planar_matches_rgba :: proc(t: ^testing.T) {
 	destroy(&w)
 	a, b: Reader
 	testing.expect_value(t, open_reader_stream(&a, mp4.memory_stream(&m), {preference = .Native}), Error.None)
-	testing.expect_value(t, open_reader_stream(&b, mp4.memory_stream(&m), {preference = .Native, format = .Planar}), Error.None)
+	testing.expect_value(t, open_reader_stream(&b, mp4.memory_stream(&m), {preference = .Native}), Error.None)
 	defer {close_reader(&a); close_reader(&b)}
-	check :: proc(t: ^testing.T, x, y: Frame, scratch: []u8) {
-		testing.expect(t, len(y.rgba) == 0)
-		p := y.planar
+	check :: proc(t: ^testing.T, rgba: []u8, planar_buf: []u8, p: Planar, scratch: []u8) {
 		testing.expect(t, p.width == W && p.height == H && p.chroma == .YUV420 && p.bit_depth == 8 && p.storage_bits == 8)
-		testing.expect_value(t, len(p.planes[1]), (W / 2) * (H / 2))
+		testing.expect_value(t, p.strides[1], W / 2)
 		testing.expect_value(t, p.color, BT709_LIMITED)
-		planar_to_rgba(p, scratch)
-		testing.expect(t, string(scratch) == string(x.rgba))
+		planar_to_rgba(p, planar_buf, scratch)
+		testing.expect(t, string(scratch) == string(rgba))
 	}
+	rgba_buf, planar_buf: [dynamic]u8
 	scratch := make([]u8, W * H * 4)
-	defer delete(scratch)
+	defer {delete(rgba_buf); delete(planar_buf); delete(scratch)}
 	for _ in 0 ..< FRAMES {
-		x, _ := next_frame(&a)
-		y, _ := next_frame(&b)
-		check(t, x, y, scratch)
+		_, _ = read_rgba(&a, &rgba_buf)
+		p, _ := read_planar(&b, &planar_buf)
+		check(t, rgba_buf[:], planar_buf[:], p, scratch)
 	}
-	x, _ := frame_at(&a, 2.0 / 24)
-	y, _ := frame_at(&b, 2.0 / 24)
-	check(t, x, y, scratch)
+	_, _ = read_rgba_at(&a, 2.0 / 24, &rgba_buf)
+	p, _ := read_planar_at(&b, 2.0 / 24, &planar_buf)
+	check(t, rgba_buf[:], planar_buf[:], p, scratch)
+}
+
+@(test)
+test_reader_caller_owned_contract :: proc(t: ^testing.T) {
+	W, H, FRAMES :: 96, 64, 5
+	m: mp4.Memory_Stream
+	defer delete(m.data)
+	config := default_writer_config(W, H, 24, 1)
+	config.codec = native.OICUT_NATIVE_H265 ? .H265 : .VP9
+	config.preference = .Native
+	w: Writer
+	testing.expect_value(t, create_stream(&w, mp4.memory_stream(&m), config), Error.None)
+	src := make([]u8, W * H * 4)
+	defer delete(src)
+	for i in 0 ..< FRAMES {
+		fill_gradient(src, W, H, i)
+		testing.expect_value(t, write_frame(&w, src, W * 4), Error.None)
+	}
+	testing.expect_value(t, finish(&w), Error.None)
+	destroy(&w)
+
+	r, ref: Reader
+	testing.expect_value(t, open_reader_stream(&r, mp4.memory_stream(&m), {preference = .Native}), Error.None)
+	testing.expect_value(t, open_reader_stream(&ref, mp4.memory_stream(&m), {preference = .Native}), Error.None)
+	defer {close_reader(&r); close_reader(&ref)}
+
+	_, nil_err := read_rgba(nil, ([]u8)(nil))
+	testing.expect_value(t, nil_err, Error.Closed)
+	var_nil: ^[dynamic]u8
+	_, nil_into_err := read_rgba(&r, var_nil)
+	testing.expect_value(t, nil_into_err, Error.Invalid_Input)
+
+	// Fixed-span peek with empty and short spans leaves frame unconsumed and buffer untouched.
+	short_rgba := make([]u8, W * H * 4 - 1)
+	defer delete(short_rgba)
+	for &b in short_rgba do b = 0xA5
+	peek_f, peek_e := read_rgba(&r, []u8{})
+	testing.expect_value(t, peek_e, Error.Output_Too_Small)
+	testing.expect_value(t, peek_f.index, 0)
+	testing.expect_value(t, peek_f.size, W * H * 4)
+	short_f, short_e := read_rgba(&r, short_rgba)
+	testing.expect_value(t, short_e, Error.Output_Too_Small)
+	testing.expect_value(t, short_f.index, 0)
+	for b in short_rgba do if b != 0xA5 do testing.fail_now(t, "short span modified")
+
+	// Sequential fill after peek matches reference; repeated seek to same pts also works.
+	exact_rgba := make([]u8, peek_f.size)
+	ref_buf, dyn_buf: [dynamic]u8
+	defer {delete(exact_rgba); delete(ref_buf); delete(dyn_buf)}
+	got_f, got_e := read_rgba(&r, exact_rgba)
+	testing.expect_value(t, got_e, Error.None)
+	testing.expect_value(t, got_f.index, 0)
+	_, ref_e := read_rgba(&ref, &ref_buf)
+	testing.expect_value(t, ref_e, Error.None)
+	testing.expect(t, string(exact_rgba) == string(ref_buf[:]))
+
+	// Dynamic buffer grows once, preserves high-water capacity, stays untouched on EOS.
+	_, _ = read_rgba(&r, &dyn_buf) // frame 1
+	cap_after_first := cap(dyn_buf)
+	testing.expect_value(t, len(dyn_buf), W * H * 4)
+	testing.expect(t, cap_after_first >= W * H * 4)
+	for {
+		_, e := read_rgba(&r, &dyn_buf)
+		if e == .End_Of_Stream do break
+		testing.expect_value(t, e, Error.None)
+	}
+	testing.expect_value(t, cap(dyn_buf), cap_after_first)
+	testing.expect_value(t, len(dyn_buf), W * H * 4)
+	// End_Of_Stream left dyn_buf unchanged even when non-empty with sentinel byte.
+	resize(&dyn_buf, 7)
+	dyn_buf[0] = 0x3C
+	_, eos_e := read_rgba(&r, &dyn_buf)
+	testing.expect_value(t, eos_e, Error.End_Of_Stream)
+	testing.expect_value(t, len(dyn_buf), 7)
+	testing.expect_value(t, dyn_buf[0], u8(0x3C))
+
+	// Planar peek followed by RGBA fill, then seek peek-then-fill to final (drained) frame and repeat seek.
+	_, p_peek_e := read_planar(&r, []u8{})
+	testing.expect_value(t, p_peek_e, Error.End_Of_Stream)
+	last_t := f64(FRAMES - 1) / 24.0
+	sp_p, sp_e := read_planar_at(&r, last_t, []u8{})
+	testing.expect_value(t, sp_e, Error.Output_Too_Small)
+	testing.expect_value(t, sp_p.index, FRAMES - 1)
+	planar_span := make([]u8, sp_p.size)
+	defer delete(planar_span)
+	sp_f, sp_fe := read_planar_at(&r, last_t, planar_span)
+	testing.expect_value(t, sp_fe, Error.None)
+	testing.expect_value(t, sp_f.index, FRAMES - 1)
+	rep_f, rep_e := read_planar_at(&r, last_t, &dyn_buf)
+	testing.expect_value(t, rep_e, Error.None)
+	testing.expect_value(t, rep_f.index, FRAMES - 1)
+	testing.expect(t, string(dyn_buf[:]) == string(planar_span))
+
+	// Restart at frame 0, peek with read_planar, fill with read_rgba.
+	_, _ = read_planar_at(&r, 0, &dyn_buf)
+	pp, ppe := read_planar(&r, []u8{})
+	testing.expect_value(t, ppe, Error.Output_Too_Small)
+	testing.expect_value(t, pp.index, 1)
+	f1, f1e := read_rgba(&r, &dyn_buf)
+	testing.expect_value(t, f1e, Error.None)
+	testing.expect_value(t, f1.index, 1)
+	_, _ = read_rgba_at(&ref, 1.0 / 24.0, &ref_buf)
+	testing.expect(t, string(dyn_buf[:]) == string(ref_buf[:]))
 }
 
 // I420 and NV12 input are the same picture in two layouts: the files match.
@@ -607,10 +713,12 @@ test_transparent_round_trip :: proc(t: ^testing.T) {
 		testing.expect_value(t, open_reader_stream(&r, mp4.memory_stream(&m), {preference = .Native, premultiplied_alpha = true}), Error.None)
 		defer close_reader(&r)
 		testing.expect(t, r.video.has_alpha)
-		f, e := next_frame(&r)
+		rgba_out: [dynamic]u8
+		defer delete(rgba_out)
+		_, e := read_rgba(&r, &rgba_out)
 		testing.expect_value(t, e, Error.None)
 		worst := 0
-		for v, i in f.rgba do worst = max(worst, abs(int(v) - int(rgba[i])))
+		for v, i in rgba_out do worst = max(worst, abs(int(v) - int(rgba[i])))
 		testing.expectf(t, worst <= 8, "%v: max error %d", stored, worst)
 	}
 }
@@ -636,7 +744,8 @@ test_audio_only_m4a_round_trip :: proc(t: ^testing.T) {
 	defer close_reader(&r)
 	testing.expect_value(t, string(r.audio.demux.major_brand[:]), "M4A ")
 	testing.expect_value(t, r.video.frame_count, 0)
-	_, ve := next_frame(&r)
+	rgba_out: [dynamic]u8
+	_, ve := read_rgba(&r, &rgba_out)
 	testing.expect_value(t, ve, Error.Unsupported)
 	testing.expect(t, r.audio.present)
 	testing.expect_value(t, r.audio.codec, Audio_Codec.AAC)
@@ -747,14 +856,16 @@ timed_round_trip :: proc(t: ^testing.T, codec: Video_Codec) {
 	testing.expect_value(t, r.video.frame_count, len(expected))
 	end := expected[len(expected) - 1] + 1.0 / FPS
 	testing.expectf(t, abs(r.video.duration - end) < tolerance, "duration %v, want %v", r.video.duration, end)
+	rgba_out: [dynamic]u8
+	defer delete(rgba_out)
 	for want, i in expected {
-		f, err := next_frame(&r)
+		f, err := read_rgba(&r, &rgba_out)
 		testing.expect_value(t, err, Error.None)
 		testing.expect_value(t, f.index, i)
 		testing.expectf(t, abs(f.time - want) < tolerance, "frame %d at %v, want %v", i, f.time, want)
 	}
 	// Inside the dropped frame's gap, the frame before it shows.
-	held, err := frame_at(&r, 0.2)
+	held, err := read_rgba_at(&r, 0.2, &rgba_out)
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, held.index, 2)
 }

@@ -45,14 +45,16 @@ main :: proc() {
 		}
 	}
 	frames := 0
+	buf_va, buf_vb: [dynamic]u8
+	defer {delete(buf_va); delete(buf_vb)}
 	for {
-		fa, ea := video.next_frame(&a)
-		fb, eb := video.next_frame(&b)
+		fa, ea := video.read_rgba(&a, &buf_va)
+		fb, eb := video.read_rgba(&b, &buf_vb)
 		if ea != eb do fail("frame", frames, ea, a.error_detail, "vs", eb, b.error_detail)
 		if ea == .End_Of_Stream do break
 		if ea != .None do fail("frame", frames, ea, a.error_detail)
 		if fa.index != fb.index || abs(fa.time - fb.time) > 0.0005 do fail("frame", frames, "at", fa.index, fa.time, "vs", fb.index, fb.time)
-		if string(fa.rgba) != string(fb.rgba) do fail("frame", frames, "pixels differ")
+		if string(buf_va[:]) != string(buf_vb[:]) do fail("frame", frames, "pixels differ")
 		frames += 1
 	}
 	if frames != va.frame_count do fail("decoded", frames, "frames, expected", va.frame_count)

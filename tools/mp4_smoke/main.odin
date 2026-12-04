@@ -106,23 +106,25 @@ main :: proc() {
 	fmt.printfln("read: %dx%d %d frames %d/%d fps %.3f s, colour %v, rotation %d", r.video.width, r.video.height, r.video.frame_count, r.video.fps_num, r.video.fps_den, r.video.duration, r.video.color, r.video.rotation)
 	failures := 0
 	worst := 1000.0
+	decoded_rgba: [dynamic]u8
+	defer delete(decoded_rgba)
 	start = time.tick_now()
 	for f in 0 ..< frames {
-		frame, e := video.next_frame(&r)
+		frame, e := video.read_rgba(&r, &decoded_rgba)
 		if e != .None || frame.index != f {fmt.eprintfln("frame %d: %v index %d", f, e, frame.index); failures += 1; break}
 		fill(rgba, width, height, f)
-		worst = min(worst, psnr(rgba, frame.rgba, width, height))
+		worst = min(worst, psnr(rgba, decoded_rgba[:], width, height))
 	}
 	sequential := time.tick_since(start)
 	fmt.printfln("sequential: %.1f fps decode+RGBA, worst PSNR %.2f dB", f64(frames) / time.duration_seconds(sequential), worst)
 	picks := [?]int{frames / 2, 1, frames - 1, frames / 3, frames / 2 + 1, 0}
 	for f in picks {
-		frame, e := video.frame_at(&r, (f64(f) + 0.5) / fps)
+		frame, e := video.read_rgba_at(&r, (f64(f) + 0.5) / fps, &decoded_rgba)
 		fill(rgba, width, height, f)
-		quality := psnr(rgba, frame.rgba, width, height)
+		quality := e == .None ? psnr(rgba, decoded_rgba[:], width, height) : 0
 		ok := e == .None && frame.index == f && quality > 30
 		if !ok do failures += 1
-		fmt.printfln("frame_at(%.3f s): index %d, PSNR %.2f dB %s", (f64(f) + 0.5) / fps, frame.index, quality, ok ? "ok" : "FAIL")
+		fmt.printfln("read_rgba_at(%.3f s): index %d, PSNR %.2f dB %s", (f64(f) + 0.5) / fps, frame.index, quality, ok ? "ok" : "FAIL")
 	}
 	if len(r.chapters) != len(config.chapters) {
 		fmt.eprintfln("chapters: got %d, want %d", len(r.chapters), len(config.chapters))

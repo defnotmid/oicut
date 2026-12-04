@@ -79,11 +79,13 @@ main :: proc() {
 	video.destroy(&w)
 	fmt.printfln("native H.264 encode incl. conversion: %.1f fps (single run, %d bytes)", f64(FRAMES) / time.duration_seconds(encode), len(m.data))
 
+	rgba_out: [dynamic]u8
+	defer delete(rgba_out)
 	for r in 0 ..< ROUNDS {
 		reader: video.Reader
 		if e := video.open_reader_stream(&reader, mp4.memory_stream(&m), {preference = .Native}); e != .None {fmt.eprintln("open", e); os.exit(1)}
 		start := time.tick_now()
-		for _ in 0 ..< FRAMES do if _, e := video.next_frame(&reader); e != .None {fmt.eprintln("next", e); os.exit(1)}
+		for _ in 0 ..< FRAMES do if _, e := video.read_rgba(&reader, &rgba_out); e != .None {fmt.eprintln("read_rgba", e); os.exit(1)}
 		times[r] = time.duration_milliseconds(time.tick_since(start)) / f64(FRAMES)
 		video.close_reader(&reader)
 	}
@@ -124,6 +126,6 @@ main :: proc() {
 		media.close(&session)
 	}
 	raw := median(times[:])
-	fmt.printfln("playback next_frame: %.3f ms/frame; raw decode of the same samples: %.3f ms/frame; movie layer: %.3f ms/frame (%.1f%%)", playback, raw, playback - raw, 100 * (playback - raw) / playback)
+	fmt.printfln("playback read_rgba: %.3f ms/frame; raw decode of the same samples: %.3f ms/frame; movie layer: %.3f ms/frame (%.1f%%)", playback, raw, playback - raw, 100 * (playback - raw) / playback)
 	mp4.close(&demux)
 }

@@ -253,12 +253,14 @@ main :: proc() {
 				m2 := mp4.Memory_Stream{data = buffer}
 				r: video.Reader
 				if video.open_reader_stream(&r, mp4.memory_stream(&m2), {preference = .Native}) == .None {
+					rgba_buf: [dynamic]u8
+					defer delete(rgba_buf)
 					if r.video_index >= 0 do for _ in 0 ..< 64 {
-						_, e := video.next_frame(&r)
+						_, e := video.read_rgba(&r, &rgba_buf)
 						if e == .End_Of_Stream do break
 						if e != .None {refused[2] += 1; break}
 					}
-					video.frame_at(&r, 0.1)
+					video.read_rgba_at(&r, 0.1, &rgba_buf)
 					pcm: [4096]f32
 					for _ in 0 ..< 16 do if n, _ := video.read_audio(&r, pcm[:]); n == 0 do break
 					video.seek_audio(&r, 1.5)
