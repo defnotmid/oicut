@@ -628,22 +628,21 @@ decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> 
 	}
 	lane, _ := work.lane_here()
 	run := lane == 0 && !session.skip && packet.framing == .Frame
-	p, shown, err := vp9d.decode_packet(s.vp9_decoder, run ? packet.data : nil)
-	// The alpha stream's decoder, when this packet has alpha: lane 0's, which
-	// the other lanes take.
-	alpha_decoder: ^vp9d.Decoder
-	if run && err == .None && len(packet.alpha) > 0 {
-		if s.vp9_alpha == nil {
-			s.vp9_alpha = new(vp9d.Decoder)
-			vp9d.init_decoder(s.vp9_alpha)
-		}
-		alpha_decoder = s.vp9_alpha
+	// The alpha stream's decoder, when this packet has alpha: lane 0 makes it
+	// before the colour packet, whose sync points then tell every lane that
+	// alpha follows. The decoder is never replaced, so the other lanes read
+	// it only once told.
+	with_alpha := run && len(packet.alpha) > 0
+	if with_alpha && s.vp9_alpha == nil {
+		s.vp9_alpha = new(vp9d.Decoder)
+		vp9d.init_decoder(s.vp9_alpha)
 	}
-	work.lane_broadcast(&alpha_decoder)
+	p, shown, alpha_follows, err := vp9d.decode_packet_telling(s.vp9_decoder, run ? packet.data : nil, with_alpha)
 	alpha: vp9d.Picture
 	alpha_shown := false
 	alpha_err: vp9d.Error
-	if alpha_decoder != nil do alpha, alpha_shown, alpha_err = vp9d.decode_packet(alpha_decoder, lane == 0 ? packet.alpha : nil)
+	// After a colour error lane 0 only passes the alpha packet's sync points.
+	if alpha_follows do alpha, alpha_shown, alpha_err = vp9d.decode_packet(s.vp9_alpha, lane == 0 && err == .None ? packet.alpha : nil)
 	if lane != 0 || session.skip do return .None
 	if packet.framing != .Frame do return .Invalid_Input
 	if err != .None do return map_error(session, err)

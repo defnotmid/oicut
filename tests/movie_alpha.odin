@@ -58,15 +58,28 @@ check_video :: proc(r: ^video.Reader, threads: int) {
 	v := r.video
 	rgba: [dynamic]u8
 	defer delete(rgba)
-	// Throughput: decode and convert every frame, nothing else timed.
-	start := time.tick_now()
-	timed := 0
-	for {
-		_, e := read_rgba(r, &rgba)
-		if e == .End_Of_Stream do break
-		if e != .None do fail("read_rgba", timed, e, r.error_detail)
-		timed += 1
+	// Throughput: decode and convert every frame, nothing else timed. Every
+	// lane makes the whole run of reads, the last of them past the end, so
+	// the figure has the reader's sync points and none of this program's.
+	Sweep :: struct {
+		r:     ^video.Reader,
+		rgba:  ^[dynamic]u8,
+		reads: int,
+		timed: int,
+		err:   video.Error,
 	}
+	sweep := Sweep{r = r, rgba = &rgba, reads = v.frame_count + 1}
+	start := time.tick_now()
+	benchmark_support.every_lane(&sweep, proc(s: ^Sweep) {
+		for _ in 0 ..< s.reads {
+			_, e := video.read_rgba(s.r, s.rgba)
+			if !benchmark_support.lane0() || e == .End_Of_Stream do continue
+			if e != .None && s.err == .None do s.err = e
+			if e == .None do s.timed += 1
+		}
+	})
+	if sweep.err != .None do fail("read_rgba", sweep.timed, sweep.err, r.error_detail)
+	timed := sweep.timed
 	elapsed := time.duration_seconds(time.tick_since(start))
 	fmt.printfln("  sequential: %d frames, %.1f fps through RGBA (threads %d)", timed, f64(timed) / elapsed, threads)
 	read_rgba_at(r, 0, &rgba) // back to the start

@@ -110,7 +110,7 @@ Requirements:
   without one the native codecs are used) or macOS VideoToolbox. Without
   `-define:OICUT_PATENTED=true`, H.264 and H.265 have only these.
 - Parallelism (oplat's lanes) and `viewer` use
-  [oplat](https://github.com/defnotmid/oplat) v0.1.24 (checked out beside oicut):
+  [oplat](https://github.com/defnotmid/oplat) v0.1.26 (checked out beside oicut):
   `odin build viewer -collection:deps=.. -o:speed && ./viewer.bin FILE`.
 
 Unit tests run with `odin test`, for example `odin test video/vp9/encoder`.

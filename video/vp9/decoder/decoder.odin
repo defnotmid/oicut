@@ -126,6 +126,14 @@ destroy_decoder :: proc(d: ^Decoder) {
 // What the other lanes pass as `data` is not read, and they get no picture.
 // Lane 0 with no data only passes the sync points.
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (picture: Picture, shown: bool, err: Error) {
+	picture, shown, _, err = decode_packet_telling(d, data, false)
+	return
+}
+
+// As decode_packet, and hands every lane `tell` as lane 0 passed it: for a
+// caller whose lanes must agree on what follows the packet, at no further
+// sync point.
+decode_packet_telling :: proc(d: ^Decoder, data: []u8, tell: bool) -> (picture: Picture, shown, told: bool, err: Error) {
 	// The packet's frames: one, or a superframe's.
 	split :: proc(data: []u8, frames: ^[8][]u8) -> (count: int, err: Error) {
 		if len(data) == 0 do return 0, .Invalid_Data
@@ -173,13 +181,14 @@ decode_packet :: proc(d: ^Decoder, data: []u8) -> (picture: Picture, shown: bool
 			}
 			for at < count && len(frames[at]) == 0 do at += 1
 		}
-		ferr, last := decode_frame(d, frame, at >= count)
+		ferr, last, frame_told := decode_frame(d, frame, at >= count, tell)
+		told = frame_told
 		if lane == 0 && err == .None do err = ferr
 		if last do break
 	}
-	if lane != 0 || err != .None do return {}, false, err
-	if d.shown == nil do return {}, false, .None
-	return picture_of(d.shown), true, .None
+	if lane != 0 || err != .None do return {}, false, told, err
+	if d.shown == nil do return {}, false, told, .None
+	return picture_of(d.shown), true, told, .None
 }
 
 @(private)
@@ -215,20 +224,30 @@ plane :: #force_inline proc(f: ^Frame, i: int, $T: typeid) -> []T #no_bounds_che
 Frame_Plan :: struct {
 	tiles:  ^Tile_Job, // nil: no tiles (no frame, a shown existing one, or an error)
 	rows:   int, // tile rows
-	filter: bool, // the loop filter runs
+	shared: bool, // the lanes claim each row's tiles; else lane 0 has decoded them
 	high:   bool, // u16 samples
 	last:   bool, // the packet's last frame
+	tell:   bool, // decode_packet_telling's
+	// The frame's vp9.Filter_Wavefront, of u8 or u16, when lane 0 has
+	// decoded the tiles and has one.
+	filter: rawptr,
 }
 
 // One frame, every lane: lane 0 does the headers and the frame's end, and
-// all the tile rows and the loop filter. `data` and `last` are lane 0's:
-// with no data it has no frame, and the lanes only pass the sync point.
-// `last` comes back to every lane.
+// all the tile rows and the loop filter. `data`, `last` and `tell` are lane
+// 0's: with no data it has no frame, and the lanes only pass the sync point.
+// `last` and `tell` come back to every lane.
+//
+// A frame with one tile column has nothing for the other lanes before the
+// loop filter, so lane 0 decodes its tiles before the frame's one broadcast,
+// and the lanes meet only for the filter.
 @(private)
-decode_frame :: proc(d: ^Decoder, data: []u8, last: bool) -> (err: Error, was_last: bool) {
+decode_frame :: proc(d: ^Decoder, data: []u8, last, tell: bool) -> (err: Error, was_last, told: bool) {
 	lane, _ := work.lane_here()
 	job: Tile_Job
-	plan := Frame_Plan{last = last}
+	wave8: vp9.Filter_Wavefront(u8) = ---
+	wave16: vp9.Filter_Wavefront(u16) = ---
+	plan := Frame_Plan{last = last, tell = tell}
 	if lane == 0 && len(data) > 0 {
 		tiles: []u8
 		has_tiles: bool
@@ -238,13 +257,48 @@ decode_frame :: proc(d: ^Decoder, data: []u8, last: bool) -> (err: Error, was_la
 			err = set_tile_row(&job, 0)
 			if err == .None {
 				plan.tiles, plan.rows = &job, 1 << uint(d.h.tile_rows_log2)
-				plan.filter, plan.high = d.loop_filter.level != 0, d.bit_depth != 8
+				plan.shared, plan.high = d.h.tile_cols_log2 > 0, d.bit_depth != 8
+				if !plan.shared {
+					err = decode_tile_rows(&job, plan)
+					plan.filter = frame_filter(d, err, &wave8, &wave16)
+				}
 			}
 		}
 	}
 	work.lane_broadcast(&plan)
-	if plan.tiles == nil do return err, plan.last
 	j := plan.tiles
+	if j == nil do return err, plan.last, plan.tell
+	// Each lane keeps the filter's address by value: with none, lane 0 has
+	// left the frame when the others look.
+	filter := plan.filter
+	if plan.shared {
+		rows_err := decode_tile_rows(j, plan)
+		if lane == 0 {
+			err = rows_err
+			filter = frame_filter(d, err, &wave8, &wave16)
+		}
+		work.lane_broadcast(&filter)
+	}
+	if filter != nil {
+		if plan.high {
+			vp9.filter_wavefront_rows((^vp9.Filter_Wavefront(u16))(filter))
+		} else {
+			vp9.filter_wavefront_rows((^vp9.Filter_Wavefront(u8))(filter))
+		}
+		work.lane_sync()
+		if lane == 0 && work.stopped() do err = .Stopped
+	}
+	if lane != 0 || err != .None do return err, plan.last, plan.tell
+	end_frame(d)
+	return .None, plan.last, plan.tell
+}
+
+// The frame's tile rows from the first, which lane 0 has set: by every lane
+// when the plan shares them, with a sync point between lane 0's parts, and
+// else by lane 0 alone. The error is lane 0's.
+@(private)
+decode_tile_rows :: proc(j: ^Tile_Job, plan: Frame_Plan) -> (err: Error) {
+	lane, _ := work.lane_here()
 	for row in 0 ..< plan.rows {
 		if row > 0 {
 			// Lane 0 sets the row's tiles, or none after an error.
@@ -252,7 +306,7 @@ decode_frame :: proc(d: ^Decoder, data: []u8, last: bool) -> (err: Error, was_la
 				j.count = 0
 				if err == .None do err = set_tile_row(j, row)
 			}
-			work.lane_sync()
+			if plan.shared do work.lane_sync()
 		}
 		if j.count == 0 do break
 		for !work.stopped() {
@@ -264,17 +318,10 @@ decode_frame :: proc(d: ^Decoder, data: []u8, last: bool) -> (err: Error, was_la
 				decode_tile(j.tiles[i], u8)
 			}
 		}
-		work.lane_sync()
+		if plan.shared do work.lane_sync()
 		if lane == 0 do err = end_tile_row(j)
 	}
-	if plan.filter {
-		filter := lane == 0 && err == .None
-		stopped := plan.high ? filter_frame(d, u16, filter) : filter_frame(d, u8, filter)
-		if filter && stopped do err = .Stopped
-	}
-	if lane != 0 || err != .None do return err, plan.last
-	end_frame(d)
-	return .None, plan.last
+	return
 }
 
 // Lane 0's part of a frame before its tiles: the headers, the frame's
@@ -404,15 +451,13 @@ allocate_grids :: proc(d: ^Decoder) -> Error {
 	return .None
 }
 
-// The frame's loop filter, every lane: lane 0 says whether it has a frame to
-// filter (`filter`), and with none the lanes only pass the sync point.
+// Lane 0, after the tiles: the frame's loop filter for the lanes, in the
+// wavefront of its sample type, or none after an error and for level 0.
 @(private)
-filter_frame :: proc(d: ^Decoder, $T: typeid, filter: bool) -> (stopped: bool) {
-	f: vp9.Loop_Filter_Frame(T)
-	sb_rows, sb_cols: int
-	if filter {
+frame_filter :: proc(d: ^Decoder, err: Error, wave8: ^vp9.Filter_Wavefront(u8), wave16: ^vp9.Filter_Wavefront(u16)) -> rawptr {
+	wavefront :: proc(d: ^Decoder, w: ^vp9.Filter_Wavefront($T)) -> rawptr {
 		h := &d.h
-		f = {
+		f := vp9.Loop_Filter_Frame(T) {
 			cells     = d.filter_cells[:],
 			mi_rows   = h.mi_rows,
 			mi_cols   = h.mi_cols,
@@ -425,9 +470,10 @@ filter_frame :: proc(d: ^Decoder, $T: typeid, filter: bool) -> (stopped: bool) {
 			f.planes[i] = plane(d.cur, i, T)
 			f.strides[i] = d.cur.strides[i]
 		}
-		sb_rows, sb_cols = h.sb64_rows, h.sb64_cols
+		return vp9.filter_wavefront(w, f, h.sb64_rows, h.sb64_cols) ? w : nil
 	}
-	return vp9.loop_filter_frame(filter ? &f : nil, sb_rows, sb_cols)
+	if err != .None || d.loop_filter.level == 0 do return nil
+	return d.bit_depth != 8 ? wavefront(d, wave16) : wavefront(d, wave8)
 }
 
 // ---- Tiles --------------------------------------------------------------------------

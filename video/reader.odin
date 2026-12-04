@@ -697,40 +697,45 @@ next_feed :: proc(r: ^Reader) -> (feed: Feed, packet: media.Packet, f: media.Dec
 	}
 }
 
+// What lane 0 hands the lanes at each step of a read: the next send, or the
+// read's end with the conversion they share, if it has one.
+@(private)
+Read_Step :: struct {
+	feed:    Feed,
+	convert: ^Convert_Job, // with Done: the bands to convert, or nil
+}
+
 // The picture a read wants, every lane: lane 0 restarts the decoder where
 // the read needs it (a seek, or the first read), and all make the decoder's
 // sends, which have its sync points, until lane 0 has the picture or an
 // error. `prior` is lane 0's error so far, with which the lanes only pass
 // the sync point. The session is opened and reset only before the first
 // send, when no lane is in one.
+//
+// Lane 0 returns with the read's end still to hand over: it calls end_read
+// with the conversion it has made of the picture, which is what the other
+// lanes get here as `convert`.
 @(private)
-read_picture :: proc(r: ^Reader, seek: bool, pts: i64, prior: Error) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
+read_picture :: proc(r: ^Reader, seek: bool, pts: i64, prior: Error) -> (f: media.Decoded_Video, color: media.Color, convert: ^Convert_Job, err: Error) {
 	lane, _ := work.lane_here()
 	err = prior
 	if lane == 0 && err == .None do err = seek ? prepare_seek(r, pts) : prepare_next(r)
 	fed := false
 	for {
-		feed := Feed.Done
+		step: Read_Step
 		packet: media.Packet
-		if lane == 0 && err == .None {
-			feed, packet, f, color, err = next_feed(r)
-			fed = true
+		if lane == 0 {
+			if err == .None {
+				step.feed, packet, f, color, err = next_feed(r)
+				fed = true
+			}
+			if err != .None || step.feed == .Done do break
 		}
-		work.lane_broadcast(&feed)
+		work.lane_broadcast(&step)
 		sent: media.Error
-		switch feed {
+		switch step.feed {
 		case .Done:
-			if lane != 0 do return {}, {}, .None
-			if !fed || err != .None {
-				// The stream ended before the frame a seek asked for.
-				if fed && seek && err == .End_Of_Stream do err = .Invalid_Data
-				return {}, {}, err
-			}
-			if !seek && f.pts >= r.video_end {
-				r.last_output = max(r.last_output, f.pts)
-				return {}, {}, .End_Of_Stream
-			}
-			return
+			return {}, {}, step.convert, .None
 		case .Decode:
 			sent = media.decode(&r.session, packet)
 		case .Drain:
@@ -742,6 +747,24 @@ read_picture :: proc(r: ^Reader, seek: bool, pts: i64, prior: Error) -> (f: medi
 			err = media_error(sent)
 		}
 	}
+	if !fed || err != .None {
+		// The stream ended before the frame a seek asked for.
+		if fed && seek && err == .End_Of_Stream do err = .Invalid_Data
+		return {}, {}, nil, err
+	}
+	if !seek && f.pts >= r.video_end {
+		r.last_output = max(r.last_output, f.pts)
+		return {}, {}, nil, .End_Of_Stream
+	}
+	return
+}
+
+// Lane 0, after read_picture: ends the read on the other lanes, handing them
+// the conversion to share, or nil for none.
+@(private)
+end_read :: proc(convert: ^Convert_Job) {
+	step := Read_Step{.Done, convert}
+	work.lane_broadcast(&step)
 }
 
 // The planes of a picture received into data, as conversion reads them.
@@ -974,23 +997,31 @@ read_rgba_frame :: proc(r: ^Reader, seek: bool, pts: i64, dst: []u8, into: ^[dyn
 	lane, _ := work.lane_here()
 	f: media.Decoded_Video
 	color: media.Color
-	f, color, err = read_picture(r, seek, pts, prior)
+	convert: ^Convert_Job
+	f, color, convert, err = read_picture(r, seek, pts, prior)
 	job: Convert_Job
 	converting, grown := false, false
 	used := 0
-	if lane == 0 && err == .None {
-		dst := dst
-		if into != nil {
-			dst, used, err = room_for(into, f.width * f.height * 4)
-			grown = err == .None
-		}
+	if lane == 0 {
 		if err == .None {
-			frame, err = take_rgba(r, f, color, dst, &job)
-			converting = err == .None
+			dst := dst
+			if into != nil {
+				dst, used, err = room_for(into, f.width * f.height * 4)
+				grown = err == .None
+			}
+			if err == .None {
+				frame, err = take_rgba(r, f, color, dst, &job)
+				converting = err == .None
+			}
 		}
+		if converting {
+			set_bands(&job)
+			convert = &job
+		}
+		end_read(convert)
 	}
 	// Bands of rows convert independently on the lanes.
-	stopped := run_bands(converting ? &job : nil)
+	stopped := convert_bands(convert)
 	if lane != 0 do return {}, .None
 	if converting && stopped {
 		r.err = .Stopped
@@ -1008,8 +1039,10 @@ read_planar_frame :: proc(r: ^Reader, seek: bool, pts: i64, dst: []u8, into: ^[d
 	lane, _ := work.lane_here()
 	f: media.Decoded_Video
 	color: media.Color
-	f, color, err = read_picture(r, seek, pts, prior)
-	if lane != 0 || err != .None do return {}, err
+	f, color, _, err = read_picture(r, seek, pts, prior)
+	if lane != 0 do return {}, .None
+	end_read(nil)
+	if err != .None do return {}, err
 	if into != nil do return take_planar_into(r, f, color, into)
 	return take_planar(r, f, color, dst)
 }

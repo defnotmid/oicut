@@ -117,11 +117,22 @@ prepare_conversion :: proc(c: ^Conversion_Cache, job: ^Convert_Job, color: media
 @(private)
 run_bands :: proc(job: ^Convert_Job) -> (stopped: bool) {
 	job := job
-	if job != nil {
-		job.bands = (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
-		job.next = 0
-	}
+	if job != nil do set_bands(job)
 	work.lane_broadcast(&job)
+	return convert_bands(job)
+}
+
+// Lane 0: the job's bands, before the lanes have it.
+@(private)
+set_bands :: proc(job: ^Convert_Job) {
+	job.bands = (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
+	job.next = 0
+}
+
+// A lane's share of a job every lane has, and the sync point after it; none
+// for a nil job. stopped is for lane 0.
+@(private)
+convert_bands :: proc(job: ^Convert_Job) -> (stopped: bool) {
 	if job == nil do return false
 	for !work.stopped() {
 		band := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
