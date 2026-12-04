@@ -453,20 +453,21 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 	strides := [3]int{1031, 521, 521}
 	for p in 0 ..< 3 do input[p] = make([]u8, strides[p] * (p == 0 ? 73 : 37))
 	defer for v in input do delete(v)
-	for threads in ([?]int{1, 2, 4, 8}) {
-		pool: work.Pool
-		work.pool_init(&pool, threads - 1)
-		defer work.pool_destroy(&pool)
+	for threads in ([?]int{0, 1, 2, 4, 8}) {
+		host: work.Pool
+		work.pool_init(&host, max(threads - 1, 0))
+		defer work.pool_destroy(&host)
+		codec_pool := threads > 0 ? &host : nil
 		a, b: Encoder
-		config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 2, block_log2 = 5, pool = &pool}
+		config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 2, block_log2 = 5, pool = codec_pool}
 		testing.expect_value(t, init_encoder(&a, config), .None)
 		defer destroy_encoder(&a)
 		testing.expect_value(t, init_encoder(&b, config), .None)
 		defer destroy_encoder(&b)
 		plain, cut: decoder.Decoder
-		decoder.init_decoder(&plain, &pool)
+		decoder.init_decoder(&plain, codec_pool)
 		defer decoder.destroy_decoder(&plain)
-		decoder.init_decoder(&cut, &pool)
+		decoder.init_decoder(&cut, codec_pool)
 		defer decoder.destroy_decoder(&cut)
 		for f in 0 ..< 6 {
 			for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 7 + f * 17) & 255)
@@ -474,7 +475,7 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 			testing.expect_value(t, ew, .None)
 			c := Call{e = &b, d = &cut, input = input, strides = strides}
 			if f == 0 || f == 4 {
-				stopped(&pool, &c, proc(data: rawptr) {
+				stopped(&host, &c, proc(data: rawptr) {
 					c := (^Call)(data)
 					_, _, c.err = encode_frame(c.e, c.input, c.strides)
 				})
@@ -487,7 +488,7 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 
 			if f == 1 || f == 5 {
 				c.packet = want
-				stopped(&pool, &c, proc(data: rawptr) {
+				stopped(&host, &c, proc(data: rawptr) {
 					c := (^Call)(data)
 					_, _, c.derr = decoder.decode_packet(c.d, c.packet)
 				})
@@ -497,6 +498,30 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 			q, qs, qe := decoder.decode_packet(&cut, want)
 			testing.expect(t, pe == .None && qe == .None && ps && qs)
 			for i in 0 ..< 3 do if !testing.expect(t, string(p.planes8[i]) == string(q.planes8[i]), "a stopped decode changed later pictures") do return
+		}
+		if threads == 0 {
+			// Also cover single-tile nil-pool stop.
+			s_enc: Encoder
+			testing.expect_value(t, init_encoder(&s_enc, {width = 128, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 0, block_log2 = 5, pool = nil}), Error.None)
+			defer destroy_encoder(&s_enc)
+			s_dec: decoder.Decoder
+			decoder.init_decoder(&s_dec, nil)
+			defer decoder.destroy_decoder(&s_dec)
+			s_in: [3][]u8
+			s_strides := [3]int{128, 64, 64}
+			for p in 0 ..< 3 do s_in[p] = make([]u8, s_strides[p] * (p == 0 ? 73 : 37))
+			defer for v in s_in do delete(v)
+			for p in 0 ..< 3 do for &v, i in s_in[p] do v = u8((i * 11 + 5) & 255)
+			pkt, _, se := encode_frame(&s_enc, s_in, s_strides)
+			testing.expect_value(t, se, Error.None)
+			sc := Call{e = &s_enc, d = &s_dec, input = s_in, strides = s_strides, packet = pkt}
+			stopped(&host, &sc, proc(data: rawptr) {
+				c := (^Call)(data)
+				_, _, c.err = encode_frame(c.e, c.input, c.strides)
+				_, _, c.derr = decoder.decode_packet(c.d, c.packet)
+			})
+			testing.expect_value(t, sc.err, Error.Stopped)
+			testing.expect_value(t, sc.derr, decoder.Error.Stopped)
 		}
 	}
 }

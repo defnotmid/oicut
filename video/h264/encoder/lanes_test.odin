@@ -336,7 +336,7 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 		ready: bool,
 		err:   Error,
 	}
-	stopped_advance :: proc(pool: ^work.Pool, state: ^Encoder_State) -> (bool, Error) {
+	stopped_advance :: proc(host, pool: ^work.Pool, state: ^Encoder_State) -> (bool, Error) {
 		stop := true
 		c := Call{state = state, pool = pool}
 		job := work.Job {
@@ -347,7 +347,7 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 			data = &c,
 			stop = &stop,
 		}
-		work.spawn(pool, (^work.Job)(rawptr(&job)), .High)
+		work.spawn(host, (^work.Job)(rawptr(&job)), .High)
 		work.join(&job)
 		return c.ready, c.err
 	}
@@ -365,10 +365,11 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 	defer h264.free_yuv_buffer(&source)
 	lane_test_fill(&source, 3)
 
-	for threads in ([?]int{1, 2, 4, 8}) {
-		pool: work.Pool
-		work.pool_init(&pool, threads - 1)
-		defer work.pool_destroy(&pool)
+	for threads in ([?]int{0, 1, 2, 4, 8}) {
+		host: work.Pool
+		work.pool_init(&host, max(threads - 1, 0))
+		defer work.pool_destroy(&host)
+		codec_pool := threads > 0 ? &host : nil
 		ref_enc, cut_enc: Encoder_State
 		testing.expect_value(t, init_encoder(&ref_enc, config), Error.None)
 		testing.expect_value(t, init_encoder(&cut_enc, config), Error.None)
@@ -378,24 +379,24 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 		defer delete(ref_stream)
 		defer delete(cut_stream)
 
-		testing.expect_value(t, encode_frame(&ref_enc, source.y, source.u, source.v, source.y_stride, source.uv_stride, true, &ref_stream, &pool), Error.None)
+		testing.expect_value(t, encode_frame(&ref_enc, source.y, source.u, source.v, source.y_stride, source.uv_stride, true, &ref_stream, codec_pool), Error.None)
 		testing.expect_value(t, begin_encode_frame(&cut_enc, source.y, source.u, source.v, source.y_stride, source.uv_stride, true), Error.None)
 
 		// Advance one coding batch, then stop during Coding and verify resume.
-		r0, e0 := advance_encode_frame(&cut_enc, 2, &pool)
+		r0, e0 := advance_encode_frame(&cut_enc, 2, codec_pool)
 		testing.expect(t, !r0 && e0 == .None && cut_enc.frame.phase == .Coding)
-		rs, es := stopped_advance(&pool, &cut_enc)
+		rs, es := stopped_advance(&host, codec_pool, &cut_enc)
 		testing.expect(t, !rs && es == .Stopped && cut_enc.frame.phase == .Coding)
 		for cut_enc.frame.phase == .Coding {
-			r1, e1 := advance_encode_frame(&cut_enc, 2, &pool)
+			r1, e1 := advance_encode_frame(&cut_enc, 2, codec_pool)
 			testing.expect(t, !r1 && e1 == .None)
 		}
 		testing.expect_value(t, cut_enc.frame.phase, Encoder_Phase.Filtering)
 
 		// Stop during Interpolating after filtering runs; rerun finishes identically.
-		ri, ei := stopped_advance(&pool, &cut_enc)
+		ri, ei := stopped_advance(&host, codec_pool, &cut_enc)
 		testing.expect(t, !ri && ei == .Stopped && cut_enc.frame.phase == .Interpolating)
-		rd, ed := advance_encode_frame(&cut_enc, 2, &pool)
+		rd, ed := advance_encode_frame(&cut_enc, 2, codec_pool)
 		testing.expect(t, rd && ed == .None)
 		testing.expect_value(t, commit_encode_frame(&cut_enc, &cut_stream), Error.None)
 		testing.expect(t, slice.equal(cut_stream[:], ref_stream[:]))

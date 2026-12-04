@@ -542,14 +542,10 @@ advance_encode_frame :: proc(
 	slices := state.slices[:state.frame.num_slices]
 	if state.frame.phase == .Coding {
 		for &task in slices do task.work_limit = min(task.next_macroblock + macroblocks_per_slice, task.first_macroblock + task.macroblock_count)
-		if pool != nil {
-			// Slices a stop skipped resume at the next advance.
-			batch := Slice_Batch{slices = slices}
-			work.lanes(pool, len(slices), slice_encode_lane, &batch)
-			if work.stopped() do return false, .Stopped
-		} else {
-			for &task in slices do encode_slice_task(&task)
-		}
+		// Slices a stop skipped resume at the next advance.
+		batch := Slice_Batch{slices = slices}
+		work.lanes(pool, len(slices), slice_encode_lane, &batch)
+		if work.stopped() do return false, .Stopped
 		for &task in slices do if task.next_macroblock < task.first_macroblock + task.macroblock_count do return false, .None
 		state.frame.phase = .Filtering
 		return false, .None
@@ -561,14 +557,10 @@ advance_encode_frame :: proc(
 		h264.expand_picture(&state.curr.buf)
 		state.frame.phase = .Interpolating
 	}
-	if pool != nil {
-		// Interpolation reads only the filtered picture: a stopped one reruns.
-		batch := Slice_Batch{slices = slices}
-		work.lanes(pool, len(slices), prepare_reference_interpolation_lane, &batch)
-		if work.stopped() do return false, .Stopped
-	} else {
-		prepare_reference_interpolation_slices(slices)
-	}
+	// Interpolation reads only the filtered picture: a stopped one reruns.
+	batch := Slice_Batch{slices = slices}
+	work.lanes(pool, len(slices), prepare_reference_interpolation_lane, &batch)
+	if work.stopped() do return false, .Stopped
 	state.frame.phase = .Ready
 	return true, .None
 }

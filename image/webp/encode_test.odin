@@ -440,3 +440,65 @@ vp8_simd_kernels_match_scalar :: proc(t: ^testing.T) {
 		if !testing.expectf(t, transmute([16]i16)deq4 == ref_deq && transmute([16]i16)lvls4 == ref_lvls && last4 == ref_last && kind4 == ref_kind, "quantize4 iter=%d", iter) do return
 	}
 }
+
+@(test)
+stop_with_nil_pool :: proc(t: ^testing.T) {
+	Call :: struct {
+		px:        []u8,
+		encoded:   []u8,
+		w, h:      int,
+		enc_err:   Error,
+		dec_err:   Error,
+		lossless:  bool,
+	}
+	run_stopped :: proc(host: ^work.Pool, c: ^Call, call: proc(data: rawptr)) {
+		stop := true
+		job := work.Job {
+			procedure = call,
+			data      = c,
+			stop      = &stop,
+		}
+		work.spawn(host, (^work.Job)(rawptr(&job)), .High)
+		work.join(&job)
+	}
+
+	host: work.Pool
+	work.pool_init(&host, 0)
+	defer work.pool_destroy(&host)
+
+	// Lossy encode (mb_h == 1 and mb_h > 1) and decode (height < 64 and height >= 64).
+	for size in ([?][2]int{{16, 16}, {80, 80}}) {
+		px := picture(0, size[0], size[1])
+		defer delete(px)
+		enc, err := encode_lossy(px, size[0], size[1], 75, nil)
+		testing.expect_value(t, err, Error.None)
+		defer delete(enc)
+
+		c := Call{px = px, encoded = enc, w = size[0], h = size[1]}
+		run_stopped(&host, &c, proc(data: rawptr) {
+			c := (^Call)(data)
+			out, e := encode_lossy(c.px, c.w, c.h, 75, nil)
+			delete(out)
+			c.enc_err = e
+			img, de := decode(c.encoded, nil)
+			destroy_image(&img)
+			c.dec_err = de
+		})
+		testing.expect_value(t, c.enc_err, Error.Stopped)
+		testing.expect_value(t, c.dec_err, Error.Stopped)
+	}
+
+	// Lossless Predictor encode (blocks_y == 1 with >256 colours, and blocks_y > 1).
+	for size in ([?][2]int{{32, 16}, {64, 64}}) {
+		px := picture(0, size[0], size[1])
+		defer delete(px)
+		c := Call{px = px, w = size[0], h = size[1], lossless = true}
+		run_stopped(&host, &c, proc(data: rawptr) {
+			c := (^Call)(data)
+			out, e := encode(c.px, c.w, c.h, nil)
+			delete(out)
+			c.enc_err = e
+		})
+		testing.expect_value(t, c.enc_err, Error.Stopped)
+	}
+}

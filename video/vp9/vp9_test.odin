@@ -104,3 +104,42 @@ loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+loop_filter_stop_with_nil_pool :: proc(t: ^testing.T) {
+	Call :: struct {
+		f:       ^Loop_Filter_Frame(u8),
+		rows:    int,
+		cols:    int,
+		stopped: bool,
+	}
+	host: work.Pool
+	work.pool_init(&host, 0)
+	defer work.pool_destroy(&host)
+
+	for size in ([?][2]int{{1, 2}, {3, 3}}) {
+		sb_rows, sb_cols := size[0], size[1]
+		mi_rows, mi_cols := sb_rows * 8, sb_cols * 8
+		cells := make([]Filter_Cell, mi_rows * mi_cols)
+		defer delete(cells)
+		planes: [3][]u8
+		strides := [3]int{mi_cols * 8, mi_cols * 4, mi_cols * 4}
+		for &p, i in planes do p = make([]u8, strides[i] * (i == 0 ? mi_rows * 8 : mi_rows * 4))
+		defer for p in planes do delete(p)
+
+		f := Loop_Filter_Frame(u8){planes = planes, strides = strides, cells = cells, mi_rows = mi_rows, mi_cols = mi_cols, ss_x = 1, ss_y = 1, bit_depth = 8, limits = filter_limits(0)}
+		stop := true
+		c := Call{f = &f, rows = sb_rows, cols = sb_cols}
+		job := work.Job {
+			procedure = proc(data: rawptr) {
+				c := (^Call)(data)
+				c.stopped = loop_filter_frame(c.f, c.rows, c.cols, nil)
+			},
+			data = &c,
+			stop = &stop,
+		}
+		work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
+		work.join(&job)
+		testing.expect(t, c.stopped)
+	}
+}

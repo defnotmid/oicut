@@ -3,6 +3,7 @@ package video
 import mp4 "../container/mp4"
 import media "../media"
 import native "../media/native"
+import work "deps:oplat/work"
 import "core:math"
 import "core:slice"
 import "core:testing"
@@ -884,4 +885,51 @@ test_timed_frames_vp9 :: proc(t: ^testing.T) {
 test_timed_frames_h26x :: proc(t: ^testing.T) {
 	when native.OICUT_NATIVE_H264 do timed_round_trip(t, .H264)
 	when native.OICUT_NATIVE_H265 do timed_round_trip(t, .H265)
+}
+
+@(test)
+test_planar_to_rgba_stop_with_nil_pool :: proc(t: ^testing.T) {
+	Call :: struct {
+		p:       Planar,
+		src:     []u8,
+		dst:     []u8,
+		stopped: bool,
+	}
+	host: work.Pool
+	work.pool_init(&host, 0)
+	defer work.pool_destroy(&host)
+
+	for size in ([?][2]int{{16, 16}, {64, 128}}) {
+		w, h := size[0], size[1]
+		y_size := w * h
+		c_size := (w / 2) * (h / 2)
+		src := make([]u8, y_size + 2 * c_size)
+		dst := make([]u8, w * h * 4)
+		defer {delete(src); delete(dst)}
+		p := Planar {
+			offsets      = {0, y_size, y_size + c_size},
+			strides      = {w, w / 2, w / 2},
+			size         = len(src),
+			width        = w,
+			height       = h,
+			chroma       = .YUV420,
+			bit_depth    = 8,
+			storage_bits = 8,
+			color        = BT709_LIMITED,
+		}
+		stop := true
+		c := Call{p = p, src = src, dst = dst}
+		job := work.Job {
+			procedure = proc(data: rawptr) {
+				c := (^Call)(data)
+				c.stopped = planar_to_rgba(c.p, c.src, c.dst, false, nil)
+			},
+			data = &c,
+			stop = &stop,
+		}
+		work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
+		work.join(&job)
+		testing.expect(t, c.stopped)
+		testing.expect(t, !planar_to_rgba(p, src, dst, false, nil))
+	}
 }

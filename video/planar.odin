@@ -110,10 +110,6 @@ prepare_conversion :: proc(c: ^Conversion_Cache, job: ^Convert_Job, color: media
 run_bands :: proc(job: ^Convert_Job, pool: ^work.Pool) -> (stopped: bool) {
 	bands := (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
 	job.bands, job.next = bands, 0
-	if pool != nil && bands > 1 {
-		work.lanes(pool, bands, convert_bands, job)
-		return work.stopped()
-	}
-	for band in 0 ..< bands do convert_band(job, band)
-	return false
+	work.lanes(pool, bands, convert_bands, job)
+	return work.stopped()
 }

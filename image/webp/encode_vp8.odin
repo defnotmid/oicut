@@ -514,20 +514,16 @@ rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int, 
 			vrow[cx] = u8(clamp((28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
 		}
 	}
-	if pool != nil && pair_rows > 1 {
-		rows :: proc(data: rawptr, _, _: int) {
-			j := (^Job)(data)
-			for !work.stopped() {
-				py := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
-				if py >= j.pair_rows do return
-				convert_pair_row(j, py)
-			}
+	rows :: proc(data: rawptr, _, _: int) {
+		j := (^Job)(data)
+		for !work.stopped() {
+			py := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+			if py >= j.pair_rows do return
+			convert_pair_row(j, py)
 		}
-		work.lanes(pool, pair_rows, rows, &job)
-		if work.stopped() do return true
-	} else {
-		for py in 0 ..< pair_rows do convert_pair_row(&job, py)
 	}
+	work.lanes(pool, pair_rows, rows, &job)
+	if work.stopped() do return true
 
 	has_alpha := false
 	for f in e.row_has_alpha do has_alpha ||= f != 0
@@ -1066,36 +1062,24 @@ analyze_segments :: proc(e: ^Lossy_Encoder, pool: ^work.Pool) -> (stopped: bool)
 			mb_h = e.d.mb_h,
 		}
 	}
-	if pool != nil && e.d.mb_h > 1 {
-		rows :: proc(data: rawptr, _, _: int) {
-			j := (^Job)(data)
-			e := j.e
-			src_d := init_src(e)
-			ws: [WORKSPACE]u8
-			src_y4: [16]Block4
-			src_uv4: [8]Block4
-			preds_y: [4][16]Block4
-			preds_uv: [4][8]Block4
-			for !work.stopped() {
-				mb_y := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
-				if mb_y >= e.d.mb_h do return
-				analyze_row(e, &src_d, &ws, &src_y4, &src_uv4, &preds_y, &preds_uv, mb_y)
-			}
-		}
-		job := Job{e = e}
-		work.lanes(pool, e.d.mb_h, rows, &job)
-		if work.stopped() do return true
-	} else {
+	rows :: proc(data: rawptr, _, _: int) {
+		j := (^Job)(data)
+		e := j.e
 		src_d := init_src(e)
 		ws: [WORKSPACE]u8
 		src_y4: [16]Block4
 		src_uv4: [8]Block4
 		preds_y: [4][16]Block4
 		preds_uv: [4][8]Block4
-		for mb_y in 0 ..< e.d.mb_h {
+		for !work.stopped() {
+			mb_y := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+			if mb_y >= e.d.mb_h do return
 			analyze_row(e, &src_d, &ws, &src_y4, &src_uv4, &preds_y, &preds_uv, mb_y)
 		}
 	}
+	job := Job{e = e}
+	work.lanes(pool, e.d.mb_h, rows, &job)
+	if work.stopped() do return true
 
 	alphas: [256]int
 	uv_sum := i64(0)

@@ -305,12 +305,14 @@ test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
 
 	enc := new(Encoder)
 	defer free(enc)
-	for threads in ([?]int{1, 2, 4, 8}) {
-		pool: work.Pool
-		work.pool_init(&pool, threads - 1)
-		defer work.pool_destroy(&pool)
+	for threads in ([?]int{0, 1, 2, 4, 8}) {
+		host: work.Pool
+		work.pool_init(&host, max(threads - 1, 0))
+		defer work.pool_destroy(&host)
+		codec_pool := threads > 0 ? &host : nil
+		tiles := threads == 0 ? 1 : 2
 		enc^ = {}
-		init_encoder(enc, Config{width = W, height = H, bit_depth = 8, qp = 26, deblock = true, tiles_cols = 2, tiles_rows = 2, pool = &pool})
+		init_encoder(enc, Config{width = W, height = H, bit_depth = 8, qp = 26, deblock = true, tiles_cols = tiles, tiles_rows = tiles, pool = codec_pool})
 		defer destroy_encoder(enc)
 		out: [dynamic]u8
 		defer delete(out)
@@ -326,12 +328,27 @@ test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
 			data = &c,
 			stop = &stop,
 		}
-		work.spawn(&pool, (^work.Job)(rawptr(&job)), .High)
+		work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
 		work.join(&job)
 		testing.expect_value(t, c.err, Error.Stopped)
 		testing.expect_value(t, len(out), before_len)
 		testing.expect_value(t, encode_frame(enc, raw_data(y), raw_data(u), raw_data(v), W, W / 2, &out), Error.Stopped)
 		testing.expect_value(t, flush_encoder(enc, &out), Error.Stopped)
 		testing.expect_value(t, len(out), before_len)
+
+		if threads == 0 {
+			dc := Call{enc = enc}
+			djob := work.Job {
+				procedure = proc(data: rawptr) {
+					c := (^Call)(data)
+					if deblock_frame_on(c.enc, &c.enc.rec) do c.err = .Stopped
+				},
+				data = &dc,
+				stop = &stop,
+			}
+			work.spawn(&host, (^work.Job)(rawptr(&djob)), .High)
+			work.join(&djob)
+			testing.expect_value(t, dc.err, Error.Stopped)
+		}
 	}
 }

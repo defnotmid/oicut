@@ -227,15 +227,8 @@ encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int
 		modes := sized(e, &e.modes, blocks_x * blocks_y)
 		if e.failed do return .Out_Of_Memory
 		job := Predict_Job{argb, coded, modes, &e.log2, width, height, blocks_x, blocks_y, 0}
-		if pool != nil && blocks_y > 1 {
-			work.lanes(pool, blocks_y, predict_block_rows_lane, &job)
-			if work.stopped() do return .Stopped
-		} else {
-			SIZE :: 1 << PREDICTOR_BITS
-			trial: [SIZE * SIZE]u32 = ---
-			counts: [4][256]u16
-			for by in 0 ..< blocks_y do predict_block_row(&job, trial[:], &counts, by)
-		}
+		work.lanes(pool, blocks_y, predict_block_rows_lane, &job)
+		if work.stopped() do return .Stopped
 		put_bits(w, 1, 1)
 		put_bits(w, u32(Transform_Kind.Predictor), 2)
 		put_bits(w, PREDICTOR_BITS - 2, 3)

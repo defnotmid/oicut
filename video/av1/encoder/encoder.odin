@@ -507,17 +507,10 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 		t.cdfs = e.cdfs
 	}
 
-	if e.config.pool != nil && len(e.tiles) > 1 {
-		// A stop, as a failed append, returns before the references change.
-		batch := Tile_Batch{tiles = e.tiles}
-		work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
-		if work.stopped() do return nil, false, .Stopped
-	} else {
-		for &t in e.tiles {
-			context.allocator = t.e.allocator
-			encode_tile(&t)
-		}
-	}
+	// A stop, as a failed append, returns before the references change.
+	batch := Tile_Batch{tiles = e.tiles}
+	work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
+	if work.stopped() do return nil, false, .Stopped
 
 	for &t in e.tiles {
 		if t.sym.failed do return nil, false, .Out_Of_Memory

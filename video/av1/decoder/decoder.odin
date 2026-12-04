@@ -386,6 +386,8 @@ make_picture :: proc(
 // only hidden reference frames or header OBUs.
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (pic: Picture, shown: bool, err: Error) {
 	if len(data) == 0 do return {}, false, .Invalid_Data
+	saved_parser := d.parser
+	defer if err != .None do d.parser = saved_parser
 	av1.parse_temporal_unit(&d.parser, data, &d.parsed_frames, &d.parsed_tiles) or_return
 
 	for &fr in d.parsed_frames {
@@ -674,7 +676,10 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 		c.bit_depth, c.mono_chrome,
 	)
 
-	// Decode all tiles (5.11.2).
+	// Decode all tiles (5.11.2). Each tile adapts its own copy of the frame's
+	// CDFs, except the context_update_tile_id tile, which adapts d.cdfs in
+	// place. A single tile with nothing to preserve, or disabled updates, use
+	// d.cdfs directly.
 	num_tiles := h.tile_info.tile_cols * h.tile_info.tile_rows
 	if len(tiles) != num_tiles do return .Invalid_Data
 
@@ -683,72 +688,51 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 	}
 
 	need_preserve_cdfs := h.disable_frame_end_update_cdf && !h.disable_cdf_update && h.refresh_frame_flags != 0
-	if num_tiles == 1 && !need_preserve_cdfs {
-		tile := tiles[0]
-		end := int(tile.offset) + int(tile.size)
-		if end > len(data) do return .Invalid_Data
-		decode_tile(d, h, 0, data[tile.offset:end], &d.cdfs) or_return
-	} else {
-		// Each tile adapts its own copy of the frame's CDFs, except when updates
-		// are disabled: the tiles then only read them, and share the frame's.
-		shared := h.disable_cdf_update
-		ctx_tile := (!h.disable_frame_end_update_cdf && d.pool == nil) ? int(h.tile_info.context_update_tile_id) : -1
-		if !shared {
-			if len(d.tile_cdfs) < num_tiles {
-				resize(&d.tile_cdfs, num_tiles)
-			}
-			for t in 0 ..< num_tiles {
-				if t != ctx_tile {
-					d.tile_cdfs[t] = d.cdfs
-				}
-			}
+	shared := h.disable_cdf_update || (num_tiles == 1 && !need_preserve_cdfs)
+	ctx_tile := (!shared && !h.disable_frame_end_update_cdf) ? int(h.tile_info.context_update_tile_id) : -1
+	if !shared {
+		if len(d.tile_cdfs) < num_tiles {
+			resize(&d.tile_cdfs, num_tiles)
 		}
-
-		if d.pool != nil && num_tiles > 1 {
-			Batch :: struct {
-				d:      ^Decoder,
-				h:      ^av1.Frame_Header,
-				data:   []u8,
-				tiles:  []av1.Tile,
-				shared: bool,
-				next:   int,
-				err:    Error,
-			}
-			b := Batch{d = d, h = h, data = data, tiles = tiles, shared = shared}
-			work.lanes(d.pool, num_tiles, proc(ctx: rawptr, _, _: int) {
-				b := (^Batch)(ctx)
-				for !work.stopped() {
-					tile_num := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
-					if tile_num >= len(b.tiles) do return
-					tile := b.tiles[tile_num]
-					t_end := int(tile.offset) + int(tile.size)
-					if t_end > len(b.data) {
-						sync.atomic_store(&b.err, Error.Invalid_Data)
-						return
-					}
-					cdfs := b.shared ? &b.d.cdfs : &b.d.tile_cdfs[tile_num]
-					t_err := decode_tile(b.d, b.h, tile_num, b.data[tile.offset:t_end], cdfs)
-					if t_err != .None {
-						sync.atomic_store(&b.err, t_err)
-					}
-				}
-			}, &b)
-			if b.err != .None do return b.err
-			// As on an error, the references stay as they were.
-			if work.stopped() do return .Stopped
-			if !h.disable_frame_end_update_cdf && int(h.tile_info.context_update_tile_id) < num_tiles {
-				d.cdfs = d.tile_cdfs[h.tile_info.context_update_tile_id]
-			}
-		} else {
-			for tile_num in 0 ..< num_tiles {
-				tile := tiles[tile_num]
-				end := int(tile.offset) + int(tile.size)
-				if end > len(data) do return .Invalid_Data
-				cdfs_ptr := shared || tile_num == ctx_tile ? &d.cdfs : &d.tile_cdfs[tile_num]
-				decode_tile(d, h, tile_num, data[tile.offset:end], cdfs_ptr) or_return
+		for t in 0 ..< num_tiles {
+			if t != ctx_tile {
+				d.tile_cdfs[t] = d.cdfs
 			}
 		}
 	}
+
+	Batch :: struct {
+		d:        ^Decoder,
+		h:        ^av1.Frame_Header,
+		data:     []u8,
+		tiles:    []av1.Tile,
+		shared:   bool,
+		ctx_tile: int,
+		next:     int,
+		err:      Error,
+	}
+	b := Batch{d = d, h = h, data = data, tiles = tiles, shared = shared, ctx_tile = ctx_tile}
+	work.lanes(d.pool, num_tiles, proc(ctx: rawptr, _, _: int) {
+		b := (^Batch)(ctx)
+		for !work.stopped() {
+			tile_num := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+			if tile_num >= len(b.tiles) do return
+			tile := b.tiles[tile_num]
+			t_end := int(tile.offset) + int(tile.size)
+			if t_end > len(b.data) {
+				sync.atomic_store(&b.err, Error.Invalid_Data)
+				return
+			}
+			cdfs := b.shared || tile_num == b.ctx_tile ? &b.d.cdfs : &b.d.tile_cdfs[tile_num]
+			t_err := decode_tile(b.d, b.h, tile_num, b.data[tile.offset:t_end], cdfs)
+			if t_err != .None {
+				sync.atomic_store(&b.err, t_err)
+			}
+		}
+	}, &b)
+	if b.err != .None do return b.err
+	// As on an error, the references stay as they were.
+	if work.stopped() do return .Stopped
 
 	// Post-processing wrapup pipeline (7.4).
 	decode_frame_wrapup(d, h)

@@ -577,11 +577,6 @@ deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) -> (stopped: bool) {
 		frame = frame,
 	}
 	pool := enc.config.pool
-	if pool == nil {
-		deblock_rows(&rows, 0, enc.ctu_rows, true)
-		deblock_rows(&rows, 0, enc.ctu_rows, false)
-		return false
-	}
 	// A stop (oplat:work) leaves the frame part filtered.
 	work.lanes(pool, enc.ctu_rows, deblock_vertical_lane, &rows)
 	if work.stopped() do return true

@@ -152,12 +152,8 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
 			picture.strides[i] = widths[i] * fields
 			picture.planes[i] = planes[i][parity * widths[i]:]
 		}
-		if d.pool != nil {
-			work.lanes(d.pool, len(picture.slices), decode_slices, &picture)
-			if work.stopped() do return f, .Stopped
-		} else {
-			for &s in picture.slices do s.err = decode_slice(&picture, &s)
-		}
+		work.lanes(d.pool, len(picture.slices), decode_slices, &picture)
+		if work.stopped() do return f, .Stopped
 		for s in picture.slices do if s.err != .None do return f, s.err
 	}
 	f = {

@@ -398,22 +398,17 @@ yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^work.Pool) -> (stopp
 		convert_row(f.y[y * f.y_stride:][:f.width], u_row[:f.width], v_row[:f.width], a, dst)
 	}
 	job := Job{f, alpha, out, 0}
-	u_row, v_row: [16384]u8 // the widest image
-	if pool != nil && f.height >= 64 {
-		rows :: proc(data: rawptr, _, _: int) {
-			job := (^Job)(data)
-			u_row, v_row: [16384]u8
-			for !work.stopped() {
-				y := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
-				if y >= job.f.height do return
-				convert_row_at(job, u_row[:], v_row[:], y)
-			}
+	rows :: proc(data: rawptr, _, _: int) {
+		job := (^Job)(data)
+		u_row, v_row: [16384]u8 // the widest image
+		for !work.stopped() {
+			y := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
+			if y >= job.f.height do return
+			convert_row_at(job, u_row[:], v_row[:], y)
 		}
-		work.lanes(pool, f.height, rows, &job)
-		return work.stopped()
 	}
-	for y in 0 ..< f.height do convert_row_at(&job, u_row[:], v_row[:], y)
-	return false
+	work.lanes(pool, f.height >= 64 ? f.height : 1, rows, &job)
+	return work.stopped()
 }
 
 // One plane's chroma for an output row: between the near and far chroma

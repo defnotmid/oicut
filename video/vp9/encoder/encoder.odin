@@ -346,20 +346,11 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 		for &v in t.above_context do v = {}
 		for &a in t.above_nonzero do for &v in a do v = 0
 	}
-	stopped := false
-	if e.config.pool != nil {
-		batch := Tile_Batch{tiles = e.tiles}
-		work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
-		stopped = work.stopped()
-	} else {
-		for &t in e.tiles {
-			context.allocator = t.e.allocator
-			encode_tile(&t)
-		}
-	}
 	// A stop, as a failed append below, leaves the references and frame
 	// counter untouched.
-	if stopped || filter_frame(e) do return nil, false, .Stopped
+	batch := Tile_Batch{tiles = e.tiles}
+	work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
+	if work.stopped() || filter_frame(e) do return nil, false, .Stopped
 	extend_borders(e)
 	e.counts = {}
 	for &t in e.tiles {
@@ -371,16 +362,9 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	update_segmentation_probs(e)
 	build_compressed_header(e)
 	build_sym_probs(e)
-	if e.config.pool != nil {
-		batch := Tile_Batch{tiles = e.tiles}
-		work.lanes(e.config.pool, len(e.tiles), flush_tiles, &batch)
-		if work.stopped() {e.probs = saved; return nil, false, .Stopped}
-	} else {
-		for &t in e.tiles {
-			context.allocator = t.e.allocator
-			flush_tile(&t)
-		}
-	}
+	batch = Tile_Batch{tiles = e.tiles}
+	work.lanes(e.config.pool, len(e.tiles), flush_tiles, &batch)
+	if work.stopped() {e.probs = saved; return nil, false, .Stopped}
 	// A failed append leaves the reference and frame counter untouched.
 	failed := e.header.failed
 	for &t in e.tiles do failed ||= t.b.failed

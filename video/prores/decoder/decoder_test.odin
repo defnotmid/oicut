@@ -2,6 +2,7 @@ package prores_decoder
 
 import prores ".."
 import common "../../../common"
+import work "deps:oplat/work"
 import "core:testing"
 
 // A 16x16 frame of one slice, written field by field. Every block has only
@@ -139,4 +140,41 @@ slice_layout :: proc(t: ^testing.T) {
 	testing.expect_value(t, prores.qscale(128), 128)
 	testing.expect_value(t, prores.qscale(129), 132)
 	testing.expect_value(t, prores.qscale(224), 512)
+}
+
+@(test)
+stop_with_nil_pool :: proc(t: ^testing.T) {
+	Call :: struct {
+		d:     ^Decoder,
+		frame: []u8,
+		err:   prores.Error,
+	}
+	frame := build_frame(false, 0)
+	defer delete(frame)
+
+	host: work.Pool
+	work.pool_init(&host, 0)
+	defer work.pool_destroy(&host)
+
+	d: Decoder
+	init_decoder(&d, nil)
+	defer destroy_decoder(&d)
+
+	stop := true
+	c := Call{d = &d, frame = frame[:]}
+	job := work.Job {
+		procedure = proc(data: rawptr) {
+			c := (^Call)(data)
+			_, c.err = decode_frame(c.d, c.frame)
+		},
+		data = &c,
+		stop = &stop,
+	}
+	work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
+	work.join(&job)
+	testing.expect_value(t, c.err, prores.Error.Stopped)
+
+	f, err := decode_frame(&d, frame[:])
+	testing.expect_value(t, err, prores.Error.None)
+	testing.expect_value(t, f.width, 16)
 }

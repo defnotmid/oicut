@@ -379,16 +379,8 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 			rest = rest[size:]
 		}
 		job := Tile_Job{d, d.tiles[:cols], 0}
-		stopped := false
-		if d.pool != nil && cols > 1 {
-			work.lanes(d.pool, cols, run_tiles, &job)
-			stopped = work.stopped()
-		} else {
-			for t in job.tiles {
-				if d.bit_depth == 8 do decode_tile(t, u8)
-				else do decode_tile(t, u16)
-			}
-		}
+		work.lanes(d.pool, cols, run_tiles, &job)
+		stopped := work.stopped()
 		for t in d.tiles[:cols] {
 			if t.err != .None {
 				t.coefs = {}

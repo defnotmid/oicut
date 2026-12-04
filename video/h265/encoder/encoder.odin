@@ -912,15 +912,8 @@ tile_search_lane :: proc(data: rawptr, _, _: int) {
 @(private)
 search_tiles :: proc(enc: ^Encoder) -> (stopped: bool) {
 	tasks := enc.tile_tasks
-	pool := enc.config.pool
-
-	if pool == nil {
-		for &task, i in tasks do search_tile(&task, i)
-		return false
-	}
-
 	batch := Tile_Search_Batch{tasks = tasks}
-	work.lanes(pool, len(tasks), tile_search_lane, &batch)
+	work.lanes(enc.config.pool, len(tasks), tile_search_lane, &batch)
 	return work.stopped()
 }
 

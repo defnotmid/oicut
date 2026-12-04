@@ -108,18 +108,16 @@ Filter_Wavefront :: struct($T: typeid) {
 	done_col:         []i32, // atomic, per row: the last column filtered, -1 before the first
 }
 
-// Filters every superblock of the frame. Without a pool that is raster order
-// on the caller. On a pool it is one `work.lanes` call: each lane claims
-// superblock rows in order and filters (r, c) once row r - 1 has finished
-// column min(c + 1, sb_cols - 1), spinning until it has. A claimed row always
-// finishes before claiming stops, and row 0 waits for nothing, so the lanes
-// terminate on any pool, also when one lane runs every row. stopped: a stop
-// (oplat:work) skipped rows, and rows may be unfiltered.
+// Filters every superblock of the frame through `work.lanes`: without a pool
+// (or with a count of 1) it runs on the caller, still checking `work.stopped()`
+// before each row claim; with multiple lanes each lane claims superblock rows in
+// order and filters (r, c) once row r - 1 has finished column min(c + 1, sb_cols - 1),
+// spinning until it has. A claimed row always finishes before claiming stops,
+// and row 0 waits for nothing, so the lanes terminate on any pool, also when
+// one lane runs every row. stopped: a stop (oplat:work) skipped rows, and rows
+// may be unfiltered.
 loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool: ^work.Pool) -> (stopped: bool) {
-	if pool == nil || sb_rows <= 1 {
-		for r in 0 ..< sb_rows do for c in 0 ..< sb_cols do loop_filter_superblock(f, r, c)
-		return false
-	}
+	if sb_rows <= 0 || sb_cols <= 0 do return work.stopped()
 	assert(sb_rows <= MAX_SB_ROWS)
 	done_col: [MAX_SB_ROWS]i32 = ---
 	for &d in done_col[:sb_rows] do d = -1
