@@ -5,6 +5,8 @@ import av1 ".."
 import decoder "../decoder"
 import "core:fmt"
 import "core:mem"
+import "core:slice"
+import "core:sync"
 import "core:testing"
 
 @(test)
@@ -537,5 +539,163 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 			testing.expect(t, ps && qs)
 			for i in 0 ..< 3 do if !testing.expect(t, string(p.planes8[i]) == string(q.planes8[i]), "a stopped decode changed later pictures") do return
 		}
+	}
+}
+
+@(test)
+multiframe_tu_rollback :: proc(t: ^testing.T) {
+	Hook :: struct {
+		backing:   mem.Allocator,
+		d:         ^decoder.Decoder,
+		start_all: int,
+		stop:      ^bool,
+	}
+	hook_proc :: proc(
+		allocator_data: rawptr,
+		mode: mem.Allocator_Mode,
+		size, alignment: int,
+		old_memory: rawptr,
+		old_size: int,
+		loc := #caller_location,
+	) -> ([]byte, mem.Allocator_Error) {
+		h := (^Hook)(allocator_data)
+		if mode == .Alloc && size == size_of(decoder.Frame_Buffer) && len(h.d.all_buffers) == h.start_all + 1 {
+			sync.atomic_store_explicit(h.stop, true, .Relaxed)
+		}
+		return h.backing.procedure(h.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+	Call :: struct {
+		d:         ^decoder.Decoder,
+		hook:      ^Hook,
+		tu:        []u8,
+		shown:     bool,
+		err:       decoder.Error,
+		start_all: int,
+		stop:      ^bool,
+	}
+
+	hook: Hook
+	e: Encoder
+	cfg := Encoder_Config{width = 128, height = 64, base_q_idx = 90, keyframe_interval = 20, tile_cols_log2 = 1, block_log2 = 5}
+	testing.expect_value(t, init_encoder(&e, cfg), Error.None)
+	defer destroy_encoder(&e)
+
+	input, arf_input: [3][]u8
+	strides := [3]int{128, 64, 64}
+	for p in 0 ..< 3 {
+		h := p == 0 ? 64 : 32
+		input[p] = make([]u8, strides[p] * h)
+		arf_input[p] = make([]u8, strides[p] * h)
+		for &v, i in arf_input[p] do v = u8((i * 29 + p * 43 + 99) & 255)
+	}
+	defer for p in 0 ..< 3 {
+		delete(input[p])
+		delete(arf_input[p])
+	}
+
+	fill :: proc(input: [3][]u8, seed: int) {
+		for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 17 + seed * 23 + p * 31) & 255)
+	}
+
+	fill(input, 0)
+	p0, _, e0 := encode_frame(&e, input, strides)
+	testing.expect_value(t, e0, Error.None)
+	pkt0 := slice.clone(p0)
+	defer delete(pkt0)
+
+	pa, ea := encode_altref_frame(&e, arf_input, strides)
+	testing.expect_value(t, ea, Error.None)
+	pkt_arf := slice.clone(pa)
+	defer delete(pkt_arf)
+
+	fill(input, 1)
+	p1, _, e1 := encode_frame(&e, input, strides)
+	testing.expect_value(t, e1, Error.None)
+	pkt1 := slice.clone(p1)
+	defer delete(pkt1)
+
+	fill(input, 2)
+	p2, _, e2 := encode_frame(&e, input, strides)
+	testing.expect_value(t, e2, Error.None)
+	pkt2 := slice.clone(p2)
+	defer delete(pkt2)
+
+	ps, es := encode_existing_frame(&e, 2)
+	testing.expect_value(t, es, Error.None)
+	pkt_show := slice.clone(ps)
+	defer delete(pkt_show)
+
+	// 2-frame TU: hidden altref (updates slot 2) followed by shown inter frame.
+	tu := make([]u8, len(pkt_arf) + len(pkt1))
+	defer delete(tu)
+	copy(tu, pkt_arf)
+	copy(tu[len(pkt_arf):], pkt1)
+
+	bad_tu := slice.clone(tu)
+	defer delete(bad_tu)
+	for i in 1 ..= 3 do bad_tu[len(bad_tu) - i] ~= 0xFF
+
+	host: work.Pool
+	work.pool_init(&host, 0)
+	defer work.pool_destroy(&host)
+
+	plain := new(decoder.Decoder)
+	defer free(plain)
+	decoder.init_decoder(plain, nil)
+	defer decoder.destroy_decoder(plain)
+	cut := new(decoder.Decoder)
+	defer free(cut)
+	decoder.init_decoder(cut, nil)
+	defer decoder.destroy_decoder(cut)
+
+	_, s0p, d0p := decoder.decode_packet(plain, pkt0)
+	_, s0c, d0c := decoder.decode_packet(cut, pkt0)
+	testing.expect(t, d0p == .None && d0c == .None && s0p && s0c)
+
+	pre_slot2_buf := cut.ref_slots[2].buf
+	pre_slot2_rc := pre_slot2_buf != nil ? pre_slot2_buf.ref_count : 0
+
+	// Error in frame 1 must roll back frame 0's update to slot 2.
+	_, bad_shown, bad_err := decoder.decode_packet(cut, bad_tu)
+	testing.expect_value(t, bad_err, decoder.Error.Invalid_Data)
+	testing.expect(t, !bad_shown)
+	testing.expect_value(t, cut.ref_slots[2].buf, pre_slot2_buf)
+	if pre_slot2_buf != nil do testing.expect_value(t, pre_slot2_buf.ref_count, pre_slot2_rc)
+	if len(cut.rollback_slots) > 0 do testing.expect_value(t, cut.rollback_slots[2].buf, (^decoder.Frame_Buffer)(nil))
+
+	// Stop in frame 1 must also roll back frame 0's update to slot 2.
+	saved_free := cut.free_buffers
+	cut.free_buffers = nil
+	stop := false
+	c := Call{d = cut, hook = &hook, tu = tu, start_all = len(cut.all_buffers), stop = &stop}
+	job := work.Job {
+		procedure = proc(ctx: rawptr) {
+			c := (^Call)(ctx)
+			c.hook^ = {backing = context.allocator, d = c.d, start_all = c.start_all, stop = c.stop}
+			context.allocator = mem.Allocator{procedure = hook_proc, data = c.hook}
+			_, c.shown, c.err = decoder.decode_packet(c.d, c.tu)
+		},
+		data = &c,
+		stop = &stop,
+	}
+	work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
+	work.join(&job)
+	if len(saved_free) > 0 do append(&cut.free_buffers, ..saved_free[:])
+	delete(saved_free)
+
+	testing.expect_value(t, c.err, decoder.Error.Stopped)
+	testing.expect(t, !c.shown)
+	testing.expect_value(t, cut.ref_slots[2].buf, pre_slot2_buf)
+	if pre_slot2_buf != nil do testing.expect_value(t, pre_slot2_buf.ref_count, pre_slot2_rc)
+	if len(cut.rollback_slots) > 0 do testing.expect_value(t, cut.rollback_slots[2].buf, (^decoder.Frame_Buffer)(nil))
+
+	// Retrying the TU and decoding subsequent packets matches the unstopped run.
+	for pkt in ([][]u8{tu, pkt2, pkt_show}) {
+		p, ps_ok, pe := decoder.decode_packet(plain, pkt)
+		q, qs_ok, qe := decoder.decode_packet(cut, pkt)
+		testing.expect_value(t, pe, decoder.Error.None)
+		testing.expect_value(t, qe, decoder.Error.None)
+		testing.expect(t, ps_ok && qs_ok)
+		for i in 0 ..< 3 do if !testing.expect(t, string(p.planes8[i]) == string(q.planes8[i]), "rollback corrupted later pictures") do return
 	}
 }

@@ -1,9 +1,12 @@
 package av1_decoder
 
 import av1 "../"
+import work "deps:oplat/work"
 import "core:encoding/endian"
 import "core:fmt"
+import "core:mem"
 import "core:os"
+import "core:sync"
 import "core:testing"
 
 @(test)
@@ -304,6 +307,147 @@ decode_av1fx_obus :: proc(t: ^testing.T) {
 			unit += 1
 			at = end
 		}
+	}
+}
+
+@(test)
+stop_in_multiframe_tu_second_frame :: proc(t: ^testing.T) {
+	data, rerr := os.read_entire_file(".work/av1fx/aom_tiles.obu", context.allocator)
+	if rerr != nil do return
+	defer delete(data)
+
+	Hook :: struct {
+		backing:   mem.Allocator,
+		d:         ^Decoder,
+		start_all: int,
+		stop:      ^bool,
+	}
+	hook_proc :: proc(
+		allocator_data: rawptr,
+		mode: mem.Allocator_Mode,
+		size, alignment: int,
+		old_memory: rawptr,
+		old_size: int,
+		loc := #caller_location,
+	) -> ([]byte, mem.Allocator_Error) {
+		h := (^Hook)(allocator_data)
+		if mode == .Alloc && size == size_of(Frame_Buffer) && len(h.d.all_buffers) == h.start_all + 1 {
+			sync.atomic_store_explicit(h.stop, true, .Relaxed)
+		}
+		return h.backing.procedure(h.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+	Call :: struct {
+		d:         ^Decoder,
+		hook:      ^Hook,
+		tu:        []u8,
+		shown:     bool,
+		err:       Error,
+		start_all: int,
+		stop:      ^bool,
+	}
+
+	hook: Hook
+	for threads in ([?]int{0, 4}) {
+		host: work.Pool
+		work.pool_init(&host, max(threads - 1, 0))
+		defer work.pool_destroy(&host)
+		dec_pool := threads > 0 ? &host : nil
+
+		plain := new(Decoder)
+		defer free(plain)
+		init_decoder(plain, dec_pool)
+		defer destroy_decoder(plain)
+		cut := new(Decoder)
+		defer free(cut)
+		init_decoder(cut, dec_pool)
+		defer destroy_decoder(cut)
+
+		pf: [dynamic]av1.Frame
+		pt: [dynamic]av1.Tile
+		defer {delete(pf); delete(pt)}
+
+		tested_multi := 0
+		for at := 0; at < len(data); {
+			end := at
+			for end < len(data) {
+				o, next, oerr := av1.next_obu(data, end)
+				testing.expect_value(t, oerr, av1.Error.None)
+				if o.type == .Temporal_Delimiter && end > at do break
+				end = next
+			}
+			tu := data[at:end]
+			at = end
+
+			peek := plain.parser
+			testing.expect_value(t, av1.parse_temporal_unit(&peek, tu, &pf, &pt), av1.Error.None)
+
+			if len(pf) >= 2 && !pf[0].header.show_existing_frame && !pf[1].header.show_existing_frame {
+				Snap :: struct {
+					buf:       ^Frame_Buffer,
+					ref_count: int,
+				}
+				snaps: [av1.NUM_REF_FRAMES]Snap
+				for i in 0 ..< av1.NUM_REF_FRAMES {
+					b := cut.ref_slots[i].buf
+					snaps[i] = {b, b != nil ? b.ref_count : 0}
+				}
+
+				// Temporarily empty free_buffers so both frame 0 and frame 1 call new(Frame_Buffer).
+				saved_free := cut.free_buffers
+				cut.free_buffers = nil
+
+				stop := false
+				c := Call{d = cut, hook = &hook, tu = tu, start_all = len(cut.all_buffers), stop = &stop}
+				job := work.Job {
+					procedure = proc(ctx: rawptr) {
+						c := (^Call)(ctx)
+						c.hook^ = {backing = context.allocator, d = c.d, start_all = c.start_all, stop = c.stop}
+						context.allocator = mem.Allocator{procedure = hook_proc, data = c.hook}
+						_, c.shown, c.err = decode_packet(c.d, c.tu)
+					},
+					data = &c,
+					stop = &stop,
+				}
+				work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
+				work.join(&job)
+
+				if len(saved_free) > 0 do append(&cut.free_buffers, ..saved_free[:])
+				delete(saved_free)
+
+				testing.expect_value(t, c.err, Error.Stopped)
+				testing.expect(t, !c.shown)
+				for i in 0 ..< av1.NUM_REF_FRAMES {
+					testing.expect_value(t, cut.ref_slots[i].buf, snaps[i].buf)
+					if snaps[i].buf != nil {
+						testing.expect_value(t, snaps[i].buf.ref_count, snaps[i].ref_count)
+					}
+					if len(cut.rollback_slots) > 0 {
+						testing.expect_value(t, cut.rollback_slots[i].buf, (^Frame_Buffer)(nil))
+					}
+				}
+				tested_multi += 1
+			}
+
+			p, ps, pe := decode_packet(plain, tu)
+			q, qs, qe := decode_packet(cut, tu)
+			testing.expect_value(t, pe, Error.None)
+			testing.expect_value(t, qe, Error.None)
+			testing.expect_value(t, ps, qs)
+			if pe != .None || qe != .None || ps != qs do return
+			if ps {
+				w, h := p.width, p.height
+				uv_w := (w + int(p.subsampling_x)) >> p.subsampling_x
+				uv_h := (h + int(p.subsampling_y)) >> p.subsampling_y
+				for y in 0 ..< h {
+					if !testing.expect(t, mem.compare(p.y[y * p.y_stride:][:w], q.y[y * q.y_stride:][:w]) == 0, "multi-TU rollback Y mismatch") do return
+				}
+				for y in 0 ..< uv_h {
+					if !testing.expect(t, mem.compare(p.u[y * p.uv_stride:][:uv_w], q.u[y * q.uv_stride:][:uv_w]) == 0, "multi-TU rollback U mismatch") do return
+					if !testing.expect(t, mem.compare(p.v[y * p.uv_stride:][:uv_w], q.v[y * q.uv_stride:][:uv_w]) == 0, "multi-TU rollback V mismatch") do return
+				}
+			}
+		}
+		testing.expect(t, tested_multi > 0)
 	}
 }
 

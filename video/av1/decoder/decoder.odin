@@ -89,6 +89,7 @@ Decoder :: struct {
 	parsed_tiles:      [dynamic]av1.Tile,
 
 	ref_slots:         [av1.NUM_REF_FRAMES]Ref_Slot,
+	rollback_slots:    [dynamic]Ref_Slot, // pre-TU slot state kept until a multi-frame packet commits
 	cur:               ^Frame_Buffer,
 	shown_buf:         ^Frame_Buffer,
 	cdef_buf:          Frame_Buffer,
@@ -151,6 +152,11 @@ destroy_decoder :: proc(d: ^Decoder) {
 		delete(slot.saved_mvs)
 		delete(slot.saved_segment_ids)
 	}
+	for &slot in d.rollback_slots {
+		delete(slot.saved_mvs)
+		delete(slot.saved_segment_ids)
+	}
+	delete(d.rollback_slots)
 	destroy_frame_buffer(&d.cdef_buf)
 	destroy_frame_buffer(&d.upscaled_curr_buf)
 	destroy_frame_buffer(&d.upscaled_cdef_buf)
@@ -387,11 +393,19 @@ make_picture :: proc(
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (pic: Picture, shown: bool, err: Error) {
 	if len(data) == 0 do return {}, false, .Invalid_Data
 	saved_parser := d.parser
-	defer if err != .None do d.parser = saved_parser
+	saved_mask: u8
+	defer if err != .None {
+		d.parser = saved_parser
+		rollback_ref_slots(d, saved_mask)
+		pic, shown = {}, false
+	} else if saved_mask != 0 {
+		commit_ref_slots(d, saved_mask)
+	}
 	av1.parse_temporal_unit(&d.parser, data, &d.parsed_frames, &d.parsed_tiles) or_return
 
-	for &fr in d.parsed_frames {
+	for &fr, fi in d.parsed_frames {
 		h := &fr.header
+		save_mask := fi + 1 < len(d.parsed_frames) ? &saved_mask : nil
 		if h.show_existing_frame {
 			idx := h.frame_to_show_map_idx
 			slot := &d.ref_slots[idx]
@@ -401,7 +415,7 @@ decode_packet :: proc(d: ^Decoder, data: []u8) -> (pic: Picture, shown: bool, er
 			if h.frame_type == .Key {
 				// Section 7.21 + 7.20: refresh all 8 reference slots from `idx`.
 				av1.load_cdfs(&d.cdfs, &slot.cdfs)
-				update_ref_slots_from_existing(d, int(idx))
+				update_ref_slots_from_existing(d, int(idx), save_mask)
 			}
 			continue
 		}
@@ -415,16 +429,47 @@ decode_packet :: proc(d: ^Decoder, data: []u8) -> (pic: Picture, shown: bool, er
 			pic = make_picture(d, d.cur, h.render_width, h.render_height, &h.film_grain)
 			shown = true
 		}
-		update_ref_slots(d, h)
+		update_ref_slots(d, h, save_mask)
 	}
 	return pic, shown, .None
 }
 
 @(private)
-update_ref_slots_from_existing :: proc(d: ^Decoder, src_idx: int) {
+save_ref_slot :: proc(d: ^Decoder, i: int, saved_mask: ^u8) {
+	bit := u8(1) << uint(i)
+	if saved_mask^ & bit != 0 do return
+	saved_mask^ |= bit
+	if len(d.rollback_slots) == 0 do resize(&d.rollback_slots, av1.NUM_REF_FRAMES)
+	// Move the pre-TU slot (buffer ref, CDFs, MVs, segment IDs) into
+	// rollback_slots without copying; its empty slot moves in for reuse.
+	d.ref_slots[i], d.rollback_slots[i] = d.rollback_slots[i], d.ref_slots[i]
+}
+
+@(private)
+rollback_ref_slots :: proc(d: ^Decoder, saved_mask: u8) {
+	for i in 0 ..< av1.NUM_REF_FRAMES {
+		if saved_mask & (u8(1) << uint(i)) == 0 do continue
+		release_buffer(d, d.ref_slots[i].buf)
+		d.ref_slots[i].buf = nil
+		d.ref_slots[i], d.rollback_slots[i] = d.rollback_slots[i], d.ref_slots[i]
+	}
+}
+
+@(private)
+commit_ref_slots :: proc(d: ^Decoder, saved_mask: u8) {
+	for i in 0 ..< av1.NUM_REF_FRAMES {
+		if saved_mask & (u8(1) << uint(i)) == 0 do continue
+		release_buffer(d, d.rollback_slots[i].buf)
+		d.rollback_slots[i].buf = nil
+	}
+}
+
+@(private)
+update_ref_slots_from_existing :: proc(d: ^Decoder, src_idx: int, save_mask: ^u8 = nil) {
 	src := &d.ref_slots[src_idx]
 	for i in 0 ..< av1.NUM_REF_FRAMES {
 		if i == src_idx do continue
+		if save_mask != nil do save_ref_slot(d, i, save_mask)
 		dst := &d.ref_slots[i]
 		if src.buf != nil do src.buf.ref_count += 1
 		release_buffer(d, dst.buf)
@@ -456,13 +501,14 @@ update_ref_slots_from_existing :: proc(d: ^Decoder, src_idx: int) {
 
 // Section 7.20: Reference frame update process.
 @(private)
-update_ref_slots :: proc(d: ^Decoder, h: ^av1.Frame_Header) {
+update_ref_slots :: proc(d: ^Decoder, h: ^av1.Frame_Header, save_mask: ^u8 = nil) {
 	s := &d.parser.sequence
 	c := &s.color
 	n_mvs := len(d.cur_saved_mvs)
 	n_seg := h.mi_rows * h.mi_cols
 	for i in 0 ..< av1.NUM_REF_FRAMES {
 		if (h.refresh_frame_flags >> uint(i)) & 1 == 0 do continue
+		if save_mask != nil do save_ref_slot(d, i, save_mask)
 		slot := &d.ref_slots[i]
 		if d.cur != nil do d.cur.ref_count += 1
 		release_buffer(d, slot.buf)
