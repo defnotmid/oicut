@@ -5,7 +5,7 @@
 //   odin build viewer -collection:deps=.. -o:speed && ./viewer.bin [--native] [--fps N] FILE
 //
 // It runs on oplat (window/, gpu/ and audio/), from the directory beside
-// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.12.
+// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.18.
 //
 // Space pause, Left/Right seek 5 s (step a frame when paused), Home restart,
 // Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit. The
