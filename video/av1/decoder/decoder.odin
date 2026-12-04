@@ -7,6 +7,7 @@ package av1_decoder
 // `video/av1/encoder`.
 
 import work "deps:oplat/work"
+import common "../../../common"
 import av1 "../"
 import "base:intrinsics"
 import "core:mem"
@@ -83,7 +84,6 @@ Ref_Slot :: struct {
 }
 
 Decoder :: struct {
-	pool:              ^work.Pool,
 	parser:            av1.Parser,
 	parsed_frames:     [dynamic]av1.Frame,
 	parsed_tiles:      [dynamic]av1.Tile,
@@ -130,9 +130,8 @@ Decoder :: struct {
 	seg_qm_level:       [3][av1.MAX_SEGMENTS]u8,
 }
 
-init_decoder :: proc(d: ^Decoder, pool: ^work.Pool = nil) {
+init_decoder :: proc(d: ^Decoder) {
 	d^ = {}
-	d.pool = pool
 }
 
 destroy_frame_buffer :: proc(fb: ^Frame_Buffer) {
@@ -391,6 +390,8 @@ make_picture :: proc(
 // last shown frame in the packet, or `shown == false` if the packet contains
 // only hidden reference frames or header OBUs.
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (pic: Picture, shown: bool, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if len(data) == 0 do return {}, false, .Invalid_Data
 	saved_parser := d.parser
 	saved_mask: u8
@@ -758,7 +759,7 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 		err:      Error,
 	}
 	b := Batch{d = d, h = h, data = data, tiles = tiles, shared = shared, ctx_tile = ctx_tile}
-	work.lanes(d.pool, num_tiles, proc(ctx: rawptr, _, _: int) {
+	common.lanes_run(num_tiles, proc(ctx: rawptr) {
 		b := (^Batch)(ctx)
 		for !work.stopped() {
 			tile_num := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)

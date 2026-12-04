@@ -318,8 +318,8 @@ take_lossy_output :: proc(e: ^Lossy_Encoder) -> (data: []u8, err: Error) {
 // Appends a complete RIFF WEBP still (VP8 alone when opaque, VP8X + ALPH + VP8
 // when any pixel is not opaque) to `e.out`.
 @(private)
-write_lossy_still :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int, pool: ^work.Pool) -> Error {
-	prepare_lossy_frame(e, rgba, stride, width, height, quality, pool) or_return
+write_lossy_still :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int) -> Error {
+	prepare_lossy_frame(e, rgba, stride, width, height, quality) or_return
 	out := &e.out
 	clear(out)
 	if e.has_alpha {
@@ -339,14 +339,14 @@ write_lossy_still :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, 
 
 // Appends an ANMF frame's lossy payload ([ALPH] + VP8) to `dst`.
 @(private)
-write_lossy_anmf :: proc(e: ^Lossy_Encoder, dst: ^[dynamic]u8, rgba: []u8, stride, width, height, quality: int, pool: ^work.Pool) -> Error {
-	prepare_lossy_frame(e, rgba, stride, width, height, quality, pool) or_return
+write_lossy_anmf :: proc(e: ^Lossy_Encoder, dst: ^[dynamic]u8, rgba: []u8, stride, width, height, quality: int) -> Error {
+	prepare_lossy_frame(e, rgba, stride, width, height, quality) or_return
 	if e.has_alpha do write_alph_chunk(e, dst, width, height) or_return
 	return write_vp8_chunk(e, dst, width, height)
 }
 
 @(private)
-prepare_lossy_frame :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int, pool: ^work.Pool) -> Error {
+prepare_lossy_frame :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int) -> Error {
 	mb_w, mb_h := (width + 15) >> 4, (height + 15) >> 4
 	ys, uvs := mb_w * 16, mb_w * 8
 	y_len := ys * mb_h * 16
@@ -399,11 +399,11 @@ prepare_lossy_frame :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height
 		nz_dc_top = nz_dc_top,
 	}
 
-	if rgba_to_yuva(e, rgba, stride, width, height, pool) do return .Stopped
+	if rgba_to_yuva(e, rgba, stride, width, height) do return .Stopped
 	if e.has_alpha do cleanup_transparent_yuv(e, width, height)
 	pad_yuv_borders(e, width, height)
 
-	if analyze_segments(e, pool) do return .Stopped
+	if analyze_segments(e) do return .Stopped
 	setup_segment_params(e, quality)
 	e.use_derr = quality <= 98
 	e.max_i4_bits = min(i64(256 * 16 * 16), (i64(256) * 500 * 8 * 1024) / i64(mb_w * mb_h))
@@ -422,7 +422,7 @@ ashr4 :: #force_inline proc "contextless" (v: #simd[4]i32, $n: u32) -> #simd[4]i
 }
 
 @(private)
-rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int, pool: ^work.Pool) -> (stopped: bool) {
+rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int) -> (stopped: bool) {
 	Job :: struct {
 		e:                       ^Lossy_Encoder,
 		rgba:                    []u8,
@@ -514,7 +514,7 @@ rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int, 
 			vrow[cx] = u8(clamp((28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
 		}
 	}
-	rows :: proc(data: rawptr, _, _: int) {
+	rows :: proc(data: rawptr) {
 		j := (^Job)(data)
 		for !work.stopped() {
 			py := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
@@ -522,7 +522,7 @@ rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int, 
 			convert_pair_row(j, py)
 		}
 	}
-	work.lanes(pool, pair_rows, rows, &job)
+	common.lanes_run(pair_rows, rows, &job)
 	if work.stopped() do return true
 
 	has_alpha := false
@@ -1027,7 +1027,7 @@ dct_alpha_blocks :: proc "contextless" (src, pred: []Block4) -> int #no_bounds_c
 }
 
 @(private)
-analyze_segments :: proc(e: ^Lossy_Encoder, pool: ^work.Pool) -> (stopped: bool) {
+analyze_segments :: proc(e: ^Lossy_Encoder) -> (stopped: bool) {
 	Job :: struct {
 		e:    ^Lossy_Encoder,
 		next: int,
@@ -1062,7 +1062,7 @@ analyze_segments :: proc(e: ^Lossy_Encoder, pool: ^work.Pool) -> (stopped: bool)
 			mb_h = e.d.mb_h,
 		}
 	}
-	rows :: proc(data: rawptr, _, _: int) {
+	rows :: proc(data: rawptr) {
 		j := (^Job)(data)
 		e := j.e
 		src_d := init_src(e)
@@ -1078,7 +1078,7 @@ analyze_segments :: proc(e: ^Lossy_Encoder, pool: ^work.Pool) -> (stopped: bool)
 		}
 	}
 	job := Job{e = e}
-	work.lanes(pool, e.d.mb_h, rows, &job)
+	common.lanes_run(e.d.mb_h, rows, &job)
 	if work.stopped() do return true
 
 	alphas: [256]int

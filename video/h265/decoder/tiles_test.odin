@@ -1,6 +1,6 @@
 package h265_decoder
 
-import work "deps:oplat/work"
+import common "../../../common"
 import enc "../encoder"
 import "core:testing"
 
@@ -468,124 +468,130 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 	defer delete(luma)
 	defer delete(chroma)
 
+	Run :: struct {
+		t:            ^testing.T,
+		w, h, frames: int,
+		reference:    ^[dynamic]u8,
+		luma, chroma: []enc.Sample,
+		run:          int,
+	}
+	// The caller (here the test) owns the lanes: 1 to 4 of them.
 	for threads, run in ([]int{0, 1, 2, 3}) {
-		// The pool belongs to the caller (here the test): the encoder only
-		// ever sees its work.Pool.
-		pool: work.Pool
-		if threads > 0 do work.pool_init(&pool, threads)
+		c := Run{t, w, h, frames, &reference, luma, chroma, run}
+		common.run_on_lanes(threads + 1, proc(data: rawptr) {
+			c := (^Run)(data)
+			threads := c.run
+			cfg := enc.Config {
+				width       = c.w,
+				height      = c.h,
+				qp          = 26,
+				level_idc   = 120,
+				forced_mode = -1,
+				deblock     = true,
+				sao         = true,
+				tiles_cols  = 2,
+				tiles_rows  = 2,
+				b_frames    = true,
+				capture_rec = true,
+			}
 
-		cfg := enc.Config {
-			width       = w,
-			height      = h,
-			qp          = 26,
-			level_idc   = 120,
-			forced_mode = -1,
-			deblock     = true,
-			sao         = true,
-			tiles_cols  = 2,
-			tiles_rows  = 2,
-			b_frames    = true,
-			pool        = threads > 0 ? &pool : nil,
-			capture_rec = true,
-		}
+			e: enc.Encoder
+			enc.init_encoder(&e, cfg)
 
-		e: enc.Encoder
-		enc.init_encoder(&e, cfg)
+			out := make([dynamic]u8, 0, 1 << 16)
+			defer delete(out)
 
-		out := make([dynamic]u8, 0, 1 << 16)
-		defer delete(out)
+			for f in 0 ..< c.frames {
+				for j in 0 ..< c.h {
+					for i in 0 ..< c.w {
+						sx := (i + f * 2) % c.w
+						sy := (j + f) % c.h
+						c.luma[j * c.w + i] = enc.Sample(
+							(sx * 3 + sy * 7 + ((sx / 16 + sy / 16) % 2) * 80) & 0xff,
+						)
+					}
+				}
+				for j in 0 ..< c.h / 2 {
+					for i in 0 ..< c.w / 2 {
+						c.chroma[j * c.w / 2 + i] = enc.Sample((i * 5 + j * 3 + f * 9) & 0xff)
+					}
+				}
+				enc.encode_frame(
+					&e,
+					raw_data(c.luma),
+					raw_data(c.chroma),
+					raw_data(c.chroma),
+					c.w,
+					c.w / 2,
+					&out,
+				)
+			}
 
-		for f in 0 ..< frames {
-			for j in 0 ..< h {
-				for i in 0 ..< w {
-					sx := (i + f * 2) % w
-					sy := (j + f) % h
-					luma[j * w + i] = enc.Sample(
-						(sx * 3 + sy * 7 + ((sx / 16 + sy / 16) % 2) * 80) & 0xff,
+			if c.run == 0 {
+				append(c.reference, ..out[:])
+			} else {
+				testing.expectf(
+					c.t,
+					len(out) == len(c.reference^),
+					"threads %d: %d bytes, want %d",
+					threads,
+					len(out),
+					len(c.reference^),
+				)
+				same := len(out) == len(c.reference^)
+				for b, i in out {
+					if !same || b == c.reference^[i] do continue
+					testing.expectf(
+						c.t,
+						false,
+						"threads %d byte %d: got %d want %d",
+						threads,
+						i,
+						b,
+						c.reference^[i],
 					)
+					same = false
 				}
+				if same do testing.expectf(c.t, true, "threads %d identical", threads)
 			}
-			for j in 0 ..< h / 2 {
-				for i in 0 ..< w / 2 {
-					chroma[j * w / 2 + i] = enc.Sample((i * 5 + j * 3 + f * 9) & 0xff)
-				}
-			}
-			enc.encode_frame(
-				&e,
-				raw_data(luma),
-				raw_data(chroma),
-				raw_data(chroma),
-				w,
-				w / 2,
-				&out,
-			)
-		}
 
-		if run == 0 {
-			append(&reference, ..out[:])
-		} else {
+			pics, ok := decode_annex_b(out[:])
 			testing.expectf(
-				t,
-				len(out) == len(reference),
-				"threads %d: %d bytes, want %d",
+				c.t,
+				ok && len(pics) == c.frames,
+				"threads %d: decode %v %d pics",
 				threads,
-				len(out),
-				len(reference),
+				ok,
+				len(pics),
 			)
-			same := len(out) == len(reference)
-			for b, i in out {
-				if !same || b == reference[i] do continue
-				testing.expectf(
-					t,
-					false,
-					"threads %d byte %d: got %d want %d",
-					threads,
-					i,
-					b,
-					reference[i],
-				)
-				same = false
+			if ok {
+				got: [dynamic]u8
+				defer delete(got)
+				for p in pics do append_picture_display(p, &got)
+				same := len(got) == len(e.rec_display)
+				for b, i in got {
+					if !same || b == e.rec_display[i] do continue
+					testing.expectf(
+						c.t,
+						false,
+						"threads %d rec byte %d: got %d want %d",
+						threads,
+						i,
+						b,
+						e.rec_display[i],
+					)
+					same = false
+				}
+				if same do testing.expect(c.t, true)
 			}
-			if same do testing.expectf(t, true, "threads %d identical", threads)
-		}
-
-		pics, ok := decode_annex_b(out[:])
-		testing.expectf(
-			t,
-			ok && len(pics) == frames,
-			"threads %d: decode %v %d pics",
-			threads,
-			ok,
-			len(pics),
-		)
-		if ok {
-			got: [dynamic]u8
-			defer delete(got)
-			for p in pics do append_picture_display(p, &got)
-			same := len(got) == len(e.rec_display)
-			for b, i in got {
-				if !same || b == e.rec_display[i] do continue
-				testing.expectf(
-					t,
-					false,
-					"threads %d rec byte %d: got %d want %d",
-					threads,
-					i,
-					b,
-					e.rec_display[i],
-				)
-				same = false
+			for p in pics {
+				destroy_picture(p)
+				free(p)
 			}
-			if same do testing.expect(t, true)
-		}
-		for p in pics {
-			destroy_picture(p)
-			free(p)
-		}
-		delete(pics)
+			delete(pics)
 
-		enc.destroy_encoder(&e)
-		if threads > 0 do work.pool_destroy(&pool)
+			enc.destroy_encoder(&e)
+		}, &c)
 	}
 }
 

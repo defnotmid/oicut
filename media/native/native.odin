@@ -1,6 +1,5 @@
 package media_native
 
-import work "deps:oplat/work"
 import media ".."
 import aac "../../audio/aac"
 import audio "../../audio"
@@ -26,11 +25,10 @@ OICUT_PATENTED :: #config(OICUT_PATENTED, false)
 OICUT_NATIVE_H264 :: #config(OICUT_NATIVE_H264, OICUT_PATENTED)
 OICUT_NATIVE_H265 :: #config(OICUT_NATIVE_H265, OICUT_PATENTED)
 
-// The binding is read at probe/open. Each session snapshots its geometry and
-// borrows only the caller's persistent pool until close. Calls remain serial
-// per session, and the same pool must not be used by concurrent codec calls.
+// The binding is read at probe/open. Each session snapshots its geometry.
+// Calls remain serial per session; their parallel phases run on the caller's
+// lanes (common/phases.odin).
 Options :: struct {
-	pool:                           ^work.Pool,
 	h264_slice_count:               int, // zero preserves the native default of four slices
 	h264_cabac:                     bool,
 	h264_transform_8x8:             bool,
@@ -206,7 +204,6 @@ State :: struct {
 	pcm:                [dynamic]f32, // decoded audio, reserved at open
 	audio_sample_index: i64,
 	nal_scratch:        hevcd.Nal_Scratch,
-	pool:               ^work.Pool,
 	// Outputs waiting to be received, oldest first from `taken`. Their samples
 	// and bytes stay in the codecs' own memory until the next send, which
 	// media refuses while any waits.
@@ -247,7 +244,6 @@ open_native :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 	session.take_impl = take_native
 	options: Options
 	if user != nil do options = (^Options)(user)^
-	s.pool = options.pool
 	if config.codec == .AAC do s.audio_sample_index = -i64(config.frame_samples == 0 ? 1024 : config.frame_samples)
 	if config.operation == .Decode {
 		switch config.codec {
@@ -265,11 +261,11 @@ open_native :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 				return .Unavailable
 			}
 		case .ProRes:
-			s.prores_decoder = new(proresd.Decoder); proresd.init_decoder(s.prores_decoder, s.pool)
+			s.prores_decoder = new(proresd.Decoder); proresd.init_decoder(s.prores_decoder)
 		case .VP9:
-			s.vp9_decoder = new(vp9d.Decoder); vp9d.init_decoder(s.vp9_decoder, s.pool)
+			s.vp9_decoder = new(vp9d.Decoder); vp9d.init_decoder(s.vp9_decoder)
 		case .AV1:
-			s.av1_decoder = new(av1d.Decoder); av1d.init_decoder(s.av1_decoder, s.pool)
+			s.av1_decoder = new(av1d.Decoder); av1d.init_decoder(s.av1_decoder)
 		case .FLAC, .MP3, .Opus, .ALAC, .Vorbis, .AAC:
 			s.audio_decoder = new(audio.Decoder)
 			if s.audio_decoder == nil do return .Codec_Error
@@ -345,7 +341,6 @@ open_native :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 				refs = 1,
 				intra_only_i_slices = gop == 1,
 				idr_period = gop > 1 ? gop : 0,
-				pool = options.pool,
 				tiles_cols = options.h265_tile_cols,
 				tiles_rows = options.h265_tile_rows,
 				fps_num = config.frame_rate_num,
@@ -633,7 +628,7 @@ decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> 
 	if len(packet.alpha) > 0 {
 		if s.vp9_alpha == nil {
 			s.vp9_alpha = new(vp9d.Decoder)
-			vp9d.init_decoder(s.vp9_alpha, s.pool)
+			vp9d.init_decoder(s.vp9_alpha)
 		}
 		a, alpha_shown, alpha_err := vp9d.decode_packet(s.vp9_alpha, packet.alpha)
 		if alpha_err != .None do return map_error(session, alpha_err)
@@ -960,7 +955,6 @@ encode_video_native :: proc(session: ^media.Session, frame: media.Video_Frame) -
 				frame.planes[0].stride,
 				frame.planes[1].stride,
 				is_idr,
-				s.pool,
 			)
 			if err != .None do return map_avc_encoder_error(session, err)
 			// One access unit, its slice lanes in order.
@@ -1236,7 +1230,6 @@ open_vp9_encoders :: proc(session: ^media.Session, s: ^State, config: media.Conf
 		keyframe_interval = gop,
 		tile_cols_log2    = 2,
 		ultrafast         = config.ultrafast,
-		pool              = options.pool,
 	}
 	for i in 0 ..< (config.alpha ? 2 : 1) {
 		s.vp9_encoders[i] = new(vp9e.Encoder)
@@ -1372,7 +1365,6 @@ open_av1_encoder :: proc(session: ^media.Session, s: ^State, config: media.Confi
 		keyframe_interval = gop,
 		tile_cols_log2    = 2,
 		ultrafast         = config.ultrafast,
-		pool              = options.pool,
 	}
 	s.av1_encoder = new(av1e.Encoder)
 	if av1e.init_encoder(s.av1_encoder, av1_config) != .None {

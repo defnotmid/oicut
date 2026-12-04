@@ -13,7 +13,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-# The codecs' worker pool and viewer/ come from oplat (github.com/defnotmid/oplat),
+# The codecs' lanes and viewer/ come from oplat (github.com/defnotmid/oplat),
 # imported as deps:oplat/...:
 # from the directory beside oicut, or from $OICUT_DEPS (CI checks it out there).
 deps=${OICUT_DEPS:-..}

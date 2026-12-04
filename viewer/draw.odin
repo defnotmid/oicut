@@ -1,5 +1,6 @@
 package viewer
 
+import "core:time"
 import "core:math"
 import "deps:oplat/gpu"
 import mu "vendor:microui"
@@ -280,5 +281,5 @@ text :: proc(sc: ^Screen, x, y: f32, s: string, scale: f32, c: Color) {
 // Waits until at most one frame is still to be shown (the surface's
 // latency), or `seconds` pass: a hidden window shows none.
 screen_wait :: proc(sc: ^Screen, seconds: f64) {
-	gpu.surface_wait(&sc.device, sc.surface, u64(seconds * 1e9))
+	gpu.surface_wait(&sc.device, sc.surface, time.Duration(seconds * f64(time.Second)))
 }

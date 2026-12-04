@@ -1,6 +1,6 @@
 package webp
 
-import work "deps:oplat/work"
+import common "../../common"
 import "core:slice"
 import "core:testing"
 
@@ -35,11 +35,28 @@ picture :: proc(kind, width, height: int, allocator := context.allocator) -> []u
 	return px
 }
 
+On_Lanes :: struct {
+	px:    []u8,
+	w, h:  int,
+	lossy: bool,
+	data:  []u8,
+	err:   Error,
+}
+
+// Encodes on that many lanes, as a caller inside a lane program would.
+encode_on_lanes :: proc(lanes: int, c: ^On_Lanes) {
+	common.run_on_lanes(lanes, proc(p: rawptr) {
+		c := (^On_Lanes)(p)
+		if c.lossy {
+			c.data, c.err = encode_lossy(c.px, c.w, c.h, 75)
+		} else {
+			c.data, c.err = encode(c.px, c.w, c.h)
+		}
+	}, c)
+}
+
 @(test)
 lossless_encode_round_trips :: proc(t: ^testing.T) {
-	pool: work.Pool
-	work.pool_init(&pool, 3)
-	defer work.pool_destroy(&pool)
 	sizes := [?][2]int{{1, 1}, {1, 9}, {9, 1}, {2, 2}, {15, 17}, {16, 16}, {33, 47}, {130, 70}, {257, 3}}
 	kinds := [?]int{0, 1, 2, 3, 4, 5, 6, 8, 20, 21, 200, 259, 260, 400}
 	for size in sizes do for kind in kinds {
@@ -47,7 +64,9 @@ lossless_encode_round_trips :: proc(t: ^testing.T) {
 		px := picture(kind, width, height)
 		defer delete(px)
 		for threads in 0 ..< 2 {
-			data, err := encode(px, width, height, threads == 1 ? &pool : nil)
+			c := On_Lanes{px = px, w = width, h = height}
+			encode_on_lanes(threads == 1 ? 4 : 1, &c)
+			data, err := c.data, c.err
 			defer delete(data)
 			if !testing.expectf(t, err == .None, "encode %dx%d kind %d: %v", width, height, kind, err) do continue
 			img, e := decode(data)
@@ -106,9 +125,6 @@ visible_rgb_mse :: proc(a, b: []u8) -> f64 {
 
 @(test)
 lossy_encode_round_trips :: proc(t: ^testing.T) {
-	pool: work.Pool
-	work.pool_init(&pool, 3)
-	defer work.pool_destroy(&pool)
 	sizes := [?][2]int{{1, 1}, {1, 9}, {9, 1}, {2, 2}, {15, 17}, {16, 16}, {33, 47}, {130, 70}, {257, 3}}
 	kinds := [?]int{0, 1, 2, 3, 4, 20, 200}
 	for size in sizes do for kind in kinds {
@@ -118,14 +134,16 @@ lossy_encode_round_trips :: proc(t: ^testing.T) {
 		want_alpha := false
 		for i := 3; i < len(px); i += 4 do want_alpha ||= px[i] != 255
 
-		single, err := encode_lossy(px, width, height, 75, nil)
+		single, err := encode_lossy(px, width, height, 75)
 		defer delete(single)
 		if !testing.expectf(t, err == .None, "encode_lossy %dx%d kind %d: %v", width, height, kind, err) do continue
 
-		threaded, err2 := encode_lossy(px, width, height, 75, &pool)
+		c := On_Lanes{px = px, w = width, h = height, lossy = true}
+		encode_on_lanes(4, &c)
+		threaded, err2 := c.data, c.err
 		defer delete(threaded)
-		if !testing.expectf(t, err2 == .None, "encode_lossy pool %dx%d kind %d: %v", width, height, kind, err2) do continue
-		testing.expectf(t, slice.equal(single, threaded), "%dx%d kind %d pool output differs", width, height, kind)
+		if !testing.expectf(t, err2 == .None, "encode_lossy on lanes %dx%d kind %d: %v", width, height, kind, err2) do continue
+		testing.expectf(t, slice.equal(single, threaded), "%dx%d kind %d output on lanes differs", width, height, kind)
 
 		ft, fe := get_features(single)
 		testing.expect(t, fe == .None && !ft.lossless && !ft.animated && ft.width == width && ft.height == height && ft.has_alpha == want_alpha)
@@ -442,7 +460,7 @@ vp8_simd_kernels_match_scalar :: proc(t: ^testing.T) {
 }
 
 @(test)
-stop_with_nil_pool :: proc(t: ^testing.T) {
+stop_on_one_lane :: proc(t: ^testing.T) {
 	Call :: struct {
 		px:        []u8,
 		encoded:   []u8,
@@ -451,36 +469,27 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 		dec_err:   Error,
 		lossless:  bool,
 	}
-	run_stopped :: proc(host: ^work.Pool, c: ^Call, call: proc(data: rawptr)) {
+	run_stopped :: proc(c: ^Call, call: proc(data: rawptr)) {
+		// One lane, and several: a stop must not leave a lane waiting.
 		stop := true
-		job := work.Job {
-			procedure = call,
-			data      = c,
-			stop      = &stop,
-		}
-		work.spawn(host, (^work.Job)(rawptr(&job)), .High)
-		work.join(&job)
+		for lanes in ([?]int{1, 2, 4, 8}) do common.run_on_lanes(lanes, call, c, &stop)
 	}
-
-	host: work.Pool
-	work.pool_init(&host, 0)
-	defer work.pool_destroy(&host)
 
 	// Lossy encode (mb_h == 1 and mb_h > 1) and decode (height < 64 and height >= 64).
 	for size in ([?][2]int{{16, 16}, {80, 80}}) {
 		px := picture(0, size[0], size[1])
 		defer delete(px)
-		enc, err := encode_lossy(px, size[0], size[1], 75, nil)
+		enc, err := encode_lossy(px, size[0], size[1], 75)
 		testing.expect_value(t, err, Error.None)
 		defer delete(enc)
 
 		c := Call{px = px, encoded = enc, w = size[0], h = size[1]}
-		run_stopped(&host, &c, proc(data: rawptr) {
+		run_stopped(&c, proc(data: rawptr) {
 			c := (^Call)(data)
-			out, e := encode_lossy(c.px, c.w, c.h, 75, nil)
+			out, e := encode_lossy(c.px, c.w, c.h, 75)
 			delete(out)
 			c.enc_err = e
-			img, de := decode(c.encoded, nil)
+			img, de := decode(c.encoded)
 			destroy_image(&img)
 			c.dec_err = de
 		})
@@ -493,9 +502,9 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 		px := picture(0, size[0], size[1])
 		defer delete(px)
 		c := Call{px = px, w = size[0], h = size[1], lossless = true}
-		run_stopped(&host, &c, proc(data: rawptr) {
+		run_stopped(&c, proc(data: rawptr) {
 			c := (^Call)(data)
-			out, e := encode(c.px, c.w, c.h, nil)
+			out, e := encode(c.px, c.w, c.h)
 			delete(out)
 			c.enc_err = e
 		})

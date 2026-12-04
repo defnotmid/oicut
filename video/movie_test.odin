@@ -1,9 +1,9 @@
 package video
 
+import common "../common"
 import mp4 "../container/mp4"
 import media "../media"
 import native "../media/native"
-import work "deps:oplat/work"
 import "core:math"
 import "core:slice"
 import "core:testing"
@@ -888,17 +888,13 @@ test_timed_frames_h26x :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_planar_to_rgba_stop_with_nil_pool :: proc(t: ^testing.T) {
+test_planar_to_rgba_stop_on_lanes :: proc(t: ^testing.T) {
 	Call :: struct {
 		p:       Planar,
 		src:     []u8,
 		dst:     []u8,
 		stopped: bool,
 	}
-	host: work.Pool
-	work.pool_init(&host, 0)
-	defer work.pool_destroy(&host)
-
 	for size in ([?][2]int{{16, 16}, {64, 128}}) {
 		w, h := size[0], size[1]
 		y_size := w * h
@@ -919,17 +915,14 @@ test_planar_to_rgba_stop_with_nil_pool :: proc(t: ^testing.T) {
 		}
 		stop := true
 		c := Call{p = p, src = src, dst = dst}
-		job := work.Job {
-			procedure = proc(data: rawptr) {
+		for lanes in ([?]int{1, 2, 4, 8}) {
+			c.stopped = false
+			common.run_on_lanes(lanes, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.stopped = planar_to_rgba(c.p, c.src, c.dst, false, nil)
-			},
-			data = &c,
-			stop = &stop,
+				c.stopped = planar_to_rgba(c.p, c.src, c.dst, false)
+			}, &c, &stop)
+			testing.expect(t, c.stopped)
 		}
-		work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
-		work.join(&job)
-		testing.expect(t, c.stopped)
-		testing.expect(t, !planar_to_rgba(p, src, dst, false, nil))
+		testing.expect(t, !planar_to_rgba(p, src, dst, false))
 	}
 }

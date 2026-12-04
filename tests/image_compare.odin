@@ -30,7 +30,7 @@ main :: proc() {
 		ref := stbi.load_from_memory(raw_data(data), i32(len(data)), &w, &h, &ch, 4)
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
-		img, ierr := image.decode(data, nil, mem.tracking_allocator(&track))
+		img, ierr := image.decode(data, mem.tracking_allocator(&track))
 		peak := track.peak_memory_allocated
 		switch {
 		case ref == nil && ierr != .None:

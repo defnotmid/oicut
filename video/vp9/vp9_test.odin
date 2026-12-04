@@ -1,6 +1,6 @@
 package vp9
 
-import work "deps:oplat/work"
+import common "../../common"
 import "core:slice"
 import "core:testing"
 
@@ -57,11 +57,11 @@ adaptation_without_counts_keeps_probabilities :: proc(t: ^testing.T) {
 	testing.expect(t, p == before)
 }
 
-// The loop filter on a pool gives the frame raster order gives: on worker
-// threads, and on a pool without threads, where one range runs every row.
+// The loop filter on lanes gives the frame raster order gives: on six lanes,
+// and on two, where each lane runs several rows.
 @(test)
 loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
-	check :: proc(t: ^testing.T, $T: typeid, bit_depth, sb_rows, sb_cols: int, threads, serial: ^work.Pool) {
+	check :: proc(t: ^testing.T, $T: typeid, bit_depth, sb_rows, sb_cols: int) {
 		mi_rows, mi_cols := sb_rows * 8, sb_cols * 8
 		cells := make([]Filter_Cell, mi_rows * mi_cols)
 		defer delete(cells)
@@ -78,45 +78,44 @@ loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
 			for &s in p do s = T((128 + next(&seed) % 9) << uint(bit_depth - 8))
 		}
 		defer for p in source do delete(p)
-		pools := [3]^work.Pool{nil, threads, serial}
+		On :: struct {
+			f:                ^Loop_Filter_Frame(T),
+			sb_rows, sb_cols: int,
+		}
+		lanes := [3]int{1, 6, 2}
 		results: [3][3][]T
 		defer for r in results do for p in r do delete(p)
-		for pool, k in pools {
+		for n, k in lanes {
 			for p, i in source do results[k][i] = slice.clone(p)
 			f := Loop_Filter_Frame(T){planes = results[k], strides = strides, cells = cells, mi_rows = mi_rows, mi_cols = mi_cols, ss_x = 1, ss_y = 1, bit_depth = bit_depth, limits = filter_limits(0)}
-			loop_filter_frame(&f, sb_rows, sb_cols, pool)
+			on := On{&f, sb_rows, sb_cols}
+			common.run_on_lanes(n, proc(data: rawptr) {
+				on := (^On)(data)
+				loop_filter_frame(on.f, on.sb_rows, on.sb_cols)
+			}, &on)
 		}
 		for i in 0 ..< 3 {
 			testing.expect(t, !slice.equal(results[0][i], source[i]), "the filter changed nothing")
-			testing.expect(t, slice.equal(results[1][i], results[0][i]), "worker threads differ from raster order")
-			testing.expect(t, slice.equal(results[2][i], results[0][i]), "one range differs from raster order")
+			testing.expect(t, slice.equal(results[1][i], results[0][i]), "six lanes differ from raster order")
+			testing.expect(t, slice.equal(results[2][i], results[0][i]), "two lanes differ from raster order")
 		}
 	}
-	pool, serial: work.Pool
-	work.pool_init(&pool, 5)
-	defer work.pool_destroy(&pool)
-	work.pool_init(&serial, 0)
-	defer work.pool_destroy(&serial)
 	for size in ([?][2]int{{5, 7}, {6, 1}, {2, 2}, {1, 4}, {9, 3}}) {
 		for _ in 0 ..< 20 {
-			check(t, u8, 8, size[0], size[1], &pool, &serial)
-			check(t, u16, 10, size[0], size[1], &pool, &serial)
+			check(t, u8, 8, size[0], size[1])
+			check(t, u16, 10, size[0], size[1])
 		}
 	}
 }
 
 @(test)
-loop_filter_stop_with_nil_pool :: proc(t: ^testing.T) {
+loop_filter_stop_on_lanes :: proc(t: ^testing.T) {
 	Call :: struct {
 		f:       ^Loop_Filter_Frame(u8),
 		rows:    int,
 		cols:    int,
 		stopped: bool,
 	}
-	host: work.Pool
-	work.pool_init(&host, 0)
-	defer work.pool_destroy(&host)
-
 	for size in ([?][2]int{{1, 2}, {3, 3}}) {
 		sb_rows, sb_cols := size[0], size[1]
 		mi_rows, mi_cols := sb_rows * 8, sb_cols * 8
@@ -130,16 +129,13 @@ loop_filter_stop_with_nil_pool :: proc(t: ^testing.T) {
 		f := Loop_Filter_Frame(u8){planes = planes, strides = strides, cells = cells, mi_rows = mi_rows, mi_cols = mi_cols, ss_x = 1, ss_y = 1, bit_depth = 8, limits = filter_limits(0)}
 		stop := true
 		c := Call{f = &f, rows = sb_rows, cols = sb_cols}
-		job := work.Job {
-			procedure = proc(data: rawptr) {
+		for lanes in ([?]int{1, 2, 4, 8}) {
+			c.stopped = false
+			common.run_on_lanes(lanes, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.stopped = loop_filter_frame(c.f, c.rows, c.cols, nil)
-			},
-			data = &c,
-			stop = &stop,
+				c.stopped = loop_filter_frame(c.f, c.rows, c.cols)
+			}, &c, &stop)
+			testing.expect(t, c.stopped)
 		}
-		work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
-		work.join(&job)
-		testing.expect(t, c.stopped)
 	}
 }

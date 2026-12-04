@@ -62,10 +62,16 @@ decodes audio through `audio`), then `video`. `image` stands on the image
 codecs alone. Neither facade imports the other or anything of video's, so an
 audio-only or image-only program links no video codec.
 
-Parallel work runs on the caller's pool, oplat's `work.Pool` (imported as
+Parallel work runs on the caller's lanes (oplat's `work`, imported as
 `deps:oplat/work`, so a build passes `-collection:deps=` the directory holding
-oplat); the codecs never create threads of their own. When the job a codec
-call runs in is stopped, the call returns `Stopped` with its frame dropped.
+oplat): oicut starts no threads and takes no pool. A call that does parallel
+work (a decode, an encode, a conversion) may be made by every lane of the
+caller's lane program: lane 0 runs the call, the other lanes run its parallel
+phases, and only lane 0's results count. On a thread that is no lane the call
+runs alone. A program with no lane program of its own wraps its work in
+`common.run_on_lanes(lanes, body, data)`. Calls with no parallel work (opening,
+probing, closing) come from one lane. When the job a call runs in is stopped,
+the call returns `Stopped` with its frame dropped.
 
 ## Using it
 
@@ -94,8 +100,8 @@ Requirements:
 - For hardware video, a Vulkan driver with Vulkan Video (loaded at runtime;
   without one the native codecs are used) or macOS VideoToolbox. Without
   `-define:OICUT_PATENTED=true`, H.264 and H.265 have only these.
-- Parallelism (`work.Pool`, `work.lanes`) and `viewer` use
-  [oplat](https://github.com/defnotmid/oplat) v0.1.18 (checked out beside oicut):
+- Parallelism (oplat's lanes) and `viewer` use
+  [oplat](https://github.com/defnotmid/oplat) v0.1.23 (checked out beside oicut):
   `odin build viewer -collection:deps=.. -o:speed && ./viewer.bin FILE`.
 
 Unit tests run with `odin test`, for example `odin test video/vp9/encoder`.

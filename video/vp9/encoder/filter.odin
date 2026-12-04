@@ -33,5 +33,5 @@ filter_frame :: proc(e: ^Encoder) -> (stopped: bool) {
 filter_frame_typed :: proc(e: ^Encoder, $T: typeid) -> (stopped: bool) {
 	planes := [3][]T{plane_t(e.planes[0], T), plane_t(e.planes[1], T), plane_t(e.planes[2], T)}
 	f := vp9.Loop_Filter_Frame(T){planes = planes, strides = e.strides, cells = e.filter_cells, mi_cols = e.mi_cols, mi_rows = e.mi_rows, ss_x = e.ss_x, ss_y = e.ss_y, bit_depth = e.bit_depth, limits = vp9.filter_limits(0)}
-	return vp9.loop_filter_frame(&f, e.sb_rows, e.sb_cols, e.config.pool)
+	return vp9.loop_filter_frame(&f, e.sb_rows, e.sb_cols)
 }

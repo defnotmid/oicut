@@ -1,6 +1,5 @@
 package media_native
 
-import work "deps:oplat/work"
 import media ".."
 import avce "../../video/h264/encoder"
 import "core:slice"
@@ -134,16 +133,12 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 			qp         = 26,
 			gop_size   = 3,
 		}
-		pool: work.Pool
-		work.pool_init(&pool, 2)
-		defer work.pool_destroy(&pool)
 		serial_options := Options {
 			h264_slice_count = 4,
 			h265_tile_cols   = 2,
 			h265_tile_rows   = 2,
 		}
 		parallel_options := serial_options
-		parallel_options.pool = &pool
 		serial, parallel: media.Session
 		defer media.close(&serial)
 		defer media.close(&parallel)
@@ -159,19 +154,17 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 		)
 		if serial.state == nil || parallel.state == nil do return
 		// Scalar settings are captured at open; future provider edits cannot
-		// change this session's immutable bitstream/task geometry or pool.
+		// change this session's immutable bitstream/task geometry.
 		parallel_options = {
 			h264_slice_count = 1,
 			h265_tile_cols   = 1,
 			h265_tile_rows   = 1,
 		}
 		state := (^State)(parallel.state)
-		testing.expect(t, state.pool == &pool)
 		if codec == .H264 {
 			testing.expect_value(t, state.avc_encoder.config.slice_count, 4)
 			testing.expect_value(t, state.avc_encoder.config.checkpoint_capacity, 0)
 		} else {
-			testing.expect(t, state.hevc_encoder.config.pool == &pool)
 			testing.expect(
 				t,
 				state.hevc_encoder.config.tiles_cols == 2 &&

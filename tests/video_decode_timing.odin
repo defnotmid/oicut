@@ -1,5 +1,6 @@
 package main
 
+import common "../common"
 import work "deps:oplat/work"
 import benchmark_support "support"
 import media "../media"
@@ -71,7 +72,7 @@ Job_Batch :: struct {
 	next: int,
 }
 
-run_lane :: proc(data: rawptr, _, _: int) {
+run_lane :: proc(data: rawptr) {
 	b := (^Job_Batch)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
@@ -148,9 +149,8 @@ main :: proc() {
 		}
 		if slot != workers do os.exit(2)
 	}
-	pool: work.Pool
-	work.pool_init(&pool, workers - 1); defer work.pool_destroy(&pool)
-	benchmark_support.on_each_thread(&pool, workers, pin_slot, &jobs)
+	if benchmark_support.on_lanes(workers, main) do return
+	benchmark_support.on_each_thread(workers, pin_slot, &jobs)
 	for j in jobs do if j.err != .None do os.exit(2)
 	config := media.Config {
 		codec      = codec,
@@ -171,7 +171,7 @@ main :: proc() {
 		if round < 7 do init_times[round] = time.duration_milliseconds(time.tick_since(t))
 		t = time.tick_now()
 		batch := Job_Batch{jobs = jobs}
-		work.lanes(&pool, workers, run_lane, &batch)
+		common.lanes_run(workers, run_lane, &batch)
 		if round < 7 do times[round] = time.duration_milliseconds(time.tick_since(t))
 		for &j in jobs {
 			if j.err != .None ||

@@ -1,6 +1,6 @@
 // Apple ProRes decoding (SMPTE RDD 36): 4:2:2 Proxy/LT/Standard/HQ and 4:4:4
 // 4444/4444 XQ with 8- or 16-bit alpha, progressive or interlaced. Slices are
-// independent, so a caller's work.Pool decodes them in parallel; each slice
+// independent, so the caller's lanes decode them in parallel; each slice
 // keeps its coefficients on its own stack and writes only its own samples.
 package prores_decoder
 
@@ -29,7 +29,6 @@ Frame :: struct {
 // One decoder per stream. Planes and slice records persist across frames and
 // grow only when a larger frame arrives.
 Decoder :: struct {
-	pool:    ^work.Pool, // optional: slices run on the caller's pool
 	samples: [dynamic]u16, // Y, Cb, Cr and alpha planes, macroblock aligned
 	slices:  [dynamic]Slice,
 }
@@ -69,9 +68,8 @@ Output :: struct {
 	depth:    uint,
 }
 
-init_decoder :: proc(d: ^Decoder, pool: ^work.Pool = nil) {
+init_decoder :: proc(d: ^Decoder) {
 	d^ = {
-		pool = pool,
 	}
 }
 
@@ -82,6 +80,8 @@ destroy_decoder :: proc(d: ^Decoder) {
 }
 
 decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	h := prores.parse_frame_header(data) or_return
 	mb_width, mb_height := prores.picture_mbs(h)
 	fields := h.interlace == .Progressive ? 1 : 2
@@ -152,7 +152,7 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
 			picture.strides[i] = widths[i] * fields
 			picture.planes[i] = planes[i][parity * widths[i]:]
 		}
-		work.lanes(d.pool, len(picture.slices), decode_slices, &picture)
+		common.lanes_run(len(picture.slices), decode_slices, &picture)
 		if work.stopped() do return f, .Stopped
 		for s in picture.slices do if s.err != .None do return f, s.err
 	}
@@ -171,7 +171,7 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
 }
 
 @(private)
-decode_slices :: proc(data: rawptr, _, _: int) {
+decode_slices :: proc(data: rawptr) {
 	p := (^Picture)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&p.next, 1, .Relaxed)

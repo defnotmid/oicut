@@ -1,7 +1,7 @@
 package av1_decoder
 
+import common "../../../common"
 import av1 "../"
-import work "deps:oplat/work"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
@@ -347,19 +347,14 @@ stop_in_multiframe_tu_second_frame :: proc(t: ^testing.T) {
 	}
 
 	hook: Hook
-	for threads in ([?]int{0, 4}) {
-		host: work.Pool
-		work.pool_init(&host, max(threads - 1, 0))
-		defer work.pool_destroy(&host)
-		dec_pool := threads > 0 ? &host : nil
-
+	for threads in ([?]int{1, 4}) {
 		plain := new(Decoder)
 		defer free(plain)
-		init_decoder(plain, dec_pool)
+		init_decoder(plain)
 		defer destroy_decoder(plain)
 		cut := new(Decoder)
 		defer free(cut)
-		init_decoder(cut, dec_pool)
+		init_decoder(cut)
 		defer destroy_decoder(cut)
 
 		pf: [dynamic]av1.Frame
@@ -398,18 +393,12 @@ stop_in_multiframe_tu_second_frame :: proc(t: ^testing.T) {
 
 				stop := false
 				c := Call{d = cut, hook = &hook, tu = tu, start_all = len(cut.all_buffers), stop = &stop}
-				job := work.Job {
-					procedure = proc(ctx: rawptr) {
+				common.run_on_lanes(max(threads, 1), proc(ctx: rawptr) {
 						c := (^Call)(ctx)
 						c.hook^ = {backing = context.allocator, d = c.d, start_all = c.start_all, stop = c.stop}
 						context.allocator = mem.Allocator{procedure = hook_proc, data = c.hook}
 						_, c.shown, c.err = decode_packet(c.d, c.tu)
-					},
-					data = &c,
-					stop = &stop,
-				}
-				work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
-				work.join(&job)
+					}, &c, &stop)
 
 				if len(saved_free) > 0 do append(&cut.free_buffers, ..saved_free[:])
 				delete(saved_free)

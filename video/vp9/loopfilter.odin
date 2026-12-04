@@ -88,7 +88,7 @@ Loop_Filter_Frame :: struct($T: typeid) {
 // Filters one 64x64 superblock: each plane's vertical, then horizontal
 // edges. Raster order is normative because filters overlap; superblock
 // (r, c) needs (r, c - 1) and (r - 1, c + 1) done, the order
-// loop_filter_frame keeps on a pool.
+// loop_filter_frame keeps on several lanes.
 loop_filter_superblock :: proc(f: ^Loop_Filter_Frame($T), sb_row, sb_col: int) {
 	row, col := sb_row * 8, sb_col * 8
 	filter_superblock(f, false, 0, row, col)
@@ -108,15 +108,17 @@ Filter_Wavefront :: struct($T: typeid) {
 	done_col:         []i32, // atomic, per row: the last column filtered, -1 before the first
 }
 
-// Filters every superblock of the frame through `work.lanes`: without a pool
-// (or with a count of 1) it runs on the caller, still checking `work.stopped()`
-// before each row claim; with multiple lanes each lane claims superblock rows in
+// Filters every superblock of the frame in one phase on the caller's lanes:
+// with one lane it runs in raster order, checking `work.stopped()` before each
+// row claim; with several, each lane claims superblock rows in
 // order and filters (r, c) once row r - 1 has finished column min(c + 1, sb_cols - 1),
 // spinning until it has. A claimed row always finishes before claiming stops,
-// and row 0 waits for nothing, so the lanes terminate on any pool, also when
+// and row 0 waits for nothing, so the lanes terminate, also when
 // one lane runs every row. stopped: a stop (oplat:work) skipped rows, and rows
 // may be unfiltered.
-loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool: ^work.Pool) -> (stopped: bool) {
+loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int) -> (stopped: bool) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if sb_rows <= 0 || sb_cols <= 0 do return work.stopped()
 	assert(sb_rows <= MAX_SB_ROWS)
 	done_col: [MAX_SB_ROWS]i32 = ---
@@ -127,7 +129,7 @@ loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool
 		sb_cols  = sb_cols,
 		done_col = done_col[:sb_rows],
 	}
-	run :: proc(data: rawptr, _, _: int) {
+	run :: proc(data: rawptr) {
 		w := (^Filter_Wavefront(T))(data)
 		for !work.stopped() {
 			r := intrinsics.atomic_add_explicit(&w.next_row, 1, .Relaxed)
@@ -142,7 +144,7 @@ loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool
 			}
 		}
 	}
-	work.lanes(pool, min(sb_rows, (sb_cols + 1) / 2), run, &job)
+	common.lanes_run(min(sb_rows, (sb_cols + 1) / 2), run, &job)
 	return work.stopped()
 }
 

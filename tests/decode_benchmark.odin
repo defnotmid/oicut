@@ -4,11 +4,11 @@
 // are timed (opening the session is not), median of seven after a warmup.
 // Frames and PCM are received into warm buffers and counted. An image is a WebP file
 // decoded whole to RGBA, its bytes resident. THREADS=n gives the native
-// provider a pool of n workers (the caller and n - 1 threads).
+// provider n lanes (the caller and n - 1 threads).
 //   [THREADS=n] decode_benchmark FILE video|audio|image
 package decode_benchmark
 
-import work "deps:oplat/work"
+import benchmark_support "support"
 import flac "../audio/flac"
 import media "../media"
 import native "../media/native"
@@ -57,6 +57,8 @@ receive_all :: proc(session: ^media.Session, c: ^Count) {
 }
 
 main :: proc() {
+	threads, _ := strconv.parse_int(os.get_env("THREADS", context.temp_allocator))
+	if benchmark_support.on_lanes(threads, main) do return
 	if len(os.args) != 3 || os.args[2] != "video" && os.args[2] != "audio" && os.args[2] != "image" {
 		fmt.eprintln("usage: decode_benchmark FILE video|audio|image")
 		os.exit(2)
@@ -76,12 +78,7 @@ main :: proc() {
 	} else {
 		config = audio_track(&r, &packets)
 	}
-	pool: work.Pool
 	options: native.Options
-	if threads, _ := strconv.parse_int(os.get_env("THREADS", context.temp_allocator)); threads > 1 {
-		work.pool_init(&pool, threads - 1)
-		options.pool = &pool
-	}
 	providers := [1]media.Provider{native.provider(&options)}
 	count: Count
 	times: [ROUNDS - 1]f64

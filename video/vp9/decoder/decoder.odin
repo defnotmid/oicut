@@ -2,7 +2,7 @@
 // profiles 0-3 (8/10/12-bit, 4:2:0/4:2:2/4:4:0/4:4:4), key, intra-only and
 // inter frames, compound prediction, scaled references, segmentation,
 // show_existing_frame and superframes. Tile columns of a tile row decode
-// in parallel on the caller's work.Pool; each tile owns its contexts,
+// in parallel on the caller's lanes; each tile owns its contexts,
 // counts and scratch, and tile results are combined in tile order.
 package vp9_decoder
 
@@ -36,7 +36,6 @@ Picture :: struct {
 
 // One decoder per stream; an alpha stream uses a second decoder.
 Decoder :: struct {
-	pool:              ^work.Pool,
 	// State carried between frames.
 	contexts:          [4]vp9.Probabilities,
 	probs:             vp9.Probabilities,
@@ -93,9 +92,8 @@ Frame :: struct {
 	refs:        int, // reference slots holding it
 }
 
-init_decoder :: proc(d: ^Decoder, pool: ^work.Pool = nil) {
+init_decoder :: proc(d: ^Decoder) {
 	d^ = {
-		pool = pool,
 	}
 }
 
@@ -123,6 +121,8 @@ destroy_decoder :: proc(d: ^Decoder) {
 // Decodes one container packet: a frame or a superframe. Returns the shown
 // picture, if the packet shows one (hidden alt-ref frames show none).
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (picture: Picture, shown: bool, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if len(data) == 0 do return {}, false, .Invalid_Data
 	frames: [8][]u8
 	count := 0
@@ -188,6 +188,8 @@ plane :: #force_inline proc(f: ^Frame, i: int, $T: typeid) -> []T #no_bounds_che
 
 @(private)
 decode_frame :: proc(d: ^Decoder, data: []u8) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	uncompressed_header(d, data) or_return
 	h := &d.h
 	if h.show_existing_frame {
@@ -330,7 +332,7 @@ filter_frame :: proc(d: ^Decoder, $T: typeid) -> (stopped: bool) {
 		f.planes[i] = plane(d.cur, i, T)
 		f.strides[i] = d.cur.strides[i]
 	}
-	return vp9.loop_filter_frame(&f, h.sb64_rows, h.sb64_cols, d.pool)
+	return vp9.loop_filter_frame(&f, h.sb64_rows, h.sb64_cols)
 }
 
 // ---- Tiles --------------------------------------------------------------------------
@@ -379,7 +381,7 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 			rest = rest[size:]
 		}
 		job := Tile_Job{d, d.tiles[:cols], 0}
-		work.lanes(d.pool, cols, run_tiles, &job)
+		common.lanes_run(cols, run_tiles, &job)
 		stopped := work.stopped()
 		for t in d.tiles[:cols] {
 			if t.err != .None {
@@ -395,7 +397,7 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 }
 
 @(private)
-run_tiles :: proc(data: rawptr, _, _: int) {
+run_tiles :: proc(data: rawptr) {
 	job := (^Tile_Job)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)

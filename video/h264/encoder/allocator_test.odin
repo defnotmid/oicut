@@ -1,6 +1,6 @@
 package h264_encoder
 
-import work "deps:oplat/work"
+import common "../../../common"
 import h264 ".."
 import decoder "../decoder"
 import "core:mem"
@@ -29,14 +29,9 @@ test_encoder_refuses_null_allocation_without_partial_state :: proc(t: ^testing.T
 
 @(test)
 test_cpu_buffer_allocator_survives_foreign_caller_and_workers :: proc(t: ^testing.T) {
-	for workers in ([2]int{0, 2}) {
-		// Worker contexts and source/output ownership deliberately differ from
-		// the allocator captured by both codec states at initialization.
-		pool: work.Pool
-		work.pool_init(&pool, workers)
-		defer work.pool_destroy(&pool)
-		work: ^work.Pool
-		if workers != 0 do work = &pool
+	// On one lane and on several: the lane count changes scheduling, never the output.
+	for workers in ([2]int{0, 2}) do common.run_on_lanes(workers + 1, proc(data: rawptr) {
+		t := (^testing.T)(data)
 		owner, ambient: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&owner, context.allocator)
 		mem.tracking_allocator_init(&ambient, context.allocator)
@@ -76,7 +71,6 @@ test_cpu_buffer_allocator_survives_foreign_caller_and_workers :: proc(t: ^testin
 						source.uv_stride,
 						frame == 0,
 						&stream,
-						work,
 					),
 					Error.None,
 				)
@@ -120,7 +114,7 @@ test_cpu_buffer_allocator_survives_foreign_caller_and_workers :: proc(t: ^testin
 		testing.expect_value(t, len(ambient.allocation_map), 0)
 		testing.expect_value(t, len(owner.bad_free_array), 0)
 		testing.expect_value(t, len(ambient.bad_free_array), 0)
-	}
+	}, t)
 }
 
 @(test)

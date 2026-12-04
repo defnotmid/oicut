@@ -1,5 +1,6 @@
 package media
 
+import common "../common"
 import "core:mem"
 
 // Providers are explicit imports. Applications using only hardware need not
@@ -453,6 +454,8 @@ keeps_session :: proc(err: Error) -> bool {
 }
 
 decode :: proc(session: ^Session, packet: Packet) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if err := begin_call(session, .Decode); err != .None do return err
 	defer session.busy = false
 	context.allocator = session.allocator
@@ -468,6 +471,8 @@ decode :: proc(session: ^Session, packet: Packet) -> Error {
 }
 
 encode_video :: proc(session: ^Session, frame: Video_Frame) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if err := begin_call(session, .Encode); err != .None do return err
 	defer session.busy = false
 	context.allocator = session.allocator
@@ -496,6 +501,8 @@ encode_audio :: proc(session: ^Session, frame: Audio_Frame) -> Error {
 
 // Ends the input. Receives then give every remaining output, then none.
 drain :: proc(session: ^Session) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if session == nil || session.state == nil do return .Closed
 	if session.busy do return .Busy
 	if session.failed do return .Failed

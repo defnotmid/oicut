@@ -1,6 +1,6 @@
 package main
 
-import work "deps:oplat/work"
+import benchmark_support "support"
 import h265 "../video/h265/encoder"
 import "core:fmt"
 import "core:os"
@@ -260,17 +260,9 @@ main :: proc() {
 	}
 
 	enc: h265.Encoder
-	// The thread pool is the caller's: the encoder never owns threads, so
-	// the application keeps control of scheduling and contention.
-	pool: work.Pool
-	pool_on := threads > 0
-	if pool_on {
-		work.pool_init(&pool, threads)
-		config.pool = &pool
-	}
-	// The pool lives for the whole encode (an Odin defer is scoped to its
-	// block, so this one must sit at main scope).
-	defer if pool_on do work.pool_destroy(&pool)
+	// The lanes are the caller's: the encoder never owns threads, so the
+	// application keeps control of scheduling and contention.
+	if benchmark_support.on_lanes(threads + 1, main) do return
 
 	h265.init_encoder(&enc, config)
 	defer h265.destroy_encoder(&enc)

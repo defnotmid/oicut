@@ -71,7 +71,7 @@ video.destroy(&w)
   The hardware encoders do not use it yet.
 - **Encoder selection:** `preference` chooses Automatic, Native or
   Require_Hardware. `video_backend` reports what was selected. The optional
-  `native_options` (worker pool, slices/tiles) and `gpu_context` pass through
+  `native_options` (slices/tiles) and `gpu_context` pass through
   to the providers.
 - **Audio:**
   - Interleaved `f32` PCM at a standard AAC rate (7350..96000); any other
@@ -186,8 +186,8 @@ video.close_reader(&r)
   default, or premultiplied with `Reader_Config.premultiplied_alpha`. It is
   scaled to 8 bits exactly at 0 and full scale, in the same Q16 pass as the
   colour conversion. VP9 sRGB (G, B, R planes) converts directly into the
-  caller's buffer. With a pool in `native_options`, decoding and
-  conversion (in bands of 64 rows) both run on it.
+  caller's buffer. Decoding and conversion (in bands of 64 rows)
+  both run on the caller's lanes.
 - **Planar output:** `read_planar`, `read_planar_at` and `read_planar_at_pts`
   receive the decoded frame straight from the codec session into the
   caller's memory with no intermediate copy and describe it by byte
@@ -223,7 +223,7 @@ video.close_reader(&r)
     Mastering metadata is not read; 1000 nits is assumed.
   - Cost: about 11 ms per 1080p frame and 42 ms per 4K frame on one thread
     (the SDR integer path takes 0.8 and 3.2 ms), split into 64-row bands on
-    the pool.
+    the caller's lanes.
   - Chroma is replicated (nearest neighbour). FFmpeg's 10-bit path
     interpolates chroma, so saturated sharp edges differ slightly.
 - **Presented frames** run from the frame on screen at time zero to the

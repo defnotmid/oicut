@@ -22,7 +22,7 @@ the syntax (`video/av1`) that Vulkan Video decodes from
   [`tools/tables`](../../tools/tables/README.md) (`av1`).
 - `video/av1/decoder`: profiles 0, 1 and 2 (Main, High, Professional), 8, 10
   and 12 bits, monochrome, 4:2:0, 4:2:2 and 4:4:4; tiles decode in parallel
-  on a `work.Pool` (oplat). Output is identical to dav1d's on every fixture of
+  on the caller's lanes (oplat). Output is identical to dav1d's on every fixture of
   `tests/av1_fixtures.sh` (libaom, SVT-AV1 and rav1e streams with tiles, tile
   groups, superres, scaled references, segmentation, error resilience and
   film grain) and on `tests/compare.sh`'s 720p 10-bit clip.

@@ -1,6 +1,5 @@
 package main
 
-import work "deps:oplat/work"
 import h265 "../video/h265/encoder"
 import "core:fmt"
 import "core:os"
@@ -162,16 +161,10 @@ main :: proc() {
 	out := make([dynamic]u8, 0, 4 * 1024 * 1024)
 	defer delete(out)
 
-	// Borrow one persistent caller-owned pool across all the fresh encoders.
-	// Pool construction and shutdown are outside both reported timers.
-	pool: work.Pool
-	pool_on := workers > 1
-	if pool_on {
-		work.pool_init(&pool, workers - 1)
-		config.pool = &pool
-	}
-	defer if pool_on do work.pool_destroy(&pool)
-	if err := benchmark_support.pin_video_cpus(config.pool, workers); err != .None {
+	// The lanes serve all the fresh encoders. Starting and ending them is
+	// outside both reported timers.
+	if benchmark_support.on_lanes(workers, main) do return
+	if err := benchmark_support.pin_video_cpus(workers); err != .None {
 		fmt.eprintln(benchmark_support.pin_error_description(err)); os.exit(2)
 	}
 
@@ -199,7 +192,7 @@ main :: proc() {
 			actual_tile_rows = enc.config.tiles_rows
 			search_worker_capacity = min(actual_tile_cols * actual_tile_rows, workers)
 		}
-		// WPP changes CABAC row substreams; only tile search uses this pool.
+		// WPP changes CABAC row substreams; only tile search uses the lanes.
 		actual_wpp = enc.config.wpp
 		t = time.tick_now()
 		for f in 0 ..< frames {
@@ -231,7 +224,7 @@ main :: proc() {
 	slice.sort(init_times[:rounds])
 	m := rounds / 2
 	fmt.printfln(
-		"oicu h265 encode: frames=%d bytes=%d init_ms=%.3f codec_ms=%.3f fps=%.1f min_ms=%.3f max_ms=%.3f requested_workers=%d pool_threads=%d search_worker_capacity=%d tiles=%dx%d wpp=%v",
+		"oicu h265 encode: frames=%d bytes=%d init_ms=%.3f codec_ms=%.3f fps=%.1f min_ms=%.3f max_ms=%.3f requested_workers=%d lane_threads=%d search_worker_capacity=%d tiles=%dx%d wpp=%v",
 		frames,
 		len(out),
 		init_times[m],
@@ -240,7 +233,7 @@ main :: proc() {
 		times[0],
 		times[rounds - 1],
 		workers,
-		workers - 1, // the pool's High threads
+		workers - 1, // the lanes beside the caller
 		search_worker_capacity,
 		actual_tile_cols,
 		actual_tile_rows,

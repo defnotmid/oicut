@@ -23,7 +23,7 @@ import "core:time"
 // Require exactly workers distinct decimal IDs from the initial allowed mask;
 // placement validation and the pin/verification map are outside both timers.
 // Each of seven rounds initializes fresh codec state on the caller. A
-// work.Pool map runs one stream per range, the caller taking one, and each
+// phase runs one stream per lane, the caller taking one, and each
 // AAC stream stays serial.
 // Input loading, s16->f32 conversion, partial-frame padding, heap state/output
 // allocation, initialization, comparison and file writes are outside codec_ms.
@@ -203,7 +203,7 @@ Job_Batch :: struct {
 	next: int,
 }
 
-run_job_lane :: proc(data: rawptr, _, _: int) {
+run_job_lane :: proc(data: rawptr) {
 	b := (^Job_Batch)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
@@ -212,13 +212,9 @@ run_job_lane :: proc(data: rawptr, _, _: int) {
 	}
 }
 
-run_jobs :: proc(pool: ^work.Pool, jobs: []Job) {
-	if pool == nil {
-		for &job in jobs do run_job(&job)
-		return
-	}
+run_jobs :: proc(jobs: []Job) {
 	batch := Job_Batch{jobs = jobs}
-	work.lanes(pool, len(jobs), run_job_lane, &batch)
+	common.lanes_run(len(jobs), run_job_lane, &batch)
 }
 
 main :: proc() {
@@ -310,7 +306,7 @@ main :: proc() {
 	}
 
 	// Large states and each stream's complete output live on the heap. Their
-	// addresses remain stable until the shared persistent pool has joined.
+	// addresses remain stable until the lanes have finished.
 	jobs := make([]Job, workers)
 	defer {
 		for &job in jobs {
@@ -325,13 +321,10 @@ main :: proc() {
 		job.output = make([dynamic]u8, 0, output_capacity)
 		if mode == .Encode {job.enc = new(encoder.Encoder)} else {job.dec = new(decoder.Decoder)}
 	}
-	pool: work.Pool
-	if workers > 1 do work.pool_init(&pool, workers - 1)
-	defer if workers > 1 do work.pool_destroy(&pool)
+	if benchmark_support.on_lanes(workers, main) do return
 	if placement.pinned {
-		// Each slot pins a thread of its own: the caller and every pool thread.
-		// All workers exist before slot zero narrows the caller mask.
-		if workers > 1 {benchmark_support.on_each_thread(&pool, workers, pin_slot, &placement)} else {pin_slot(&placement, 0)}
+		// Each slot pins a lane's thread: the caller and every other lane.
+		benchmark_support.on_each_thread(workers, pin_slot, &placement)
 		for index in 0 ..< workers do if !placement.verified[index] {
 			fmt.eprintfln("cannot pin/verify slot %d on CPU %d: %v", index, placement.selected[index], placement.errors[index]); os.exit(2)
 		}
@@ -355,7 +348,7 @@ main :: proc() {
 			fmt.eprintfln("AAC initialization failed, stream %d: %v", index, job.err); os.exit(1)
 		}
 		t = time.tick_now()
-		run_jobs(workers > 1 ? &pool : nil, jobs)
+		run_jobs(jobs)
 		times[round] = time.duration_milliseconds(time.tick_since(t))
 		for &job, index in jobs {
 			if job.err != .None {
@@ -401,7 +394,7 @@ main :: proc() {
 		config.channels,
 		config.bit_rate,
 		workers,
-		workers - 1, // the pool's High threads
+		workers - 1, // the lanes beside the caller
 		expected_frames,
 		input_samples,
 		len(data),

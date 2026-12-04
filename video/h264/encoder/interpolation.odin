@@ -151,7 +151,7 @@ prepare_reference_interpolation_slices :: proc(slices: []Slice_Task) {
 }
 
 @(private)
-prepare_reference_interpolation_lane :: proc(data: rawptr, _, _: int) {
+prepare_reference_interpolation_lane :: proc(data: rawptr) {
 	b := (^Slice_Batch)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)

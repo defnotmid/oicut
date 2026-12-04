@@ -1,5 +1,6 @@
 package main
 
+import benchmark_support "support"
 import work "deps:oplat/work"
 import avc_enc "../video/h264/encoder"
 import "core:fmt"
@@ -96,9 +97,7 @@ main :: proc() {
 	   frames >
 		   len(data) /
 			   frame_size {fmt.eprintln("input does not contain the requested complete frames"); os.exit(1)}
-	pool: work.Pool
-	if use_threads do work.pool_init(&pool, workers - 1)
-	defer if use_threads do work.pool_destroy(&pool)
+	if benchmark_support.on_lanes(use_threads ? workers : 1, main) do return
 	encoder: avc_enc.Encoder_State
 	avc_enc.init_encoder(&encoder, config)
 	defer avc_enc.destroy_encoder(&encoder)
@@ -116,7 +115,6 @@ main :: proc() {
 			width / 2,
 			f % config.gop_size == 0,
 			&out,
-			use_threads ? &pool : nil,
 		); err != .None {fmt.eprintln(err); os.exit(1)}
 		if verbose do fmt.printfln("frame %d: %d bytes, next qp %v", f, len(out) - before, encoder.rate.qp)
 	}

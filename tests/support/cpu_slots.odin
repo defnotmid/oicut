@@ -1,7 +1,7 @@
 package benchmark_support
 
 import work "deps:oplat/work"
-import "base:intrinsics"
+import common "../../common"
 
 // Benchmark placement is optional and never changes codec scheduling policy.
 // Unset VIDEO_CPUS leaves every thread's inherited affinity unchanged.
@@ -43,44 +43,32 @@ pin_error_description :: proc(err: Pin_Error) -> string {
 // The most slots a placement names.
 MAX_WORKERS :: 64
 
-// Runs task(data, slot) once for each slot 0 ..< slots, each on a thread of
-// its own: the caller and the slots - 1 threads of a pool made with
-// work.pool_init(pool, slots - 1). Each worker holds its thread at a barrier
-// until every slot has run so no thread takes a second one.
-on_each_thread :: proc(pool: ^work.Pool, slots: int, task: proc(data: rawptr, slot: int), data: rawptr) {
+// Runs task(data, slot) once for each slot 0 ..< slots, each on a lane of its
+// own: slot is the lane. The caller is inside on_lanes with that many lanes.
+on_each_thread :: proc(slots: int, task: proc(data: rawptr, slot: int), data: rawptr) {
 	assert(slots >= 1 && slots <= MAX_WORKERS)
-	if pool == nil || slots == 1 {
-		task(data, 0)
-		return
+	Each :: struct {
+		task: proc(data: rawptr, slot: int),
+		data: rawptr,
 	}
-	assert(work.lane_count(pool) == slots)
-	Barrier :: struct {
-		task:           proc(data: rawptr, slot: int),
-		data:           rawptr,
-		slots, arrived: int,
-	}
-	Slot_Arg :: struct {
-		barrier: ^Barrier,
-		slot:    int,
-	}
-	b := Barrier{task, data, slots, 0}
-	jobs: [MAX_WORKERS]work.Job
-	args: [MAX_WORKERS]Slot_Arg
-	run_slot :: proc(p: rawptr) {
-		a := (^Slot_Arg)(p)
-		b := a.barrier
-		b.task(b.data, a.slot)
-		intrinsics.atomic_add(&b.arrived, 1)
-		for intrinsics.atomic_load(&b.arrived) < b.slots do intrinsics.cpu_relax()
-	}
-	for slot in 1 ..< slots {
-		args[slot] = {barrier = &b, slot = slot}
-		jobs[slot] = {procedure = run_slot, data = &args[slot]}
-		// Jobs live on this stack until work.join finishes below.
-		work.spawn(pool, (^work.Job)(rawptr(&jobs[slot])), .High)
-	}
-	task(data, 0)
-	intrinsics.atomic_add(&b.arrived, 1)
-	for intrinsics.atomic_load(&b.arrived) < b.slots do intrinsics.cpu_relax()
-	for slot in 1 ..< slots do work.join(&jobs[slot])
+	e := Each{task, data}
+	common.lanes_run(slots, proc(p: rawptr) {
+		e := (^Each)(p)
+		lane, _ := work.lane_here()
+		e.task(e.data, lane)
+	}, &e)
+}
+
+// For a test program: `if on_lanes(threads, main) do return`, once main knows
+// its thread count and before it does anything it must not do twice. It runs
+// main again with that many lanes for oicut's parallel phases and returns
+// true when that run is over; inside that run it returns false.
+on_lanes :: proc(threads: int, program: proc()) -> (done: bool) {
+	@(static) inside: bool
+	if inside || threads <= 1 do return false
+	inside = true
+	common.run_on_lanes(threads, proc(p: rawptr) {
+		(cast(proc())p)()
+	}, rawptr(program))
+	return true
 }

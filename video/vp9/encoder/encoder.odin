@@ -1,6 +1,7 @@
 package vp9_encoder
 
 import work "deps:oplat/work"
+import common "../../../common"
 import vp9 ".."
 import "base:intrinsics"
 import "core:mem"
@@ -27,7 +28,6 @@ Encoder_Config :: struct {
 	search_range: int, // integer pixels; zero selects 16
 	tile_cols_log2: int, // clipped to the VP9 limits for the width
 	ultrafast: bool, // prefer encode speed over size
-	pool: ^work.Pool,
 }
 
 @(private)
@@ -203,12 +203,16 @@ init_encoder :: proc(e: ^Encoder, config: Encoder_Config) -> Error {
 // Packet and reconstructed planes are borrowed until the next call/destroy.
 // Input is planar 8-bit, with ceil(width >> ss_x), ceil(height >> ss_y) chroma.
 encode_frame :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int) -> (packet: []u8, keyframe: bool, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if e != nil && e.initialized && e.bit_depth != 8 do return nil, false, .Invalid_Argument
 	return encode_frame_internal(e, planes, strides, false)
 }
 
 // Input is planar 10-bit or 12-bit in u16 samples; strides count samples.
 encode_frame16 :: proc(e: ^Encoder, planes: [3][]u16, strides: [3]int) -> (packet: []u8, keyframe: bool, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if e == nil || !e.initialized do return nil, false, .Closed
 	if e.bit_depth <= 8 do return nil, false, .Invalid_Argument
 	bytes := [3][]u8{slice.to_bytes(planes[0]), slice.to_bytes(planes[1]), slice.to_bytes(planes[2])}
@@ -349,7 +353,7 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	// A stop, as a failed append below, leaves the references and frame
 	// counter untouched.
 	batch := Tile_Batch{tiles = e.tiles}
-	work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
+	common.lanes_run(len(e.tiles), encode_tiles, &batch)
 	if work.stopped() || filter_frame(e) do return nil, false, .Stopped
 	extend_borders(e)
 	e.counts = {}
@@ -363,7 +367,7 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	build_compressed_header(e)
 	build_sym_probs(e)
 	batch = Tile_Batch{tiles = e.tiles}
-	work.lanes(e.config.pool, len(e.tiles), flush_tiles, &batch)
+	common.lanes_run(len(e.tiles), flush_tiles, &batch)
 	if work.stopped() {e.probs = saved; return nil, false, .Stopped}
 	// A failed append leaves the reference and frame counter untouched.
 	failed := e.header.failed
@@ -494,7 +498,7 @@ Tile_Batch :: struct {
 }
 
 @(private)
-encode_tiles :: proc(data: rawptr, _, _: int) {
+encode_tiles :: proc(data: rawptr) {
 	b := (^Tile_Batch)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
@@ -506,7 +510,7 @@ encode_tiles :: proc(data: rawptr, _, _: int) {
 }
 
 @(private)
-flush_tiles :: proc(data: rawptr, _, _: int) {
+flush_tiles :: proc(data: rawptr) {
 	b := (^Tile_Batch)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)

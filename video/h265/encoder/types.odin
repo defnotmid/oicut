@@ -1,6 +1,5 @@
 package h265_encoder
 
-import work "deps:oplat/work"
 
 import "core:math"
 
@@ -182,11 +181,6 @@ Config :: struct {
 	// 4:2:0.
 	tiles_cols:          int,
 	tiles_rows:          int,
-	// Parallel tile search pool, passed in by the caller (nil keeps the
-	// search serial): the codecs never create or own threads, so scheduling
-	// and contention stay the caller's business. The tile decisions are
-	// independent, so the output is identical for every pool.
-	pool:                ^work.Pool,
 	// Quantization scaling lists: signalled in the SPS and applied on both
 	// sides (7.4.5). Off leaves the flat list and the historical bitstream.
 	scaling:             Scaling_Mode,

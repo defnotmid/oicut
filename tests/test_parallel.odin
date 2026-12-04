@@ -1,5 +1,6 @@
 package main
 
+import benchmark_support "support"
 import work "deps:oplat/work"
 import h264 "../video/h264"
 import avc_dec "../video/h264/decoder"
@@ -86,7 +87,7 @@ find_nal_units :: proc(data: []u8) -> []h264.Nal_Location {
 main :: proc() {
 	fmt.println("==================================================")
 	fmt.println(" Native Odin H.264 Data-Parallelism Test")
-	fmt.println(" (Caller-Donated Pool & Preallocated Data Slices)")
+	fmt.println(" (Caller's Lanes & Preallocated Data Slices)")
 	fmt.println("==================================================")
 
 	WIDTH :: 176
@@ -96,16 +97,11 @@ main :: proc() {
 	MB_H :: HEIGHT / 16
 	TOTAL_MBS :: MB_W * MB_H
 
-	// 1. Caller initializes one work.Pool. Each map joins its slice items
-	// before the next phase reuses their preallocated state.
+	// 1. The caller starts the lanes. Each phase joins its slice items
+	// before the next reuses their preallocated state.
 	worker_count := work.default_threads()
-	fmt.printfln(
-		"Initializing work.Pool with %d background workers plus caller...",
-		worker_count,
-	)
-	caller_pool: work.Pool
-	work.pool_init(&caller_pool, worker_count)
-	defer work.pool_destroy(&caller_pool)
+	if benchmark_support.on_lanes(worker_count + 1, main) do return
+	fmt.printfln("Running on %d lanes beside the caller...", worker_count)
 
 	// 2. Preallocate all image memory and encoder state
 	config := avc_enc.Encoder_Config {
@@ -151,7 +147,6 @@ main :: proc() {
 			scratch_yuv.uv_stride,
 			true,
 			&stream,
-			&caller_pool,
 		) ==
 		.None,
 	)

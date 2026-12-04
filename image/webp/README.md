@@ -44,10 +44,10 @@ for f in frames do webp.write_lossy_frame(&w, f.pixels, f.duration, 75) or_retur
 file := webp.finish_animation(&w) or_return
 ```
 
-`decode`, `init_animation`, `encode`, `encode_lossy` and
-`init_animation_writer` take an optional `^work.Pool` (oplat). Lossy RGBA
+`decode`, `next_frame`, `encode`, `encode_lossy` and the animation writer's
+`write_frame` use the caller's lanes (oplat; see the top README). Lossy RGBA
 conversion (both ways), segment susceptibility analysis, and the lossless
-encoder's choice of predictors run on it, row by row, deterministically.
+encoder's choice of predictors run on them, row by row, deterministically.
 
 ## Scope
 

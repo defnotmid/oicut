@@ -1,5 +1,6 @@
 package video
 
+import common "../common"
 import audio "../audio"
 import mp4 "../container/mp4"
 import webm "../container/webm"
@@ -20,7 +21,7 @@ import prores "./prores"
 
 Reader_Config :: struct {
 	preference:          media.Preference, // Automatic decodes with Vulkan Video when admitted
-	native_options:      ^native.Options, // its pool also runs ProRes slices and VP9 tiles
+	native_options:      ^native.Options, // slice and tile geometry
 	gpu_context:         ^vulkan.Context,
 	premultiplied_alpha: bool, // read_rgba output premultiplied by alpha instead of straight
 }
@@ -745,7 +746,7 @@ convert_band :: proc(job: ^Convert_Job, band: int) {
 }
 
 @(private)
-convert_bands :: proc(data: rawptr, _, _: int) {
+convert_bands :: proc(data: rawptr) {
 	job := (^Convert_Job)(data)
 	for !work.stopped() {
 		band := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
@@ -944,8 +945,8 @@ take_rgba :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, dst: [
 	}
 	set_alpha(&job, {fv.alpha.data, fv.alpha.stride, r.config.premultiplied_alpha}, fv.alpha_premultiplied)
 	prepare_conversion(&r.conversion, &job, color)
-	// Bands of rows convert independently on the caller's pool.
-	if run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil) {
+	// Bands of rows convert independently on the caller's lanes.
+	if run_bands(&job) {
 		r.err = .Stopped
 		return {}, .Stopped
 	}
@@ -1000,6 +1001,8 @@ take_planar_into :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color,
 // read_rgba_at / read_planar_at. A `dst` shorter than frame.size returns
 // Output_Too_Small with the frame's layout and takes nothing.
 read_rgba_span :: proc(r: ^Reader, dst: []u8) -> (frame: Frame, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	f, color := prepare_next(r) or_return
 	return take_rgba(r, f, color, dst)
 }
@@ -1008,6 +1011,8 @@ read_rgba_span :: proc(r: ^Reader, dst: []u8) -> (frame: Frame, err: Error) {
 // capacity, grown only when that is short (never shrinking), and resized
 // to the frame; left as it was on an error.
 read_rgba_into :: proc(r: ^Reader, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if into == nil do return {}, .Invalid_Input
 	f, color := prepare_next(r) or_return
 	return take_rgba_into(r, f, color, into)
@@ -1025,6 +1030,8 @@ read_rgba :: proc {
 // the frame itself). A `dst` shorter than frame.size returns
 // Output_Too_Small with the frame's layout and takes nothing.
 read_rgba_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Frame, Error) {
+	if common.lanes_enter() do return {}, .None
+	defer common.lanes_leave()
 	if r == nil do return {}, .Closed
 	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
 	return read_rgba_at_pts_span(r, seconds_to_pts(r, seconds), dst)
@@ -1032,6 +1039,8 @@ read_rgba_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Frame, Error)
 
 // As read_rgba_at_span, into a buffer the caller owns.
 read_rgba_at_into :: proc(r: ^Reader, seconds: f64, into: ^[dynamic]u8) -> (Frame, Error) {
+	if common.lanes_enter() do return {}, .None
+	defer common.lanes_leave()
 	if into == nil do return {}, .Invalid_Input
 	if r == nil do return {}, .Closed
 	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
@@ -1044,11 +1053,15 @@ read_rgba_at :: proc {
 }
 
 read_rgba_at_pts_span :: proc(r: ^Reader, pts: i64, dst: []u8) -> (frame: Frame, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	f, color := prepare_seek(r, pts) or_return
 	return take_rgba(r, f, color, dst)
 }
 
 read_rgba_at_pts_into :: proc(r: ^Reader, pts: i64, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if into == nil do return {}, .Invalid_Input
 	f, color := prepare_seek(r, pts) or_return
 	return take_rgba_into(r, f, color, into)
@@ -1064,6 +1077,8 @@ read_rgba_at_pts :: proc {
 // shorter than frame.size returns Output_Too_Small with the frame's layout
 // and takes nothing.
 read_planar_span :: proc(r: ^Reader, dst: []u8) -> (frame: Planar, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	f, color := prepare_next(r) or_return
 	return take_planar(r, f, color, dst)
 }
@@ -1072,6 +1087,8 @@ read_planar_span :: proc(r: ^Reader, dst: []u8) -> (frame: Planar, err: Error) {
 // capacity, grown only when that is short (never shrinking), and resized
 // to the frame; left as it was on an error.
 read_planar_into :: proc(r: ^Reader, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if into == nil do return {}, .Invalid_Input
 	f, color := prepare_next(r) or_return
 	return take_planar_into(r, f, color, into)
@@ -1086,6 +1103,8 @@ read_planar :: proc {
 // A `dst` shorter than frame.size returns Output_Too_Small with the
 // frame's layout and takes nothing.
 read_planar_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Planar, Error) {
+	if common.lanes_enter() do return {}, .None
+	defer common.lanes_leave()
 	if r == nil do return {}, .Closed
 	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
 	return read_planar_at_pts_span(r, seconds_to_pts(r, seconds), dst)
@@ -1093,6 +1112,8 @@ read_planar_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Planar, Err
 
 // As read_planar_at_span, into a buffer the caller owns.
 read_planar_at_into :: proc(r: ^Reader, seconds: f64, into: ^[dynamic]u8) -> (Planar, Error) {
+	if common.lanes_enter() do return {}, .None
+	defer common.lanes_leave()
 	if into == nil do return {}, .Invalid_Input
 	if r == nil do return {}, .Closed
 	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
@@ -1105,11 +1126,15 @@ read_planar_at :: proc {
 }
 
 read_planar_at_pts_span :: proc(r: ^Reader, pts: i64, dst: []u8) -> (frame: Planar, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	f, color := prepare_seek(r, pts) or_return
 	return take_planar(r, f, color, dst)
 }
 
 read_planar_at_pts_into :: proc(r: ^Reader, pts: i64, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if into == nil do return {}, .Invalid_Input
 	f, color := prepare_seek(r, pts) or_return
 	return take_planar_into(r, f, color, into)

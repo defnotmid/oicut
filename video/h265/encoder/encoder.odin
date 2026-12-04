@@ -846,11 +846,11 @@ build_tiles :: proc(enc: ^Encoder) {
 // ---------------------------------------------------------------------------
 // Parallel tile search. A tile's decisions read only their own tile (6.4.1
 // never reaches across tiles and the reference gathering clips at tile
-// edges), so the caller's work.Pool runs the tiles concurrently over the
+// edges), so the caller's lanes run the tiles concurrently over the
 // shared disjoint reconstruction and CU grid. Each tile's scratch is
 // preallocated at init and each item writes only its own tile. The trial
 // stream mirrors the contexts of the tile's real substream (9.3.2.2), which
-// keeps every decision independent of the pool.
+// keeps every decision independent of the lane count.
 // ---------------------------------------------------------------------------
 
 // Tile_Task is one tile's search request: its inputs and its preallocated
@@ -900,7 +900,7 @@ search_tile :: proc(task: ^Tile_Task, i: int) {
 }
 
 @(private)
-tile_search_lane :: proc(data: rawptr, _, _: int) {
+tile_search_lane :: proc(data: rawptr) {
 	b := (^Tile_Search_Batch)(data)
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
@@ -913,7 +913,7 @@ tile_search_lane :: proc(data: rawptr, _, _: int) {
 search_tiles :: proc(enc: ^Encoder) -> (stopped: bool) {
 	tasks := enc.tile_tasks
 	batch := Tile_Search_Batch{tasks = tasks}
-	work.lanes(enc.config.pool, len(tasks), tile_search_lane, &batch)
+	common.lanes_run(len(tasks), tile_search_lane, &batch)
 	return work.stopped()
 }
 
@@ -1566,6 +1566,8 @@ encode_frame :: proc(
 	y_stride, c_stride: int,
 	out: ^[dynamic]u8,
 ) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if enc.stopped do return .Stopped
 	start := len(out^)
 	code_frame(enc, y, u, v, y_stride, c_stride, out)
@@ -1614,6 +1616,8 @@ code_frame :: proc(
 // there is never a buffered picture left to flush. The hierarchical GOP does
 // buffer, so it emits its partial final group here.
 flush_encoder :: proc(enc: ^Encoder, out: ^[dynamic]u8) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if enc.stopped do return .Stopped
 	start := len(out^)
 	if enc.config.hierarchical do flush_hier(enc, out)

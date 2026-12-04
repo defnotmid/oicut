@@ -148,16 +148,10 @@ including encoder initialization, cancellation and checkpoint release.
 `error_description` and `error_detail` are diagnostics; branch on the error enum
 or the decoder's `is_unsupported` predicate.
 
-Native video scheduling is an explicit provider binding:
+Native slice and tile geometry is an explicit provider binding:
 
 ```odin
-import work "deps:oplat/work"
-
-pool: work.Pool
-work.pool_init(&pool, work.default_threads())
-defer work.pool_destroy(&pool) // after every bound session closes
 options := native.Options{
-    pool=&pool,
     h264_slice_count=4,
     h264_cabac=true, h264_transform_8x8=true,
     h265_tile_cols=2, h265_tile_rows=2,
@@ -166,15 +160,14 @@ providers := []media.Provider{native.provider(&options), vulkan.provider()}
 ```
 
 Keep the provider binding alive while probing/opening. Each native session
-snapshots the scalar geometry and borrows the pool through close. A zero slice
+snapshots the scalar geometry. A zero slice
 count preserves H.264's four-slice default; `h264_cabac` and `h264_transform_8x8`
 enable Main/High profile CABAC and 8x8 transforms; zero tile dimensions preserve
 untiled HEVC. Probe validates geometry for the corresponding encode operation.
 H.264 slice coding/interpolation and HEVC tile search run synchronous disjoint
-ranges over retained codec state. Pool size does not change slice/tile geometry.
-Use one submitting owner per pool; do not run concurrent or nested codec calls
-through the same pool. Native decoders and AAC do not use this binding for
-within-stream parallelism.
+ranges over retained codec state, on the lanes the caller makes `decode`,
+`encode_video` and `drain` from (see the top README). The lane count does not
+change slice/tile geometry or the output.
 
 Video input is planar Y/U/V, with byte strides and explicit `storage_bits`.
 A native decoder keeps a picture it shows in its own buffers until the
@@ -239,8 +232,8 @@ bits and 16-bit storage otherwise. Both decode synchronously: a packet's
 picture is ready when its `decode` returns, and a VP9 packet holding only
 hidden frames makes none ready. `Decoded_Video.color` reports the
 bitstream's colour description; matrix 0 (identity) marks VP9 sRGB stored as G, B, R planes.
-The native options' pool runs ProRes slices, VP9 tile columns and loop
-filter waves. Neither codec has an encoder.
+ProRes slices, VP9 tile columns and loop filter waves run on the caller's
+lanes. Neither codec has an encoder.
 
 `decode` takes H.264 and H.265 access units as above, and AAC ADTS, raw AAC
 or LOAS packets. Packet fragments, container demuxing and muxing are outside

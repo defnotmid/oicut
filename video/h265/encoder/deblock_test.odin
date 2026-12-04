@@ -1,6 +1,6 @@
 package h265_encoder
 
-import work "deps:oplat/work"
+import common "../../../common"
 import "core:testing"
 
 // Preserve the original CTU raster/band schedule independently of the new
@@ -48,7 +48,7 @@ deblock_test_raster_oracle :: proc(enc: ^Encoder, frame: ^Frame) {
 	}
 }
 
-// deblock_frame_on's two maps under adversarial schedules a pool may use:
+// deblock_frame_on's two maps under adversarial schedules the lanes may use:
 // schedule 1 runs every single-row range in reverse, schedule 2 unequal
 // contiguous ranges from right to left.
 @(private)
@@ -237,7 +237,6 @@ test_deblock_orientation_row_schedule_and_guards :: proc(t: ^testing.T) {
 			for mode in 0 ..< 3 {
 				storage.actual = storage.initial
 				got := deblock_test_frame(&storage.actual, enc)
-				enc.config.pool = nil
 				if mode == 0 do deblock_frame_on(enc, &got)
 				else do deblock_test_schedule(enc, &got, mode)
 				for plane, component in storage.actual do for value, index in plane {
@@ -259,25 +258,29 @@ test_deblock_orientation_row_schedule_and_guards :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_deblock_on_a_pool_matches_raster :: proc(t: ^testing.T) {
+test_deblock_on_lanes_matches_raster :: proc(t: ^testing.T) {
 	enc := new(Encoder)
 	storage := new(Deblock_Test_Storage)
 	defer free(enc)
 	defer free(storage)
-	pool: work.Pool
-	work.pool_init(&pool, 2)
-	defer work.pool_destroy(&pool)
 	for layout in ([4]Chroma_Layout{.Monochrome, .YUV_420, .YUV_422, .YUV_444}) do for depth in ([2]int{8, 10}) do for scenario in 0 ..< 4 do for pattern in 0 ..< 2 {
 		deblock_test_prepare(enc, storage, {129, 131}, layout, depth, scenario, pattern)
 		enc.qp = 26
 		storage.expected, storage.actual = storage.initial, storage.initial
 		want, got := deblock_test_frame(&storage.expected, enc), deblock_test_frame(&storage.actual, enc)
 		deblock_test_raster_oracle(enc, &want)
-		enc.config.pool = &pool
-		deblock_frame_on(enc, &got)
+		On :: struct {
+			enc:   ^Encoder,
+			frame: ^Frame,
+		}
+		on := On{enc, &got}
+		common.run_on_lanes(3, proc(data: rawptr) {
+			on := (^On)(data)
+			deblock_frame_on(on.enc, on.frame)
+		}, &on)
 		for plane, component in storage.actual do for value, index in plane {
 			if value != storage.expected[component][index] {
-				testing.expectf(t, false, "pooled deblock layout=%v depth=%d scenario=%d pattern=%d plane=%d index=%d", layout, depth, scenario, pattern, component, index)
+				testing.expectf(t, false, "deblock on lanes layout=%v depth=%d scenario=%d pattern=%d plane=%d index=%d", layout, depth, scenario, pattern, component, index)
 				return
 			}
 		}
@@ -305,14 +308,10 @@ test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
 
 	enc := new(Encoder)
 	defer free(enc)
-	for threads in ([?]int{0, 1, 2, 4, 8}) {
-		host: work.Pool
-		work.pool_init(&host, max(threads - 1, 0))
-		defer work.pool_destroy(&host)
-		codec_pool := threads > 0 ? &host : nil
-		tiles := threads == 0 ? 1 : 2
+	for threads in ([?]int{1, 2, 4, 8}) {
+		tiles := threads == 1 ? 1 : 2
 		enc^ = {}
-		init_encoder(enc, Config{width = W, height = H, bit_depth = 8, qp = 26, deblock = true, tiles_cols = tiles, tiles_rows = tiles, pool = codec_pool})
+		init_encoder(enc, Config{width = W, height = H, bit_depth = 8, qp = 26, deblock = true, tiles_cols = tiles, tiles_rows = tiles})
 		defer destroy_encoder(enc)
 		out: [dynamic]u8
 		defer delete(out)
@@ -320,34 +319,22 @@ test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
 		before_len := len(out)
 		stop := true
 		c := Call{enc = enc, y = raw_data(y), u = raw_data(u), v = raw_data(v), y_stride = W, c_stride = W / 2, out = &out}
-		job := work.Job {
-			procedure = proc(data: rawptr) {
+		common.run_on_lanes(threads, proc(data: rawptr) {
 				c := (^Call)(data)
 				c.err = encode_frame(c.enc, c.y, c.u, c.v, c.y_stride, c.c_stride, c.out)
-			},
-			data = &c,
-			stop = &stop,
-		}
-		work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
-		work.join(&job)
+			}, &c, &stop)
 		testing.expect_value(t, c.err, Error.Stopped)
 		testing.expect_value(t, len(out), before_len)
 		testing.expect_value(t, encode_frame(enc, raw_data(y), raw_data(u), raw_data(v), W, W / 2, &out), Error.Stopped)
 		testing.expect_value(t, flush_encoder(enc, &out), Error.Stopped)
 		testing.expect_value(t, len(out), before_len)
 
-		if threads == 0 {
+		if threads == 1 {
 			dc := Call{enc = enc}
-			djob := work.Job {
-				procedure = proc(data: rawptr) {
+			common.run_on_lanes(threads, proc(data: rawptr) {
 					c := (^Call)(data)
 					if deblock_frame_on(c.enc, &c.enc.rec) do c.err = .Stopped
-				},
-				data = &dc,
-				stop = &stop,
-			}
-			work.spawn(&host, (^work.Job)(rawptr(&djob)), .High)
-			work.join(&djob)
+				}, &dc, &stop)
 			testing.expect_value(t, dc.err, Error.Stopped)
 		}
 	}

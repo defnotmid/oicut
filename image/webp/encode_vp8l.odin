@@ -1,6 +1,7 @@
 package webp
 
 import work "deps:oplat/work"
+import common "../../common"
 import "base:intrinsics"
 import "base:runtime"
 import "core:math"
@@ -179,7 +180,7 @@ distance_code :: #force_inline proc(e: ^Lossless_Encoder, width, dist: int) -> i
 // Appends the VP8L bitstream of an image to e.w.out. `rgba` holds rows of
 // `width` RGBA8 pixels `stride` bytes apart.
 @(private)
-encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, pool: ^work.Pool) -> Error {
+encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int) -> Error {
 	total := width * height
 	argb := sized(e, &e.argb, total)
 	coded := sized(e, &e.coded, total)
@@ -227,7 +228,7 @@ encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int
 		modes := sized(e, &e.modes, blocks_x * blocks_y)
 		if e.failed do return .Out_Of_Memory
 		job := Predict_Job{argb, coded, modes, &e.log2, width, height, blocks_x, blocks_y, 0}
-		work.lanes(pool, blocks_y, predict_block_rows_lane, &job)
+		common.lanes_run(blocks_y, predict_block_rows_lane, &job)
 		if work.stopped() do return .Stopped
 		put_bits(w, 1, 1)
 		put_bits(w, u32(Transform_Kind.Predictor), 2)
@@ -342,7 +343,7 @@ Predict_Job :: struct {
 }
 
 @(private)
-predict_block_rows_lane :: proc(data: rawptr, _, _: int) {
+predict_block_rows_lane :: proc(data: rawptr) {
 	j := (^Predict_Job)(data)
 	SIZE :: 1 << PREDICTOR_BITS
 	trial: [SIZE * SIZE]u32 = ---

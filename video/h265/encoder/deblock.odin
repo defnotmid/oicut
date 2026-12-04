@@ -1,6 +1,7 @@
 package h265_encoder
 
 import work "deps:oplat/work"
+import common "../../../common"
 import "base:intrinsics"
 
 // ---------------------------------------------------------------------------
@@ -558,12 +559,12 @@ deblock_lane :: proc(rows: ^Deblock_Rows, $vertical: bool) {
 }
 
 @(private)
-deblock_vertical_lane :: proc(data: rawptr, _, _: int) {
+deblock_vertical_lane :: proc(data: rawptr) {
 	deblock_lane(cast(^Deblock_Rows)data, true)
 }
 
 @(private)
-deblock_horizontal_lane :: proc(data: rawptr, _, _: int) {
+deblock_horizontal_lane :: proc(data: rawptr) {
 	deblock_lane(cast(^Deblock_Rows)data, false)
 }
 
@@ -572,15 +573,16 @@ deblock_horizontal_lane :: proc(data: rawptr, _, _: int) {
 // call joins each orientation before the next one reads its filtered
 // samples; the request lives on the caller's stack and no lane allocates.
 deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) -> (stopped: bool) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	rows := Deblock_Rows {
 		enc   = enc,
 		frame = frame,
 	}
-	pool := enc.config.pool
 	// A stop (oplat:work) leaves the frame part filtered.
-	work.lanes(pool, enc.ctu_rows, deblock_vertical_lane, &rows)
+	common.lanes_run(enc.ctu_rows, deblock_vertical_lane, &rows)
 	if work.stopped() do return true
 	rows.next = 0
-	work.lanes(pool, enc.ctu_rows, deblock_horizontal_lane, &rows)
+	common.lanes_run(enc.ctu_rows, deblock_horizontal_lane, &rows)
 	return work.stopped()
 }

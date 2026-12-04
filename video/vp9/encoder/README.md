@@ -12,7 +12,7 @@ e: vp9e.Encoder
 err := vp9e.init_encoder(&e, {
     width = width, height = height,
     base_q_idx = 100, keyframe_interval = 120,
-    block_log2 = 5, tile_cols_log2 = 2, pool = pool,
+    block_log2 = 5, tile_cols_log2 = 2,
 })
 packet, keyframe, err := vp9e.encode_frame(&e, planes, strides)
 // Consume packet before the next encode call. No ownership transfer.
@@ -60,12 +60,12 @@ vp9e.destroy_encoder(&e)
   intra modes (`DC`, `V`, `H`, `TM`).
 - `tile_cols_log2`: clipped to the specification's width-dependent limits.
   Zero normally means one tile; 2 permits four at 1080p. Tiles run on the
-  caller's `work.Pool` (oplat). A nil pool executes exactly the same tile
-  jobs serially, and produces identical bytes. The codec creates no threads.
+  caller's lanes (oplat). One lane executes exactly the same tile
+  jobs in order, and produces identical bytes. The codec creates no threads.
 - Loop-filter level follows libvpx's AC-quantizer curve (`0.316 * ac_q + 3.87`,
   minus 4 on keyframes), capped at 63; lossless disables it.
   `disable_loop_filter` disables it explicitly. Filtering runs in wavefronts
-  on `pool` when present.
+  on the caller's lanes.
 - Init captures the allocator and allocates persistent buffers and tile
   scratch. Destroy uses that allocator. Destroy before reinitializing. Do
   not share an encoder between concurrent calls or mutate its configuration.
@@ -103,7 +103,7 @@ compressed header also sends forward updates for this frame (coefficient,
 skip, transform size, inter mode, switchable filter, reference mode, single
 and compound reference, intra mode, partition and motion vector probabilities),
 each only where it pays for its own bits on this frame's counts. Tiles stage
-their symbols, and code them in parallel on the pool once the header has settled
+their symbols, and code them in parallel once the header has settled
 the probabilities. Inter-frame coefficients are pruned in scan order by
 rate-distortion EOB truncation against the frame's adapted token probabilities.
 Segmentation (`SEG_LVL_ALT_Q`, `SEG_LVL_ALT_L`, `SEG_LVL_REF_FRAME`, `SEG_LVL_SKIP`)
@@ -139,7 +139,7 @@ FFmpeg, libvpx, Chromium and Node are test oracles/tools only.
 
 - Native unit matrix: eight sizes, seven quantizers spanning 0..255, four
   partition sizes, five frames each (including keyframe resets). Lossless
-  equals source. Four-tile serial/pool packets are byte-identical; padded
+  equals source. Four-tile packets on one lane and on several are byte-identical; padded
   input strides are covered. A separate bool test checks 20,000 decisions
   against the specification's bit-at-a-time subdivision. Wrapping/negative
   strides are rejected, and injected allocation failures leave the encoder
@@ -205,7 +205,7 @@ Key implementation details:
   tables replace recursive tree walks and 16-step fixed-point probability
   loops; per-reader columnar `Motion`, `Filter_Cell` and `Edge_Context` grids
   replace the `Mode_Info` grid.
-- Four tiles and wavefront loop filtering scale across the pool.
+- Four tiles and wavefront loop filtering scale across the lanes.
 
 ## Movie writer
 

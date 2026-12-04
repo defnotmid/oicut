@@ -1,6 +1,6 @@
 package webp
 
-import work "deps:oplat/work"
+import common "../../common"
 
 // Animated WebP (RFC 9649, "Animation"): frames decoded in order onto a
 // canvas, each a rectangle that overwrites or alpha-blends what the previous
@@ -22,7 +22,6 @@ Animation :: struct {
 	time:      int, // milliseconds, the next frame's start
 	canvas:    []u8, // RGBA, the current frame
 	disposed:  []u8, // the previous canvas after its frame's disposal
-	pool:      ^work.Pool,
 	allocator: Allocator,
 }
 
@@ -32,8 +31,8 @@ Frame :: struct {
 	duration: int,
 }
 
-init_animation :: proc(a: ^Animation, data: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> (err: Error) {
-	a^ = {pool = pool, allocator = allocator}
+init_animation :: proc(a: ^Animation, data: []u8, allocator := context.allocator) -> (err: Error) {
+	a^ = {allocator = allocator}
 	defer if err != .None do destroy_animation(a)
 	a.features = get_features(data) or_return
 	a.frames.allocator = allocator
@@ -81,12 +80,14 @@ destroy_animation :: proc(a: ^Animation) {
 
 // Decodes the next frame onto the canvas; past the last it starts over.
 next_frame :: proc(a: ^Animation) -> (frame: Frame, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	if a.next == len(a.frames) {
 		a.next, a.time = 0, 0
 	}
 	if a.next == 0 do for &v in a.disposed do v = 0 // the canvas starts transparent
 	f := &a.frames[a.next]
-	img := decode_frame(f, a.pool, a.allocator) or_return
+	img := decode_frame(f, a.allocator) or_return
 	defer destroy_image(&img, a.allocator)
 	if img.width != f.width || img.height != f.height do return {}, .Invalid
 	copy(a.canvas, a.disposed)

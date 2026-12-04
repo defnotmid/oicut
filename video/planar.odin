@@ -1,6 +1,7 @@
 package video
 
 import work "deps:oplat/work"
+import common "../common"
 import media "../media"
 
 // A frame's decoded planar samples in the caller's destination buffer, with
@@ -28,10 +29,12 @@ Planar :: struct {
 }
 
 // The reader's conversion of a planar frame in `src` to RGBA8 (width x
-// height x 4 bytes) in `dst`, including tone mapping for HDR. On `pool` it
-// runs in bands. `dst` must not overlap `src`. stopped: a stop (oplat:work)
+// height x 4 bytes) in `dst`, including tone mapping for HDR. It runs in
+// bands on the caller's lanes. `dst` must not overlap `src`. stopped: a stop (oplat:work)
 // left `dst` part converted.
-planar_to_rgba :: proc(p: Planar, src: []u8, #no_alias dst: []u8, premultiplied := false, pool: ^work.Pool = nil) -> (stopped: bool) {
+planar_to_rgba :: proc(p: Planar, src: []u8, #no_alias dst: []u8, premultiplied := false) -> (stopped: bool) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	job := Convert_Job {
 		frame = {
 			width        = p.width,
@@ -54,7 +57,7 @@ planar_to_rgba :: proc(p: Planar, src: []u8, #no_alias dst: []u8, premultiplied 
 	cache: Conversion_Cache
 	defer free(cache.tone)
 	prepare_conversion(&cache, &job, p.color)
-	return run_bands(&job, pool)
+	return run_bands(&job)
 }
 
 // Coefficients or a tone map, rebuilt when the colour or depth changes.
@@ -107,9 +110,9 @@ prepare_conversion :: proc(c: ^Conversion_Cache, job: ^Convert_Job, color: media
 }
 
 @(private)
-run_bands :: proc(job: ^Convert_Job, pool: ^work.Pool) -> (stopped: bool) {
+run_bands :: proc(job: ^Convert_Job) -> (stopped: bool) {
 	bands := (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
 	job.bands, job.next = bands, 0
-	work.lanes(pool, bands, convert_bands, job)
+	common.lanes_run(bands, convert_bands, job)
 	return work.stopped()
 }

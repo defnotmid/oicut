@@ -1,6 +1,6 @@
 package h264_encoder
 
-import work "deps:oplat/work"
+import common "../../../common"
 import h264 ".."
 import decoder "../decoder"
 import "core:slice"
@@ -43,12 +43,9 @@ lane_test_same_history :: proc(t: ^testing.T, a, b: ^Encoder_State) {
 test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 	// Uneven row bands and periodic IDR exercise both ordered parameter lanes
 	// and references. Worker count changes scheduling, never bitstream layout.
-	for workers in ([2]int{0, 3}) {
-		pool: work.Pool
-		work.pool_init(&pool, workers)
-		defer work.pool_destroy(&pool)
-		work: ^work.Pool
-		if workers != 0 do work = &pool
+	// On one lane and on several: the lane count changes scheduling, never the output.
+	for workers in ([2]int{0, 3}) do common.run_on_lanes(workers + 1, proc(data: rawptr) {
+		t := (^testing.T)(data)
 		config := Encoder_Config {
 			width          = 48,
 			height         = 80,
@@ -86,7 +83,6 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 					source.uv_stride,
 					idr,
 					&stream,
-					work,
 				),
 				Error.None,
 			)
@@ -98,7 +94,6 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 				source.y_stride,
 				source.uv_stride,
 				idr,
-				work,
 			)
 			testing.expect_value(t, err, Error.None)
 			testing.expect(t, raw_data(lanes) == raw_data(lane_encoder.nal_lanes))
@@ -148,7 +143,7 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 				testing.expect(t, decoder.next_output_frame(&decoded) == nil)
 			}
 		}
-	}
+	}, t)
 }
 
 @(test)
@@ -204,7 +199,7 @@ test_lane_cancellation_and_output_ownership_refusals :: proc(t: ^testing.T) {
 		),
 		Error.None,
 	)
-	testing.expect_value(t, complete_encode_frame_work(&state, nil), Error.None)
+	testing.expect_value(t, complete_encode_frame_work(&state), Error.None)
 	lanes, commit_error := commit_frame_lanes(&state)
 	testing.expect_value(t, commit_error, Error.None)
 	for lane in lanes do append(&gathered, ..lane)
@@ -282,7 +277,7 @@ test_lane_cancellation_and_output_ownership_refusals :: proc(t: ^testing.T) {
 		),
 		Error.None,
 	)
-	testing.expect_value(t, complete_encode_frame_work(&retained, nil), Error.None)
+	testing.expect_value(t, complete_encode_frame_work(&retained), Error.None)
 	_, lane_error = commit_frame_lanes(&retained)
 	testing.expect_value(t, lane_error, Error.Borrowed_Output_Checkpoints)
 	testing.expect_value(t, retained.frame.phase, Encoder_Phase.Ready)
@@ -332,23 +327,16 @@ test_encoder_typed_admission_preserves_existing_state :: proc(t: ^testing.T) {
 test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 	Call :: struct {
 		state: ^Encoder_State,
-		pool:  ^work.Pool,
 		ready: bool,
 		err:   Error,
 	}
-	stopped_advance :: proc(host, pool: ^work.Pool, state: ^Encoder_State) -> (bool, Error) {
+	stopped_advance :: proc(lanes: int, state: ^Encoder_State) -> (bool, Error) {
 		stop := true
-		c := Call{state = state, pool = pool}
-		job := work.Job {
-			procedure = proc(data: rawptr) {
+		c := Call{state = state}
+		common.run_on_lanes(lanes, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.ready, c.err = advance_encode_frame(c.state, 2, c.pool)
-			},
-			data = &c,
-			stop = &stop,
-		}
-		work.spawn(host, (^work.Job)(rawptr(&job)), .High)
-		work.join(&job)
+				c.ready, c.err = advance_encode_frame(c.state, 2)
+			}, &c, &stop)
 		return c.ready, c.err
 	}
 	config := Encoder_Config {
@@ -365,11 +353,7 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 	defer h264.free_yuv_buffer(&source)
 	lane_test_fill(&source, 3)
 
-	for threads in ([?]int{0, 1, 2, 4, 8}) {
-		host: work.Pool
-		work.pool_init(&host, max(threads - 1, 0))
-		defer work.pool_destroy(&host)
-		codec_pool := threads > 0 ? &host : nil
+	for threads in ([?]int{1, 2, 4, 8}) {
 		ref_enc, cut_enc: Encoder_State
 		testing.expect_value(t, init_encoder(&ref_enc, config), Error.None)
 		testing.expect_value(t, init_encoder(&cut_enc, config), Error.None)
@@ -379,24 +363,24 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 		defer delete(ref_stream)
 		defer delete(cut_stream)
 
-		testing.expect_value(t, encode_frame(&ref_enc, source.y, source.u, source.v, source.y_stride, source.uv_stride, true, &ref_stream, codec_pool), Error.None)
+		testing.expect_value(t, encode_frame(&ref_enc, source.y, source.u, source.v, source.y_stride, source.uv_stride, true, &ref_stream), Error.None)
 		testing.expect_value(t, begin_encode_frame(&cut_enc, source.y, source.u, source.v, source.y_stride, source.uv_stride, true), Error.None)
 
 		// Advance one coding batch, then stop during Coding and verify resume.
-		r0, e0 := advance_encode_frame(&cut_enc, 2, codec_pool)
+		r0, e0 := advance_encode_frame(&cut_enc, 2)
 		testing.expect(t, !r0 && e0 == .None && cut_enc.frame.phase == .Coding)
-		rs, es := stopped_advance(&host, codec_pool, &cut_enc)
+		rs, es := stopped_advance(threads, &cut_enc)
 		testing.expect(t, !rs && es == .Stopped && cut_enc.frame.phase == .Coding)
 		for cut_enc.frame.phase == .Coding {
-			r1, e1 := advance_encode_frame(&cut_enc, 2, codec_pool)
+			r1, e1 := advance_encode_frame(&cut_enc, 2)
 			testing.expect(t, !r1 && e1 == .None)
 		}
 		testing.expect_value(t, cut_enc.frame.phase, Encoder_Phase.Filtering)
 
 		// Stop during Interpolating after filtering runs; rerun finishes identically.
-		ri, ei := stopped_advance(&host, codec_pool, &cut_enc)
+		ri, ei := stopped_advance(threads, &cut_enc)
 		testing.expect(t, !ri && ei == .Stopped && cut_enc.frame.phase == .Interpolating)
-		rd, ed := advance_encode_frame(&cut_enc, 2, codec_pool)
+		rd, ed := advance_encode_frame(&cut_enc, 2)
 		testing.expect(t, rd && ed == .None)
 		testing.expect_value(t, commit_encode_frame(&cut_enc, &cut_stream), Error.None)
 		testing.expect(t, slice.equal(cut_stream[:], ref_stream[:]))

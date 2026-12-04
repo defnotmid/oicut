@@ -4,7 +4,7 @@ Native H.265 (HEVC) encoding and decoding: Main, Main 10 and the
 range-extension tools, 4:0:0 to 4:4:4.
 
 - `h265`: shared frames, tables, transforms (DCT, DST-VII, transform skip), quantization, scaling lists and scans.
-- `video/h265/encoder`: the encoder, with tiles searched on the caller's `work.Pool`.
+- `video/h265/encoder`: the encoder, with tiles searched on the caller's lanes.
 - `video/h265/decoder`: the decoder, including HEVC alpha layers (Annex F auxiliary pictures).
 
 Hardware H.265 (Vulkan Video) is in [`media/vulkan`](../../media/vulkan/README.md), and

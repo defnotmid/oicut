@@ -7,7 +7,7 @@
 // Writing is PNG (png/encoder).
 package oicut_image
 
-import work "deps:oplat/work"
+import common "../common"
 import bmp "./bmp"
 import gif "./gif"
 import hdr "./hdr"
@@ -116,12 +116,14 @@ info :: proc(data: []u8) -> (i: Info, err: Error) {
 // Decodes the image (an animation's first frame) to RGBA8 straight alpha,
 // allocated with `allocator`; free it with destroy_image. HDR is float:
 // decode_float_into.
-decode :: proc(data: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> (img: Image, err: Error) {
+decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	i := info(data) or_return
 	if i.format == .HDR do return img, .Unsupported
 	pixels, aerr := make([]u8, i.width * i.height * 4, allocator)
 	if aerr != nil do return img, .Out_Of_Memory
-	if err = decode_into(data, pixels, pool); err != .None {
+	if err = decode_into(data, pixels); err != .None {
 		delete(pixels, allocator)
 		return {}, err
 	}
@@ -130,7 +132,9 @@ decode :: proc(data: []u8, pool: ^work.Pool = nil, allocator := context.allocato
 
 // Decodes into `pixels`, width * height * 4 bytes the caller owns (sized
 // from info). Scratch comes from `allocator` and is freed before returning.
-decode_into :: proc(data: []u8, pixels: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> Error {
+decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	switch format := format_of(data); format {
 	case .Unknown:
 		return .Unsupported
@@ -139,7 +143,7 @@ decode_into :: proc(data: []u8, pixels: []u8, pool: ^work.Pool = nil, allocator 
 	case .GIF:
 		return codec_error(gif.decode_into(data, pixels))
 	case .WebP:
-		return codec_error(webp.decode_into(data, pixels, pool, allocator))
+		return codec_error(webp.decode_into(data, pixels, allocator))
 	case .BMP:
 		return codec_error(bmp.decode_into(data, pixels))
 	case .HDR:

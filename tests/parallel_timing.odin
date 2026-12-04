@@ -1,5 +1,7 @@
 package main
 
+import common "../common"
+import benchmark_support "support"
 import work "deps:oplat/work"
 import "core:fmt"
 import "core:os"
@@ -9,7 +11,7 @@ import "core:time"
 
 // Cheap native data traversal isolates range dispatch from codec arithmetic.
 // Usage: parallel_timing elements workers maps [output.u64]
-// Persistent pool, input/output allocation and checks are outside the timer.
+// The lanes, input/output allocation and checks are outside the timer.
 // Each map overwrites disjoint output ranges without an assembly/merge pass.
 Batch :: struct {
 	input, output: []u64,
@@ -19,8 +21,9 @@ value_for :: #force_inline proc(value: u64) -> u64 {
 	return (value * 0x9e3779b97f4a7c15) ~ (value >> 13)
 }
 
-process_lane :: proc(data: rawptr, lane, lanes: int) {
+process_lane :: proc(data: rawptr) {
 	b := cast(^Batch)data
+	lane, lanes := work.lane_here()
 	first, end := work.lane_range(len(b.input), lane, lanes)
 	input, output := b.input[first:end], b.output[first:end]
 	for value, i in input do output[i] = value_for(value)
@@ -46,13 +49,11 @@ main :: proc() {
 	defer delete(b.input)
 	defer delete(b.output)
 	for &value, i in b.input do value = u64(i + 1) * 0x1000193
-	p: work.Pool
-	work.pool_init(&p, workers - 1)
-	defer work.pool_destroy(&p)
+	if benchmark_support.on_lanes(workers, main) do return
 	times: [7]f64
 	for &elapsed in times {
 		start := time.tick_now()
-		for _ in 0 ..< maps do work.lanes(&p, count, process_lane, &b)
+		for _ in 0 ..< maps do common.lanes_run(workers, process_lane, &b)
 		elapsed = time.duration_milliseconds(time.tick_since(start))
 		for value, i in b.input do assert(b.output[i] == value_for(value))
 	}

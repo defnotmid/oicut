@@ -54,7 +54,7 @@ Writer_Config :: struct {
 	sample_rate, channels: int,
 	audio_bit_rate:        int, // 0 selects 64 kb/s per channel
 	ultrafast:             bool, // prefer encode speed over size (media.Config.ultrafast)
-	native_options:        ^native.Options, // optional worker pool and slice/tile geometry
+	native_options:        ^native.Options, // optional slice/tile geometry
 	gpu_context:           ^vulkan.Context, // optional shared Vulkan device
 	chapters:              []Chapter,
 }
@@ -381,6 +381,8 @@ open_frames :: proc(w: ^Writer) {
 // before. Otherwise the call returns .Invalid_Input, writes nothing and
 // leaves the writer usable.
 write_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64) = nil) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if w == nil || !w.open do return .Closed
 	if !w.has_video do return .Invalid_Config
 	if w.err != .None do return w.err
@@ -412,10 +414,14 @@ write_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64) = n
 // stored as `transparency` says (rgba_to_i420a is the reference). `seconds`
 // is as write_frame's.
 write_i420 :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, alpha: []u8 = nil, alpha_stride := 0, seconds: Maybe(f64) = nil) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	return write_converted(w, planes, strides, false, alpha, alpha_stride, seconds)
 }
 
 write_nv12 :: proc(w: ^Writer, planes: [2][]u8, strides: [2]int, alpha: []u8 = nil, alpha_stride := 0, seconds: Maybe(f64) = nil) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	return write_converted(w, {planes[0], planes[1], nil}, {strides[0], strides[1], 0}, true, alpha, alpha_stride, seconds)
 }
 
@@ -680,6 +686,8 @@ encode_pcm :: proc(w: ^Writer) -> Error {
 // Drains the encoders, trims the AAC padding through the edit list, writes
 // the sample tables and closes the file. Call destroy afterwards.
 finish :: proc(w: ^Writer) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	if w == nil || !w.open do return .Closed
 	if w.err != .None do return w.err
 	if w.has_audio {

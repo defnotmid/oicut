@@ -22,17 +22,16 @@ Pin_Request :: struct {
 	slots:   [MAX_WORKERS]Pin_Slot,
 }
 
-// Call once after work.pool_init(pool, workers - 1), before encoder
-// initialization or timing. A nil pool is the one-worker serial case. All
-// slots start with the caller's original permitted mask; on_each_thread pins
-// the caller and each of the pool's threads once, one slot each.
+// Call once inside on_lanes(workers, ...), before encoder initialization or
+// timing. All slots start with the caller's original permitted mask;
+// on_each_thread pins each lane's thread once, one slot each.
 // It allocates no task storage and performs no work when VIDEO_CPUS is unset.
-pin_video_cpus :: proc(pool: ^work.Pool, workers: int) -> Pin_Error {
+pin_video_cpus :: proc(workers: int) -> Pin_Error {
 	if workers < 1 || workers > MAX_WORKERS do return .Invalid_Worker_Count
 	cpus, present := os.lookup_env("VIDEO_CPUS", context.allocator)
 	defer delete(cpus)
 	if !present do return .None
-	if (pool == nil && workers != 1) || (pool != nil && work.lane_count(pool) != workers) do return .Slot_Mapping
+	if _, lanes := work.lane_here(); lanes != workers do return .Slot_Mapping
 
 	request: Pin_Request
 	bytes, affinity_error := linux.sched_getaffinity(0, size_of(request.allowed), &request.allowed)
@@ -57,11 +56,7 @@ pin_video_cpus :: proc(pool: ^work.Pool, workers: int) -> Pin_Error {
 	}
 	if slot != workers do return .Invalid_CPU_List
 
-	if pool == nil {
-		pin_slot(&request, 0)
-	} else {
-		on_each_thread(pool, workers, pin_slot, &request)
-	}
+	on_each_thread(workers, pin_slot, &request)
 	for selected in request.slots[:workers] {
 		if selected.err != .None do return selected.err
 		if !selected.visited do return .Slot_Mapping

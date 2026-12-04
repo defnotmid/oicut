@@ -5,14 +5,14 @@
 //   odin build viewer -collection:deps=.. -o:speed && ./viewer.bin [--native] [--fps N] FILE
 //
 // It runs on oplat (window/, gpu/ and audio/), from the directory beside
-// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.18.
+// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.23.
 //
 // Space pause, Left/Right seek 5 s (step a frame when paused), Home restart,
 // Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit. The
 // letters are the keyboard layout's, wherever they sit.
 package viewer
 
-import work "deps:oplat/work"
+import common "../common"
 import media "../media"
 import native "../media/native"
 import "core:fmt"
@@ -55,7 +55,13 @@ Player :: struct {
 	decode_ms:  f64,
 }
 
+// The player runs on lane 0 of 8: the others run the decoders' parallel
+// phases and wait between them.
 main :: proc() {
+	common.run_on_lanes(8, run, nil)
+}
+
+run :: proc(_: rawptr) {
 	path: string
 	preference := media.Preference.Automatic
 	raw_fps := 30.0
@@ -81,10 +87,7 @@ main :: proc() {
 		os.exit(2)
 	}
 
-	pool: work.Pool
-	work.pool_init(&pool, 7)
-	defer work.pool_destroy(&pool)
-	options := native.Options{pool = &pool}
+	options: native.Options
 
 	p: Player
 	s := &p.source

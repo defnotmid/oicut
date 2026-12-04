@@ -1,6 +1,6 @@
 package av1_encoder
 
-import work "deps:oplat/work"
+import common "../../../common"
 import av1 ".."
 import decoder "../decoder"
 import "core:fmt"
@@ -11,20 +11,21 @@ import "core:testing"
 
 @(test)
 roundtrip :: proc(t: ^testing.T) {
-	pool: work.Pool
-	work.pool_init(&pool, 3)
-	defer work.pool_destroy(&pool)
+	// On four lanes, as a caller inside a lane program runs it.
+	common.run_on_lanes(4, proc(data: rawptr) {
+		t := (^testing.T)(data)
 	for size in ([][2]int{{1, 1}, {7, 5}, {8, 8}, {17, 19}, {64, 64}, {65, 67}, {257, 73}, {513, 65}}) {
 		for q in ([]int{0, 1, 4, 32, 100, 200, 255}) {
 			for block_log2 in 2 ..= 6 {
-				if !roundtrip_case(t, &pool, size, q, block_log2) do return
+				if !roundtrip_case(t, size, q, block_log2) do return
 			}
 		}
 	}
+	}, t)
 }
 
 @(private = "file")
-roundtrip_case :: proc(t: ^testing.T, pool: ^work.Pool, size: [2]int, q, block_log2: int) -> bool {
+roundtrip_case :: proc(t: ^testing.T, size: [2]int, q, block_log2: int) -> bool {
 	e: Encoder
 	cfg := Encoder_Config{
 		width             = size[0],
@@ -33,7 +34,6 @@ roundtrip_case :: proc(t: ^testing.T, pool: ^work.Pool, size: [2]int, q, block_l
 		keyframe_interval = 3,
 		block_log2        = block_log2,
 		tile_cols_log2    = 2,
-		pool              = pool,
 	}
 	if !testing.expect_value(t, init_encoder(&e, cfg), .None) do return false
 	defer destroy_encoder(&e)
@@ -435,15 +435,11 @@ encode_allocation_failure :: proc(t: ^testing.T) {
 }
 
 @(test)
-pool_packet_identity :: proc(t: ^testing.T) {
-	pool: work.Pool
-	work.pool_init(&pool, 3)
-	defer work.pool_destroy(&pool)
+lanes_packet_identity :: proc(t: ^testing.T) {
 	a, b: Encoder
 	config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, tile_cols_log2 = 2, block_log2 = 5}
 	testing.expect_value(t, init_encoder(&a, config), .None)
 	defer destroy_encoder(&a)
-	config.pool = &pool
 	testing.expect_value(t, init_encoder(&b, config), .None)
 	defer destroy_encoder(&b)
 	input: [3][]u8
@@ -472,20 +468,10 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 		err:     Error,
 		derr:    decoder.Error,
 	}
-	stopped :: proc(host: ^work.Pool, c: ^Call, call: proc(data: rawptr)) {
+	stopped :: proc(lanes: int, c: ^Call, call: proc(data: rawptr)) {
 		stop := true
-		job := work.Job {
-			procedure = call,
-			data      = c,
-			stop      = &stop,
-		}
-		work.spawn(host, (^work.Job)(rawptr(&job)), .High)
-		work.join(&job)
+		common.run_on_lanes(lanes, call, c, &stop)
 	}
-
-	host: work.Pool
-	work.pool_init(&host, 0)
-	defer work.pool_destroy(&host)
 
 	input: [3][]u8
 	strides := [3]int{256, 128, 128}
@@ -501,9 +487,9 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 		defer destroy_encoder(&b)
 
 		plain, cut: decoder.Decoder
-		decoder.init_decoder(&plain, nil)
+		decoder.init_decoder(&plain)
 		defer decoder.destroy_decoder(&plain)
-		decoder.init_decoder(&cut, nil)
+		decoder.init_decoder(&cut)
 		defer decoder.destroy_decoder(&cut)
 
 		for f in 0 ..< 4 {
@@ -513,7 +499,7 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 
 			c := Call{e = &b, d = &cut, input = input, strides = strides}
 			if f == 0 || f == 2 {
-				stopped(&host, &c, proc(data: rawptr) {
+				stopped(1 + f, &c, proc(data: rawptr) {
 					c := (^Call)(data)
 					_, _, c.err = encode_frame(c.e, c.input, c.strides)
 				})
@@ -526,7 +512,7 @@ stop_with_nil_pool :: proc(t: ^testing.T) {
 
 			if f == 1 || f == 3 {
 				c.packet = want
-				stopped(&host, &c, proc(data: rawptr) {
+				stopped(1 + f, &c, proc(data: rawptr) {
 					c := (^Call)(data)
 					_, _, c.derr = decoder.decode_packet(c.d, c.packet)
 				})
@@ -635,17 +621,13 @@ multiframe_tu_rollback :: proc(t: ^testing.T) {
 	defer delete(bad_tu)
 	for i in 1 ..= 3 do bad_tu[len(bad_tu) - i] ~= 0xFF
 
-	host: work.Pool
-	work.pool_init(&host, 0)
-	defer work.pool_destroy(&host)
-
 	plain := new(decoder.Decoder)
 	defer free(plain)
-	decoder.init_decoder(plain, nil)
+	decoder.init_decoder(plain)
 	defer decoder.destroy_decoder(plain)
 	cut := new(decoder.Decoder)
 	defer free(cut)
-	decoder.init_decoder(cut, nil)
+	decoder.init_decoder(cut)
 	defer decoder.destroy_decoder(cut)
 
 	_, s0p, d0p := decoder.decode_packet(plain, pkt0)
@@ -668,18 +650,12 @@ multiframe_tu_rollback :: proc(t: ^testing.T) {
 	cut.free_buffers = nil
 	stop := false
 	c := Call{d = cut, hook = &hook, tu = tu, start_all = len(cut.all_buffers), stop = &stop}
-	job := work.Job {
-		procedure = proc(ctx: rawptr) {
+	common.run_on_lanes(4, proc(ctx: rawptr) {
 			c := (^Call)(ctx)
 			c.hook^ = {backing = context.allocator, d = c.d, start_all = c.start_all, stop = c.stop}
 			context.allocator = mem.Allocator{procedure = hook_proc, data = c.hook}
 			_, c.shown, c.err = decoder.decode_packet(c.d, c.tu)
-		},
-		data = &c,
-		stop = &stop,
-	}
-	work.spawn(&host, (^work.Job)(rawptr(&job)), .High)
-	work.join(&job)
+		}, &c, &stop)
 	if len(saved_free) > 0 do append(&cut.free_buffers, ..saved_free[:])
 	delete(saved_free)
 

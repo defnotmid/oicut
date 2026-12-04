@@ -7,6 +7,7 @@
 package webp
 
 import work "deps:oplat/work"
+import common "../../common"
 import "base:intrinsics"
 import "core:slice"
 import "core:simd"
@@ -225,12 +226,14 @@ get_features :: proc(data: []u8) -> (ft: Features, err: Error) {
 }
 
 // Decodes a still image, or an animation's first frame on its canvas.
-// `pool` (optional) converts rows in parallel.
-decode :: proc(data: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> (img: Image, err: Error) {
+// On the caller's lanes, rows convert in parallel.
+decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: Error) {
+	if common.lanes_enter() do return
+	defer common.lanes_leave()
 	ft := get_features(data) or_return
 	pixels, perr := make([]u8, ft.width * ft.height * 4, allocator)
 	if perr != nil do return {}, .Out_Of_Memory
-	if err = decode_into(data, pixels, pool, allocator); err != .None {
+	if err = decode_into(data, pixels, allocator); err != .None {
 		delete(pixels, allocator)
 		return {}, err
 	}
@@ -239,12 +242,14 @@ decode :: proc(data: []u8, pool: ^work.Pool = nil, allocator := context.allocato
 
 // Decodes into `pixels`, width * height * 4 bytes (from get_features).
 // Scratch comes from `allocator` and is freed before returning.
-decode_into :: proc(data: []u8, pixels: []u8, pool: ^work.Pool = nil, allocator := context.allocator) -> Error {
+decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator) -> Error {
+	if common.lanes_enter() do return .None
+	defer common.lanes_leave()
 	ft := get_features(data) or_return
 	if len(pixels) < ft.width * ft.height * 4 do return .Invalid
 	if ft.animated {
 		a: Animation
-		init_animation(&a, data, pool, allocator) or_return
+		init_animation(&a, data, allocator) or_return
 		defer destroy_animation(&a)
 		frame := next_frame(&a) or_return
 		copy(pixels, frame.pixels)
@@ -256,7 +261,7 @@ decode_into :: proc(data: []u8, pixels: []u8, pool: ^work.Pool = nil, allocator 
 	f, found := find_frame(body)
 	if !found || !bitstream_size(&f) do return .Invalid
 	if f.width != ft.width || f.height != ft.height do return .Invalid
-	return frame_into(&f, pixels, pool, allocator)
+	return frame_into(&f, pixels, allocator)
 }
 
 // A lossy still image's planes as decoded, before conversion to RGB: Y, U
@@ -286,10 +291,10 @@ destroy_image :: proc(img: ^Image, allocator := context.allocator) {
 }
 
 @(private)
-decode_frame :: proc(f: ^Frame_Chunks, pool: ^work.Pool, allocator: Allocator) -> (img: Image, err: Error) {
+decode_frame :: proc(f: ^Frame_Chunks, allocator: Allocator) -> (img: Image, err: Error) {
 	pixels, perr := make([]u8, f.width * f.height * 4, allocator)
 	if perr != nil do return {}, .Out_Of_Memory
-	if err = frame_into(f, pixels, pool, allocator); err != .None {
+	if err = frame_into(f, pixels, allocator); err != .None {
 		delete(pixels, allocator)
 		return {}, err
 	}
@@ -298,7 +303,7 @@ decode_frame :: proc(f: ^Frame_Chunks, pool: ^work.Pool, allocator: Allocator) -
 
 // A frame's RGBA into `pixels` (f.width * f.height * 4 bytes).
 @(private)
-frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, pool: ^work.Pool, allocator: Allocator) -> Error {
+frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, allocator: Allocator) -> Error {
 	if f.lossless {
 		// Decoded into `pixels` as ARGB words, then made RGBA bytes in place.
 		out := slice.reinterpret([]u32, pixels)
@@ -316,7 +321,7 @@ frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, pool: ^work.Pool, allocator: 
 	}
 	defer delete(alpha, allocator)
 	if yuv.width * yuv.height * 4 > len(pixels) do return .Invalid
-	if yuv_to_rgba(&yuv, alpha, pixels, pool) do return .Stopped
+	if yuv_to_rgba(&yuv, alpha, pixels) do return .Stopped
 	return .None
 }
 
@@ -376,9 +381,9 @@ unfilter_alpha :: proc(a: []u8, width, height: int, filter: u8) {
 // upsampled by 9-3-3-1 weights (each output pixel from its four nearest
 // chroma samples). A row's chroma is upsampled first, then the pixels are
 // converted in one flat loop the compiler vectorizes. Rows are independent:
-// they run on the pool.
+// they run on the caller's lanes.
 @(private)
-yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^work.Pool) -> (stopped: bool) {
+yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8) -> (stopped: bool) {
 	Job :: struct {
 		f:     ^Yuv,
 		alpha: []u8,
@@ -398,7 +403,7 @@ yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^work.Pool) -> (stopp
 		convert_row(f.y[y * f.y_stride:][:f.width], u_row[:f.width], v_row[:f.width], a, dst)
 	}
 	job := Job{f, alpha, out, 0}
-	rows :: proc(data: rawptr, _, _: int) {
+	rows :: proc(data: rawptr) {
 		job := (^Job)(data)
 		u_row, v_row: [16384]u8 // the widest image
 		for !work.stopped() {
@@ -407,7 +412,7 @@ yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8, pool: ^work.Pool) -> (stopp
 			convert_row_at(job, u_row[:], v_row[:], y)
 		}
 	}
-	work.lanes(pool, f.height >= 64 ? f.height : 1, rows, &job)
+	common.lanes_run(f.height >= 64 ? f.height : 1, rows, &job)
 	return work.stopped()
 }
 

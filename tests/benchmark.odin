@@ -1,5 +1,4 @@
 package main
-import work "deps:oplat/work"
 import avc_enc "../video/h264/encoder"
 import "core:fmt"
 import "core:mem"
@@ -39,10 +38,8 @@ main :: proc() {
 	frame_bytes := w * h * 3 / 2
 	if len(data) % frame_bytes != 0 ||
 	   frames > len(data) / frame_bytes {fmt.eprintln("incomplete input frames"); os.exit(1)}
-	pool: work.Pool
-	if workers > 1 do work.pool_init(&pool, workers - 1)
-	defer if workers > 1 do work.pool_destroy(&pool)
-	if err := benchmark_support.pin_video_cpus(workers > 1 ? &pool : nil, workers);
+	if benchmark_support.on_lanes(workers, main) do return
+	if err := benchmark_support.pin_video_cpus(workers);
 	   err != .None {
 		fmt.eprintln(benchmark_support.pin_error_description(err)); os.exit(2)
 	}
@@ -86,7 +83,6 @@ main :: proc() {
 				w / 2,
 				frame % 15 == 0,
 				&out,
-				workers > 1 ? &pool : nil,
 			)
 			frame_times[rep * frames + frame] = time.duration_milliseconds(time.tick_since(start))
 			if err != .None {fmt.eprintln(err); os.exit(1)}

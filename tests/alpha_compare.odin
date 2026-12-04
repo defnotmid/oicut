@@ -7,7 +7,7 @@
 //   /tmp/oicut-alpha-compare FIXTURE.mov|webm [ORACLE.yuv] [THREADS]
 package alpha_compare
 
-import work "deps:oplat/work"
+import benchmark_support "support"
 import mp4 "../container/mp4"
 import webm "../container/webm"
 import prores "../video/prores/decoder"
@@ -17,8 +17,6 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 
-pool: work.Pool
-work_pool: ^work.Pool
 
 Stats :: struct {
 	max_diff:      int,
@@ -32,10 +30,7 @@ main :: proc() {
 	oracle_path := len(os.args) > 2 && os.args[2] != "-" ? os.args[2] : strings.concatenate({base, ".yuv"})
 	if len(os.args) > 3 {
 		threads, _ := strconv.parse_int(os.args[3])
-		if threads > 1 {
-			work.pool_init(&pool, threads - 1)
-			work_pool = &pool
-		}
+		if benchmark_support.on_lanes(threads, main) do return
 	}
 	oracle, read_err := os.read_entire_file(oracle_path, context.allocator)
 	if read_err != nil {fmt.eprintln("cannot read", oracle_path); os.exit(2)}
@@ -53,7 +48,7 @@ main :: proc() {
 	for t, i in r.tracks do if t.codec == .ProRes && video < 0 do video = i
 	if video < 0 {fmt.eprintln("no ProRes track"); os.exit(1)}
 	d: prores.Decoder
-	prores.init_decoder(&d, work_pool)
+	prores.init_decoder(&d)
 	for i in 0 ..< len(r.tracks[video].samples) {
 		p, e := mp4.read_sample(&r, video, i)
 		if e != .None {fmt.eprintln("sample", i, e); os.exit(1)}
@@ -109,8 +104,8 @@ compare_vp9 :: proc(path: string, oracle: []u8, stats: ^[4]Stats) -> (frames, at
 	for t, i in r.tracks do if t.codec == .VP9 && video < 0 do video = i
 	if video < 0 {fmt.eprintln("no VP9 track"); os.exit(1)}
 	colour, alpha: vp9.Decoder
-	vp9.init_decoder(&colour, work_pool)
-	vp9.init_decoder(&alpha, work_pool)
+	vp9.init_decoder(&colour)
+	vp9.init_decoder(&alpha)
 	sample_value :: proc(p: vp9.Picture, plane, x, y: int) -> int {
 		if p.bit_depth == 8 do return int(p.planes8[plane][y * p.strides[plane] + x])
 		return int(p.planes16[plane][y * p.strides[plane] + x])
