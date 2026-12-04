@@ -19,8 +19,9 @@ value_for :: #force_inline proc(value: u64) -> u64 {
 	return (value * 0x9e3779b97f4a7c15) ~ (value >> 13)
 }
 
-process_range :: proc(data: rawptr, first, end: int) {
+process_lane :: proc(data: rawptr, lane, lanes: int) {
 	b := cast(^Batch)data
+	first, end := work.lane_range(len(b.input), lane, lanes)
 	input, output := b.input[first:end], b.output[first:end]
 	for value, i in input do output[i] = value_for(value)
 }
@@ -51,7 +52,7 @@ main :: proc() {
 	times: [7]f64
 	for &elapsed in times {
 		start := time.tick_now()
-		for _ in 0 ..< maps do work.run(&p, count, process_range, &b)
+		for _ in 0 ..< maps do work.lanes(&p, count, process_lane, &b)
 		elapsed = time.duration_milliseconds(time.tick_since(start))
 		for value, i in b.input do assert(b.output[i] == value_for(value))
 	}

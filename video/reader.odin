@@ -15,6 +15,7 @@ import mediafoundation "../media/mediafoundation"
 import native "../media/native"
 import videotoolbox "../media/videotoolbox"
 import vulkan "../media/vulkan"
+import work "deps:oplat/work"
 import prores "./prores"
 
 Reader_Config :: struct {
@@ -700,6 +701,8 @@ Convert_Job :: struct {
 	gbr:          bool,
 	// The decoded colour is premultiplied and straight RGBA is wanted.
 	unpremultiply: bool,
+	bands:         int,
+	next:          int,
 }
 
 // Sets the job's alpha for output premultiplied or straight, as
@@ -714,33 +717,40 @@ set_alpha :: proc(job: ^Convert_Job, want: Alpha_Plane, premultiplied_source: bo
 }
 
 @(private)
-convert_bands :: proc(data: rawptr, first, end: int) {
-	job := (^Convert_Job)(data)
+convert_band :: proc(job: ^Convert_Job, band: int) {
 	f := &job.frame
 	sx, sy := media.chroma_subsampling(f.chroma)
 	shift_x, shift_y := uint(sx >> 1), uint(sy >> 1)
-	for band in first ..< end {
-		y0 := band * CONVERT_BAND
-		rows := min(CONVERT_BAND, f.height - y0)
-		planes: [3][]u8
-		strides: [3]int
-		for i in 0 ..< 3 {
-			if i > 0 && f.chroma == .Monochrome do break
-			row := i == 0 ? y0 : y0 >> shift_y
-			strides[i] = f.planes[i].stride
-			planes[i] = f.planes[i].data[row * strides[i]:]
-		}
-		alpha := job.alpha
-		if len(alpha.data) > 0 do alpha.data = alpha.data[y0 * alpha.stride:]
-		dst := job.dst[y0 * f.width * 4:]
-		if job.gbr {
-			gbr_to_rgba(planes, strides, f.width, rows, f.storage_bits, f.bit_depth, alpha, dst, f.width * 4)
-		} else if job.tone != nil {
-			hdr_to_rgba(planes, strides, f.width, rows, f.storage_bits, shift_x, shift_y, job.tone, dst, f.width * 4, alpha, f.bit_depth)
-		} else {
-			yuv_to_rgba(planes, strides, f.width, rows, f.storage_bits, shift_x, shift_y, job.coefficients, dst, f.width * 4, alpha, f.bit_depth)
-		}
-		if job.unpremultiply do unpremultiply_rgba(dst[:rows * f.width * 4])
+	y0 := band * CONVERT_BAND
+	rows := min(CONVERT_BAND, f.height - y0)
+	planes: [3][]u8
+	strides: [3]int
+	for i in 0 ..< 3 {
+		if i > 0 && f.chroma == .Monochrome do break
+		row := i == 0 ? y0 : y0 >> shift_y
+		strides[i] = f.planes[i].stride
+		planes[i] = f.planes[i].data[row * strides[i]:]
+	}
+	alpha := job.alpha
+	if len(alpha.data) > 0 do alpha.data = alpha.data[y0 * alpha.stride:]
+	dst := job.dst[y0 * f.width * 4:]
+	if job.gbr {
+		gbr_to_rgba(planes, strides, f.width, rows, f.storage_bits, f.bit_depth, alpha, dst, f.width * 4)
+	} else if job.tone != nil {
+		hdr_to_rgba(planes, strides, f.width, rows, f.storage_bits, shift_x, shift_y, job.tone, dst, f.width * 4, alpha, f.bit_depth)
+	} else {
+		yuv_to_rgba(planes, strides, f.width, rows, f.storage_bits, shift_x, shift_y, job.coefficients, dst, f.width * 4, alpha, f.bit_depth)
+	}
+	if job.unpremultiply do unpremultiply_rgba(dst[:rows * f.width * 4])
+}
+
+@(private)
+convert_bands :: proc(data: rawptr, _, _: int) {
+	job := (^Convert_Job)(data)
+	for !work.stopped() {
+		band := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
+		if band >= job.bands do return
+		convert_band(job, band)
 	}
 }
 

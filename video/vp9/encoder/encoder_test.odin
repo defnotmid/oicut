@@ -428,9 +428,6 @@ high_depth_extremes_match_the_decoder :: proc(t: ^testing.T) {
 // next call goes on as if the stopped one had never come.
 @(test)
 stop_drops_the_frame :: proc(t: ^testing.T) {
-	pool: work.Pool
-	work.pool_init(&pool, 3)
-	defer work.pool_destroy(&pool)
 	Call :: struct {
 		e:       ^Encoder,
 		d:       ^decoder.Decoder,
@@ -440,7 +437,7 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 		err:     Error,
 		derr:    decoder.Error,
 	}
-	// As a cancelled job runs it: every map inside claims nothing.
+	// As a cancelled job runs it: nothing inside claims work.
 	stopped :: proc(pool: ^work.Pool, c: ^Call, call: proc(data: rawptr)) {
 		stop := true
 		job := work.Job {
@@ -452,49 +449,54 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 		work.spawn(pool, (^work.Job)(rawptr(&job)), .High)
 		work.join(&job)
 	}
-	a, b: Encoder
-	config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 2, block_log2 = 5, pool = &pool}
-	testing.expect_value(t, init_encoder(&a, config), .None)
-	defer destroy_encoder(&a)
-	testing.expect_value(t, init_encoder(&b, config), .None)
-	defer destroy_encoder(&b)
-	plain, cut: decoder.Decoder
-	decoder.init_decoder(&plain, &pool)
-	defer decoder.destroy_decoder(&plain)
-	decoder.init_decoder(&cut, &pool)
-	defer decoder.destroy_decoder(&cut)
 	input: [3][]u8
 	strides := [3]int{1031, 521, 521}
 	for p in 0 ..< 3 do input[p] = make([]u8, strides[p] * (p == 0 ? 73 : 37))
 	defer for v in input do delete(v)
-	for f in 0 ..< 6 {
-		for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 7 + f * 17) & 255)
-		want, kw, ew := encode_frame(&a, input, strides)
-		testing.expect_value(t, ew, .None)
-		c := Call{e = &b, d = &cut, input = input, strides = strides}
-		if f == 0 || f == 4 {
-			stopped(&pool, &c, proc(data: rawptr) {
-				c := (^Call)(data)
-				_, _, c.err = encode_frame(c.e, c.input, c.strides)
-			})
-			testing.expect_value(t, c.err, Error.Stopped)
-		}
-		got, kg, eg := encode_frame(&b, input, strides)
-		testing.expect_value(t, eg, .None)
-		testing.expect_value(t, kg, kw)
-		if !testing.expect_value(t, string(got), string(want)) do return
+	for threads in ([?]int{1, 2, 4, 8}) {
+		pool: work.Pool
+		work.pool_init(&pool, threads - 1)
+		defer work.pool_destroy(&pool)
+		a, b: Encoder
+		config := Encoder_Config{width = 1025, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 2, block_log2 = 5, pool = &pool}
+		testing.expect_value(t, init_encoder(&a, config), .None)
+		defer destroy_encoder(&a)
+		testing.expect_value(t, init_encoder(&b, config), .None)
+		defer destroy_encoder(&b)
+		plain, cut: decoder.Decoder
+		decoder.init_decoder(&plain, &pool)
+		defer decoder.destroy_decoder(&plain)
+		decoder.init_decoder(&cut, &pool)
+		defer decoder.destroy_decoder(&cut)
+		for f in 0 ..< 6 {
+			for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 7 + f * 17) & 255)
+			want, kw, ew := encode_frame(&a, input, strides)
+			testing.expect_value(t, ew, .None)
+			c := Call{e = &b, d = &cut, input = input, strides = strides}
+			if f == 0 || f == 4 {
+				stopped(&pool, &c, proc(data: rawptr) {
+					c := (^Call)(data)
+					_, _, c.err = encode_frame(c.e, c.input, c.strides)
+				})
+				testing.expect_value(t, c.err, Error.Stopped)
+			}
+			got, kg, eg := encode_frame(&b, input, strides)
+			testing.expect_value(t, eg, .None)
+			testing.expect_value(t, kg, kw)
+			if !testing.expect_value(t, string(got), string(want)) do return
 
-		if f == 1 || f == 5 {
-			c.packet = want
-			stopped(&pool, &c, proc(data: rawptr) {
-				c := (^Call)(data)
-				_, _, c.derr = decoder.decode_packet(c.d, c.packet)
-			})
-			testing.expect_value(t, c.derr, decoder.Error.Stopped)
+			if f == 1 || f == 5 {
+				c.packet = want
+				stopped(&pool, &c, proc(data: rawptr) {
+					c := (^Call)(data)
+					_, _, c.derr = decoder.decode_packet(c.d, c.packet)
+				})
+				testing.expect_value(t, c.derr, decoder.Error.Stopped)
+			}
+			p, ps, pe := decoder.decode_packet(&plain, want)
+			q, qs, qe := decoder.decode_packet(&cut, want)
+			testing.expect(t, pe == .None && qe == .None && ps && qs)
+			for i in 0 ..< 3 do if !testing.expect(t, string(p.planes8[i]) == string(q.planes8[i]), "a stopped decode changed later pictures") do return
 		}
-		p, ps, pe := decoder.decode_packet(&plain, want)
-		q, qs, qe := decoder.decode_packet(&cut, want)
-		testing.expect(t, pe == .None && qe == .None && ps && qs)
-		for i in 0 ..< 3 do if !testing.expect(t, string(p.planes8[i]) == string(q.planes8[i]), "a stopped decode changed later pictures") do return
 	}
 }

@@ -9,6 +9,7 @@ package vp9_decoder
 import work "deps:oplat/work"
 import vp9 ".."
 import common "../../../common"
+import "base:intrinsics"
 import "core:slice"
 
 Error :: enum {
@@ -338,6 +339,7 @@ filter_frame :: proc(d: ^Decoder, $T: typeid) -> (stopped: bool) {
 Tile_Job :: struct {
 	d:     ^Decoder,
 	tiles: []^Tile,
+	next:  int,
 }
 
 @(private)
@@ -376,12 +378,16 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 			t.err = .None
 			rest = rest[size:]
 		}
-		job := Tile_Job{d, d.tiles[:cols]}
+		job := Tile_Job{d, d.tiles[:cols], 0}
 		stopped := false
 		if d.pool != nil && cols > 1 {
-			stopped = work.run(d.pool, cols, run_tiles, &job)
+			work.lanes(d.pool, cols, run_tiles, &job)
+			stopped = work.stopped()
 		} else {
-			run_tiles(&job, 0, cols)
+			for t in job.tiles {
+				if d.bit_depth == 8 do decode_tile(t, u8)
+				else do decode_tile(t, u16)
+			}
 		}
 		for t in d.tiles[:cols] {
 			if t.err != .None {
@@ -397,9 +403,12 @@ decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
 }
 
 @(private)
-run_tiles :: proc(data: rawptr, first, end: int) {
+run_tiles :: proc(data: rawptr, _, _: int) {
 	job := (^Tile_Job)(data)
-	for t in job.tiles[first:end] {
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
+		if i >= len(job.tiles) do return
+		t := job.tiles[i]
 		if job.d.bit_depth == 8 {
 			decode_tile(t, u8)
 		} else {

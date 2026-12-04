@@ -57,16 +57,20 @@ deblock_test_schedule :: proc(enc: ^Encoder, frame: ^Frame, schedule: int) {
 		enc   = enc,
 		frame = frame,
 	}
-	for task in ([2]work.Range_Proc{deblock_vertical_range, deblock_horizontal_range}) {
+	for vertical in ([2]bool{true, false}) {
 		count := enc.ctu_rows
+		run_pass :: proc(rows: ^Deblock_Rows, first, end: int, vertical: bool) {
+			if vertical do deblock_rows(rows, first, end, true)
+			else do deblock_rows(rows, first, end, false)
+		}
 		if schedule == 1 {
 			// The horizontal lane can write above its nominal CTU rectangle;
 			// the edge support proof must still hold.
-			for row := count - 1; row >= 0; row -= 1 do task(&rows, row, row + 1)
+			for row := count - 1; row >= 0; row -= 1 do run_pass(&rows, row, row + 1, vertical)
 		} else {
 			mid := count / 2
-			if mid < count do task(&rows, mid, count)
-			if mid > 0 do task(&rows, 0, mid)
+			if mid < count do run_pass(&rows, mid, count, vertical)
+			if mid > 0 do run_pass(&rows, 0, mid, vertical)
 		}
 	}
 }
@@ -278,5 +282,56 @@ test_deblock_on_a_pool_matches_raster :: proc(t: ^testing.T) {
 			}
 		}
 		for value, index in storage.cells do testing.expect_value(t, value, storage.cells_before[index])
+	}
+}
+
+@(test)
+test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
+	Call :: struct {
+		enc:              ^Encoder,
+		y, u, v:          [^]Sample,
+		y_stride, c_stride: int,
+		out:              ^[dynamic]u8,
+		err:              Error,
+	}
+	W, H :: 128, 128
+	y := make([]Sample, W * H)
+	u := make([]Sample, (W / 2) * (H / 2))
+	v := make([]Sample, (W / 2) * (H / 2))
+	defer {delete(y); delete(u); delete(v)}
+	for &p, i in y do p = Sample((i * 7 + 13) & 255)
+	for &p, i in u do p = Sample((i * 5 + 120) & 255)
+	for &p, i in v do p = Sample((i * 3 + 130) & 255)
+
+	enc := new(Encoder)
+	defer free(enc)
+	for threads in ([?]int{1, 2, 4, 8}) {
+		pool: work.Pool
+		work.pool_init(&pool, threads - 1)
+		defer work.pool_destroy(&pool)
+		enc^ = {}
+		init_encoder(enc, Config{width = W, height = H, bit_depth = 8, qp = 26, deblock = true, tiles_cols = 2, tiles_rows = 2, pool = &pool})
+		defer destroy_encoder(enc)
+		out: [dynamic]u8
+		defer delete(out)
+		testing.expect_value(t, encode_frame(enc, raw_data(y), raw_data(u), raw_data(v), W, W / 2, &out), Error.None)
+		before_len := len(out)
+		stop := true
+		c := Call{enc = enc, y = raw_data(y), u = raw_data(u), v = raw_data(v), y_stride = W, c_stride = W / 2, out = &out}
+		job := work.Job {
+			procedure = proc(data: rawptr) {
+				c := (^Call)(data)
+				c.err = encode_frame(c.enc, c.y, c.u, c.v, c.y_stride, c.c_stride, c.out)
+			},
+			data = &c,
+			stop = &stop,
+		}
+		work.spawn(&pool, (^work.Job)(rawptr(&job)), .High)
+		work.join(&job)
+		testing.expect_value(t, c.err, Error.Stopped)
+		testing.expect_value(t, len(out), before_len)
+		testing.expect_value(t, encode_frame(enc, raw_data(y), raw_data(u), raw_data(v), W, W / 2, &out), Error.Stopped)
+		testing.expect_value(t, flush_encoder(enc, &out), Error.Stopped)
+		testing.expect_value(t, len(out), before_len)
 	}
 }

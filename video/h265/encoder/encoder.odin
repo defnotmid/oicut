@@ -2,6 +2,7 @@ package h265_encoder
 
 import work "deps:oplat/work"
 import common "../../../common"
+import "base:intrinsics"
 import "core:math"
 import "core:mem"
 
@@ -861,38 +862,50 @@ Tile_Task :: struct {
 }
 
 @(private)
-tile_search_range :: proc(data: rawptr, first, end: int) {
-	tasks := (cast(^[]Tile_Task)data)^
-	for &task, local in tasks[first:end] {
-		i := first + local
-		enc := task.enc
+Tile_Search_Batch :: struct {
+	tasks: []Tile_Task,
+	next:  int,
+}
 
-		// Each tile owns its persistent trial buffer. The stack clone carries
-		// that descriptor while shared reconstruction and CU writes stay in
-		// this tile's disjoint region; no range callback allocates scratch.
-		e := enc^
-		clear(&task.trial_buf)
-		e.trial_buf = task.trial_buf
-		common.init_bit_writer(&e.trial_buf)
-		e.trial_writer = common.Bit_Writer {
-			buf = &e.trial_buf,
-		}
-		init_contexts(&e.trial_cabac, u32(enc.qp), enc.slice_type)
-		e.trial_cabac.transform_skip_enabled = enc.config.tskip
-		e.trial_cabac.stream = &e.trial_writer
-		cabac_start(&e.trial_cabac)
+@(private)
+search_tile :: proc(task: ^Tile_Task, i: int) {
+	enc := task.enc
 
-		for ts in int(enc.tile_ts0[i]) ..< int(enc.tile_ts0[i + 1]) {
-			rs := int(e.rs_of[ts])
-			x := rs % enc.ctu_cols * CTU_WIDTH
-			y := rs / enc.ctu_cols * CTU_WIDTH
-			if enc.config.rqt {
-				decide_cu(true, &e, x, y, 0, &e.trial_cabac)
-			} else {
-				decide_cu(false, &e, x, y, 0, &e.trial_cabac)
-			}
-			cabac_bin_trm(&e.trial_cabac, ts == task.ctu_total - 1 ? 1 : 0)
+	// Each tile owns its persistent trial buffer. The stack clone carries
+	// that descriptor while shared reconstruction and CU writes stay in
+	// this tile's disjoint region; no lane allocates scratch.
+	e := enc^
+	clear(&task.trial_buf)
+	e.trial_buf = task.trial_buf
+	common.init_bit_writer(&e.trial_buf)
+	e.trial_writer = common.Bit_Writer {
+		buf = &e.trial_buf,
+	}
+	init_contexts(&e.trial_cabac, u32(enc.qp), enc.slice_type)
+	e.trial_cabac.transform_skip_enabled = enc.config.tskip
+	e.trial_cabac.stream = &e.trial_writer
+	cabac_start(&e.trial_cabac)
+
+	for ts in int(enc.tile_ts0[i]) ..< int(enc.tile_ts0[i + 1]) {
+		rs := int(e.rs_of[ts])
+		x := rs % enc.ctu_cols * CTU_WIDTH
+		y := rs / enc.ctu_cols * CTU_WIDTH
+		if enc.config.rqt {
+			decide_cu(true, &e, x, y, 0, &e.trial_cabac)
+		} else {
+			decide_cu(false, &e, x, y, 0, &e.trial_cabac)
 		}
+		cabac_bin_trm(&e.trial_cabac, ts == task.ctu_total - 1 ? 1 : 0)
+	}
+}
+
+@(private)
+tile_search_lane :: proc(data: rawptr, _, _: int) {
+	b := (^Tile_Search_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.tasks) do return
+		search_tile(&b.tasks[i], i)
 	}
 }
 
@@ -902,11 +915,13 @@ search_tiles :: proc(enc: ^Encoder) -> (stopped: bool) {
 	pool := enc.config.pool
 
 	if pool == nil {
-		tile_search_range(&tasks, 0, len(tasks))
+		for &task, i in tasks do search_tile(&task, i)
 		return false
 	}
 
-	return work.run(pool, len(tasks), tile_search_range, &tasks)
+	batch := Tile_Search_Batch{tasks = tasks}
+	work.lanes(pool, len(tasks), tile_search_lane, &batch)
+	return work.stopped()
 }
 
 // tile_at_ts is the tile number of the coding tree block at tile-scan index ts.

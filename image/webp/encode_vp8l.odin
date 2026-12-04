@@ -226,11 +226,15 @@ encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int
 		blocks_x, blocks_y := subsample(width, PREDICTOR_BITS), subsample(height, PREDICTOR_BITS)
 		modes := sized(e, &e.modes, blocks_x * blocks_y)
 		if e.failed do return .Out_Of_Memory
-		job := Predict_Job{argb, coded, modes, &e.log2, width, height, blocks_x}
+		job := Predict_Job{argb, coded, modes, &e.log2, width, height, blocks_x, blocks_y, 0}
 		if pool != nil && blocks_y > 1 {
-			if work.run(pool, blocks_y, predict_block_rows, &job) do return .Stopped
+			work.lanes(pool, blocks_y, predict_block_rows_lane, &job)
+			if work.stopped() do return .Stopped
 		} else {
-			predict_block_rows(&job, 0, blocks_y)
+			SIZE :: 1 << PREDICTOR_BITS
+			trial: [SIZE * SIZE]u32 = ---
+			counts: [4][256]u16
+			for by in 0 ..< blocks_y do predict_block_row(&job, trial[:], &counts, by)
 		}
 		put_bits(w, 1, 1)
 		put_bits(w, u32(Transform_Kind.Predictor), 2)
@@ -335,71 +339,79 @@ pack_indices :: proc(packed, argb: []u32, width, height: int, palette: []u32, bi
 
 @(private)
 Predict_Job :: struct {
-	src:      []u32, // green-subtracted pixels
-	residual: []u32,
-	modes:    []u32, // per block: 0xff000000 | mode << 8
-	log2:     ^[1 << (2 * PREDICTOR_BITS) + 1]u32,
-	width:    int,
-	height:   int,
-	blocks_x: int,
+	src:                []u32, // green-subtracted pixels
+	residual:           []u32,
+	modes:              []u32, // per block: 0xff000000 | mode << 8
+	log2:               ^[1 << (2 * PREDICTOR_BITS) + 1]u32,
+	width, height:      int,
+	blocks_x, blocks_y: int,
+	next:               int,
 }
 
-// Chooses each block's predictor and writes its rows' residuals. The first
-// row predicts from the left and the first column from above, whatever the
-// mode, as the decoder does.
 @(private)
-predict_block_rows :: proc(data: rawptr, first, end: int) #no_bounds_check {
+predict_block_rows_lane :: proc(data: rawptr, _, _: int) {
 	j := (^Predict_Job)(data)
-	width := j.width
 	SIZE :: 1 << PREDICTOR_BITS
 	trial: [SIZE * SIZE]u32 = ---
 	counts: [4][256]u16
-	for by in first ..< end {
-		y0, y1 := by * SIZE, min((by + 1) * SIZE, j.height)
+	for !work.stopped() {
+		by := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+		if by >= j.blocks_y do return
+		predict_block_row(j, trial[:], &counts, by)
+	}
+}
+
+// Chooses each block's predictor and writes a block row's residuals. The
+// first row predicts from the left and the first column from above,
+// whatever the mode, as the decoder does.
+@(private)
+predict_block_row :: proc(j: ^Predict_Job, trial: []u32, counts: ^[4][256]u16, by: int) #no_bounds_check {
+	width := j.width
+	SIZE :: 1 << PREDICTOR_BITS
+	y0, y1 := by * SIZE, min((by + 1) * SIZE, j.height)
+	for bx in 0 ..< j.blocks_x {
+		x0, x1 := max(bx * SIZE, 1), min((bx + 1) * SIZE, width)
+		best, best_score := 0, u64(0)
+		if x0 < x1 do for mode in 0 ..< 14 {
+			n := 0
+			for y in max(y0, 1) ..< y1 {
+				predict_run(mode, j.src, trial[n:], y * width + x0, y * width + x1, width)
+				n += x1 - x0
+			}
+			// The sum of n log2 n over the residuals' counts: the higher,
+			// the lower their entropy.
+			for r in trial[:n] {
+				counts[0][r >> 24] += 1
+				counts[1][(r >> 16) & 0xff] += 1
+				counts[2][(r >> 8) & 0xff] += 1
+				counts[3][r & 0xff] += 1
+			}
+			score: u64
+			for r in trial[:n] {
+				score += u64(j.log2[counts[0][r >> 24]]) + u64(j.log2[counts[1][(r >> 16) & 0xff]])
+				score += u64(j.log2[counts[2][(r >> 8) & 0xff]]) + u64(j.log2[counts[3][r & 0xff]])
+			}
+			for r in trial[:n] {
+				counts[0][r >> 24] = 0
+				counts[1][(r >> 16) & 0xff] = 0
+				counts[2][(r >> 8) & 0xff] = 0
+				counts[3][r & 0xff] = 0
+			}
+			if score > best_score do best, best_score = mode, score
+		}
+		j.modes[by * j.blocks_x + bx] = 0xff000000 | u32(best) << 8
+	}
+	for y in y0 ..< y1 {
+		row := y * width
+		if y == 0 {
+			j.residual[0] = sub_pixels(j.src[0], 0xff000000)
+			predict_run(1, j.src, j.residual[1:], 1, width, width)
+			continue
+		}
+		j.residual[row] = sub_pixels(j.src[row], j.src[row - width])
 		for bx in 0 ..< j.blocks_x {
 			x0, x1 := max(bx * SIZE, 1), min((bx + 1) * SIZE, width)
-			best, best_score := 0, u64(0)
-			if x0 < x1 do for mode in 0 ..< 14 {
-				n := 0
-				for y in max(y0, 1) ..< y1 {
-					predict_run(mode, j.src, trial[n:], y * width + x0, y * width + x1, width)
-					n += x1 - x0
-				}
-				// The sum of n log2 n over the residuals' counts: the higher,
-				// the lower their entropy.
-				for r in trial[:n] {
-					counts[0][r >> 24] += 1
-					counts[1][(r >> 16) & 0xff] += 1
-					counts[2][(r >> 8) & 0xff] += 1
-					counts[3][r & 0xff] += 1
-				}
-				score: u64
-				for r in trial[:n] {
-					score += u64(j.log2[counts[0][r >> 24]]) + u64(j.log2[counts[1][(r >> 16) & 0xff]])
-					score += u64(j.log2[counts[2][(r >> 8) & 0xff]]) + u64(j.log2[counts[3][r & 0xff]])
-				}
-				for r in trial[:n] {
-					counts[0][r >> 24] = 0
-					counts[1][(r >> 16) & 0xff] = 0
-					counts[2][(r >> 8) & 0xff] = 0
-					counts[3][r & 0xff] = 0
-				}
-				if score > best_score do best, best_score = mode, score
-			}
-			j.modes[by * j.blocks_x + bx] = 0xff000000 | u32(best) << 8
-		}
-		for y in y0 ..< y1 {
-			row := y * width
-			if y == 0 {
-				j.residual[0] = sub_pixels(j.src[0], 0xff000000)
-				predict_run(1, j.src, j.residual[1:], 1, width, width)
-				continue
-			}
-			j.residual[row] = sub_pixels(j.src[row], j.src[row - width])
-			for bx in 0 ..< j.blocks_x {
-				x0, x1 := max(bx * SIZE, 1), min((bx + 1) * SIZE, width)
-				if x0 < x1 do predict_run(int(j.modes[by * j.blocks_x + bx] >> 8) & 0xf, j.src, j.residual[row + x0:], row + x0, row + x1, width)
-			}
+			if x0 < x1 do predict_run(int(j.modes[by * j.blocks_x + bx] >> 8) & 0xf, j.src, j.residual[row + x0:], row + x0, row + x1, width)
 		}
 	}
 }

@@ -117,10 +117,8 @@ test_reference_prediction :: proc() {
 	buffer := &state.curr.buf
 	for row in 0 ..< 48 do for column in 0 ..< 64 do buffer.y[row * buffer.y_stride + column] = u8(next_random(&random_state))
 	h264.expand_picture(buffer)
-	avc_enc.prepare_reference_interpolation_range(
-		raw_data(state.slices),
-		0,
-		state.frame.num_slices,
+	avc_enc.prepare_reference_interpolation_slices(
+		state.slices[:state.frame.num_slices],
 	)
 	for width in ([3]int{4, 8, 16}) do for height in ([3]int{4, 8, 16}) {
 		for position in ([5][2]int{{0, 0}, {48, 32}, {16, 16}, {-50, -50}, {100, 100}}) do for horizontal in i16(0) ..< 4 do for vertical in i16(0) ..< 4 {

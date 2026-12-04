@@ -32,7 +32,7 @@ pin_video_cpus :: proc(pool: ^work.Pool, workers: int) -> Pin_Error {
 	cpus, present := os.lookup_env("VIDEO_CPUS", context.allocator)
 	defer delete(cpus)
 	if !present do return .None
-	if pool == nil && workers != 1 do return .Slot_Mapping
+	if (pool == nil && workers != 1) || (pool != nil && work.lane_count(pool) != workers) do return .Slot_Mapping
 
 	request: Pin_Request
 	bytes, affinity_error := linux.sched_getaffinity(0, size_of(request.allowed), &request.allowed)

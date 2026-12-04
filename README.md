@@ -94,8 +94,8 @@ Requirements:
 - For hardware video, a Vulkan driver with Vulkan Video (loaded at runtime;
   without one the native codecs are used) or macOS VideoToolbox. Without
   `-define:OICUT_PATENTED=true`, H.264 and H.265 have only these.
-- The viewer runs on [oplat](https://github.com/defnotmid/oplat) v0.1.12 (its window, GPU and
-  audio packages), checked out beside oicut:
+- Parallelism (`work.Pool`, `work.lanes`) and `viewer` use
+  [oplat](https://github.com/defnotmid/oplat) v0.1.17 (checked out beside oicut):
   `odin build viewer -collection:deps=.. -o:speed && ./viewer.bin FILE`.
 
 Unit tests run with `odin test`, for example `odin test video/vp9/encoder`.

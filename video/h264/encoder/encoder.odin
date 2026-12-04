@@ -3,9 +3,9 @@ package h264_encoder
 import work "deps:oplat/work"
 import h264 ".."
 
+import "base:intrinsics"
 import "core:math"
 import "core:mem"
-import "core:slice"
 
 // ---------------------------------------------------------------------------
 // Encoder: Constrained Baseline, CAVLC, I and P pictures
@@ -544,9 +544,11 @@ advance_encode_frame :: proc(
 		for &task in slices do task.work_limit = min(task.next_macroblock + macroblocks_per_slice, task.first_macroblock + task.macroblock_count)
 		if pool != nil {
 			// Slices a stop skipped resume at the next advance.
-			if work.run(pool, len(slices), slice_encode_range, raw_data(slices)) do return false, .Stopped
+			batch := Slice_Batch{slices = slices}
+			work.lanes(pool, len(slices), slice_encode_lane, &batch)
+			if work.stopped() do return false, .Stopped
 		} else {
-			slice_encode_range(raw_data(slices), 0, len(slices))
+			for &task in slices do encode_slice_task(&task)
 		}
 		for &task in slices do if task.next_macroblock < task.first_macroblock + task.macroblock_count do return false, .None
 		state.frame.phase = .Filtering
@@ -561,9 +563,11 @@ advance_encode_frame :: proc(
 	}
 	if pool != nil {
 		// Interpolation reads only the filtered picture: a stopped one reruns.
-		if work.run(pool, len(slices), prepare_reference_interpolation_range, raw_data(slices)) do return false, .Stopped
+		batch := Slice_Batch{slices = slices}
+		work.lanes(pool, len(slices), prepare_reference_interpolation_lane, &batch)
+		if work.stopped() do return false, .Stopped
 	} else {
-		prepare_reference_interpolation_range(raw_data(slices), 0, len(slices))
+		prepare_reference_interpolation_slices(slices)
 	}
 	state.frame.phase = .Ready
 	return true, .None
@@ -646,8 +650,20 @@ cancel_encode_frame :: proc(state: ^Encoder_State) -> Error {
 	return .None
 }
 
-slice_encode_range :: proc(data: rawptr, first, end: int) {
-	// The synchronous map keeps the preallocated task storage alive, and each
-	// worker owns a contiguous range of independent bitstream slices.
-	for &task in slice.from_ptr(cast([^]Slice_Task)data, end)[first:end] do encode_slice_task(&task)
+@(private)
+Slice_Batch :: struct {
+	slices: []Slice_Task,
+	next:   int,
+}
+
+@(private)
+slice_encode_lane :: proc(data: rawptr, _, _: int) {
+	// The synchronous lanes call keeps the preallocated task storage alive, and
+	// each claim owns one independent bitstream slice.
+	b := (^Slice_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.slices) do return
+		encode_slice_task(&b.slices[i])
+	}
 }

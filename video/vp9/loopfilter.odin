@@ -109,14 +109,12 @@ Filter_Wavefront :: struct($T: typeid) {
 }
 
 // Filters every superblock of the frame. Without a pool that is raster order
-// on the caller. On a pool it is one run: each range's callback claims
+// on the caller. On a pool it is one `work.lanes` call: each lane claims
 // superblock rows in order and filters (r, c) once row r - 1 has finished
 // column min(c + 1, sb_cols - 1), spinning until it has. A claimed row always
-// has a running owner and row 0 waits for nothing, so the run finishes on any
-// pool, also when one range runs every row. Its ranges are not independent
-// items: the count only says how many rows can be in progress at once, which
-// is (sb_cols + 1) / 2 since each row trails the one above by two columns.
-// stopped: a stop (oplat:work) skipped ranges, and rows may be unfiltered.
+// finishes before claiming stops, and row 0 waits for nothing, so the lanes
+// terminate on any pool, also when one lane runs every row. stopped: a stop
+// (oplat:work) skipped rows, and rows may be unfiltered.
 loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool: ^work.Pool) -> (stopped: bool) {
 	if pool == nil || sb_rows <= 1 {
 		for r in 0 ..< sb_rows do for c in 0 ..< sb_cols do loop_filter_superblock(f, r, c)
@@ -133,7 +131,7 @@ loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool
 	}
 	run :: proc(data: rawptr, _, _: int) {
 		w := (^Filter_Wavefront(T))(data)
-		for {
+		for !work.stopped() {
 			r := intrinsics.atomic_add_explicit(&w.next_row, 1, .Relaxed)
 			if r >= w.sb_rows do return
 			for c in 0 ..< w.sb_cols {
@@ -146,7 +144,8 @@ loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int, pool
 			}
 		}
 	}
-	return work.run(pool, min(sb_rows, (sb_cols + 1) / 2), run, &job)
+	work.lanes(pool, min(sb_rows, (sb_cols + 1) / 2), run, &job)
+	return work.stopped()
 }
 
 @(private)

@@ -45,19 +45,42 @@ MAX_WORKERS :: 64
 
 // Runs task(data, slot) once for each slot 0 ..< slots, each on a thread of
 // its own: the caller and the slots - 1 threads of a pool made with
-// work.pool_init(pool, slots - 1). Each range waits until every slot has
-// run, so no thread takes a second one.
+// work.pool_init(pool, slots - 1). Each worker holds its thread at a barrier
+// until every slot has run so no thread takes a second one.
 on_each_thread :: proc(pool: ^work.Pool, slots: int, task: proc(data: rawptr, slot: int), data: rawptr) {
+	assert(slots >= 1 && slots <= MAX_WORKERS)
+	if pool == nil || slots == 1 {
+		task(data, 0)
+		return
+	}
+	assert(work.lane_count(pool) == slots)
 	Barrier :: struct {
 		task:           proc(data: rawptr, slot: int),
 		data:           rawptr,
 		slots, arrived: int,
 	}
+	Slot_Arg :: struct {
+		barrier: ^Barrier,
+		slot:    int,
+	}
 	b := Barrier{task, data, slots, 0}
-	work.run(pool, slots, proc(p: rawptr, first, end: int) {
-		b := (^Barrier)(p)
-		for slot in first ..< end do b.task(b.data, slot)
-		intrinsics.atomic_add(&b.arrived, end - first)
+	jobs: [MAX_WORKERS]work.Job
+	args: [MAX_WORKERS]Slot_Arg
+	run_slot :: proc(p: rawptr) {
+		a := (^Slot_Arg)(p)
+		b := a.barrier
+		b.task(b.data, a.slot)
+		intrinsics.atomic_add(&b.arrived, 1)
 		for intrinsics.atomic_load(&b.arrived) < b.slots do intrinsics.cpu_relax()
-	}, &b)
+	}
+	for slot in 1 ..< slots {
+		args[slot] = {barrier = &b, slot = slot}
+		jobs[slot] = {procedure = run_slot, data = &args[slot]}
+		// Jobs live on this stack until work.join finishes below.
+		work.spawn(pool, (^work.Job)(rawptr(&jobs[slot])), .High)
+	}
+	task(data, 0)
+	intrinsics.atomic_add(&b.arrived, 1)
+	for intrinsics.atomic_load(&b.arrived) < b.slots do intrinsics.cpu_relax()
+	for slot in 1 ..< slots do work.join(&jobs[slot])
 }

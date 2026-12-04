@@ -8,6 +8,7 @@ package av1_decoder
 
 import work "deps:oplat/work"
 import av1 "../"
+import "base:intrinsics"
 import "core:mem"
 import "core:sync"
 
@@ -710,12 +711,15 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 				data:   []u8,
 				tiles:  []av1.Tile,
 				shared: bool,
+				next:   int,
 				err:    Error,
 			}
 			b := Batch{d = d, h = h, data = data, tiles = tiles, shared = shared}
-			stopped := work.run(d.pool, num_tiles, proc(ctx: rawptr, first, end: int) {
+			work.lanes(d.pool, num_tiles, proc(ctx: rawptr, _, _: int) {
 				b := (^Batch)(ctx)
-				for tile_num in first ..< end {
+				for !work.stopped() {
+					tile_num := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+					if tile_num >= len(b.tiles) do return
 					tile := b.tiles[tile_num]
 					t_end := int(tile.offset) + int(tile.size)
 					if t_end > len(b.data) {
@@ -731,7 +735,7 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 			}, &b)
 			if b.err != .None do return b.err
 			// As on an error, the references stay as they were.
-			if stopped do return .Stopped
+			if work.stopped() do return .Stopped
 			if !h.disable_frame_end_update_cdf && int(h.tile_info.context_update_tile_id) < num_tiles {
 				d.cdfs = d.tile_cdfs[h.tile_info.context_update_tile_id]
 			}

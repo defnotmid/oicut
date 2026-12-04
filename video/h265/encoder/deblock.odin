@@ -1,6 +1,7 @@
 package h265_encoder
 
 import work "deps:oplat/work"
+import "base:intrinsics"
 
 // ---------------------------------------------------------------------------
 // In-loop deblocking filter (H.265 8.7.2), bit-exact with the reference
@@ -524,6 +525,7 @@ deblock_frame :: proc(enc: ^Encoder) -> (stopped: bool) {
 Deblock_Rows :: struct {
 	enc:   ^Encoder,
 	frame: ^Frame,
+	next:  int,
 }
 
 // Same-orientation luma groups read eight samples normal to an edge and
@@ -547,19 +549,28 @@ deblock_rows :: proc(rows: ^Deblock_Rows, first, end: int, $vertical: bool) {
 }
 
 @(private)
-deblock_vertical_range :: proc(data: rawptr, first, end: int) {
-	deblock_rows(cast(^Deblock_Rows)data, first, end, true)
+deblock_lane :: proc(rows: ^Deblock_Rows, $vertical: bool) {
+	for !work.stopped() {
+		cty := intrinsics.atomic_add_explicit(&rows.next, 1, .Relaxed)
+		if cty >= rows.enc.ctu_rows do return
+		deblock_rows(rows, cty, cty + 1, vertical)
+	}
 }
 
 @(private)
-deblock_horizontal_range :: proc(data: rawptr, first, end: int) {
-	deblock_rows(cast(^Deblock_Rows)data, first, end, false)
+deblock_vertical_lane :: proc(data: rawptr, _, _: int) {
+	deblock_lane(cast(^Deblock_Rows)data, true)
+}
+
+@(private)
+deblock_horizontal_lane :: proc(data: rawptr, _, _: int) {
+	deblock_lane(cast(^Deblock_Rows)data, false)
 }
 
 // Apply the in-loop deblocking filter to an arbitrary frame, including the
-// pre-SAO snapshot. The immutable CU grid is shared. A synchronous pool map
-// joins each orientation before the next one reads its filtered samples;
-// the request lives on the caller's stack and no callback allocates.
+// pre-SAO snapshot. The immutable CU grid is shared. A synchronous lanes
+// call joins each orientation before the next one reads its filtered
+// samples; the request lives on the caller's stack and no lane allocates.
 deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) -> (stopped: bool) {
 	rows := Deblock_Rows {
 		enc   = enc,
@@ -572,5 +583,9 @@ deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) -> (stopped: bool) {
 		return false
 	}
 	// A stop (oplat:work) leaves the frame part filtered.
-	return work.run(pool, enc.ctu_rows, deblock_vertical_range, &rows) || work.run(pool, enc.ctu_rows, deblock_horizontal_range, &rows)
+	work.lanes(pool, enc.ctu_rows, deblock_vertical_lane, &rows)
+	if work.stopped() do return true
+	rows.next = 0
+	work.lanes(pool, enc.ctu_rows, deblock_horizontal_lane, &rows)
+	return work.stopped()
 }

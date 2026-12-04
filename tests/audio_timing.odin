@@ -6,6 +6,7 @@ import decoder "../audio/aac/decoder"
 import encoder "../audio/aac/encoder"
 import benchmark_support "support"
 import common "../common"
+import "base:intrinsics"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -197,20 +198,27 @@ run_job :: proc(j: ^Job) {
 	}
 }
 
-run_job_range :: proc(data: rawptr, first, end: int) {
-	jobs := (cast(^[]Job)data)^
-	for &job in jobs[first:end] do run_job(&job)
+Job_Batch :: struct {
+	jobs: []Job,
+	next: int,
+}
+
+run_job_lane :: proc(data: rawptr, _, _: int) {
+	b := (^Job_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.jobs) do return
+		run_job(&b.jobs[i])
+	}
 }
 
 run_jobs :: proc(pool: ^work.Pool, jobs: []Job) {
-	batch := jobs // Local descriptor stays alive until the synchronous join.
 	if pool == nil {
-		run_job_range(&batch, 0, len(batch))
+		for &job in jobs do run_job(&job)
 		return
 	}
-	// One independent stream per item. With count == threads+1, the common
-	// fixed-range owner maps caller/worker slot i to jobs[i] for every round.
-	work.run(pool, len(batch), run_job_range, &batch)
+	batch := Job_Batch{jobs = jobs}
+	work.lanes(pool, len(jobs), run_job_lane, &batch)
 }
 
 main :: proc() {

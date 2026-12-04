@@ -57,6 +57,7 @@ Picture :: struct {
 	alpha_bits: int,
 	rows:       int, // lines of this picture inside the frame
 	output:     Output,
+	next:       int,
 }
 
 // Sample reconstruction: round(idct * scale) + bias, clipped to [min, max].
@@ -152,9 +153,10 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
 			picture.planes[i] = planes[i][parity * widths[i]:]
 		}
 		if d.pool != nil {
-			if work.run(d.pool, len(picture.slices), decode_slices, &picture) do return f, .Stopped
+			work.lanes(d.pool, len(picture.slices), decode_slices, &picture)
+			if work.stopped() do return f, .Stopped
 		} else {
-			decode_slices(&picture, 0, len(picture.slices))
+			for &s in picture.slices do s.err = decode_slice(&picture, &s)
 		}
 		for s in picture.slices do if s.err != .None do return f, s.err
 	}
@@ -173,9 +175,13 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
 }
 
 @(private)
-decode_slices :: proc(data: rawptr, first, end: int) {
+decode_slices :: proc(data: rawptr, _, _: int) {
 	p := (^Picture)(data)
-	for &s in p.slices[first:end] do s.err = decode_slice(p, &s)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&p.next, 1, .Relaxed)
+		if i >= len(p.slices) do return
+		p.slices[i].err = decode_slice(p, &p.slices[i])
+	}
 }
 
 @(private)

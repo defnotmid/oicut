@@ -4,6 +4,7 @@ import work "deps:oplat/work"
 import benchmark_support "support"
 import media "../media"
 import native "../media/native"
+import "base:intrinsics"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -65,17 +66,25 @@ receive :: proc(j: ^Job) {
 	}
 }
 
-run_range :: proc(data: rawptr, first, end: int) {
-	jobs := (^[]Job)(data)
-	for &j in jobs^[first:end] {
+Job_Batch :: struct {
+	jobs: []Job,
+	next: int,
+}
+
+run_lane :: proc(data: rawptr, _, _: int) {
+	b := (^Job_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.jobs) do return
+		j := &b.jobs[i]
 		for packet in j.packets {
 			e := media.decode(&j.session, packet)
 			if e != .None {j.err = e; break}
-			receive(&j)
+			receive(j)
 			if j.err != .None do break
 		}
 		if j.err == .None {
-			if e := media.drain(&j.session); e != .None {j.err = e} else {receive(&j)}
+			if e := media.drain(&j.session); e != .None {j.err = e} else {receive(j)}
 		}
 	}
 }
@@ -161,7 +170,8 @@ main :: proc() {
 		}
 		if round < 7 do init_times[round] = time.duration_milliseconds(time.tick_since(t))
 		t = time.tick_now()
-		work.run(&pool, workers, run_range, &jobs)
+		batch := Job_Batch{jobs = jobs}
+		work.lanes(&pool, workers, run_lane, &batch)
 		if round < 7 do times[round] = time.duration_milliseconds(time.tick_since(t))
 		for &j in jobs {
 			if j.err != .None ||

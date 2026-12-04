@@ -424,102 +424,109 @@ ashr4 :: #force_inline proc "contextless" (v: #simd[4]i32, $n: u32) -> #simd[4]i
 @(private)
 rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int, pool: ^work.Pool) -> (stopped: bool) {
 	Job :: struct {
-		e:            ^Lossy_Encoder,
-		rgba:         []u8,
-		stride, w, h: int,
+		e:                       ^Lossy_Encoder,
+		rgba:                    []u8,
+		stride, w, h, pair_rows: int,
+		next:                    int,
 	}
 	pair_rows := (height + 1) >> 1
-	job := Job{e, rgba, stride, width, height}
-	rows :: proc(data: rawptr, first, end: int) #no_bounds_check {
-		j := (^Job)(data)
+	job := Job{e, rgba, stride, width, height, pair_rows, 0}
+	convert_pair_row :: proc(j: ^Job, py: int) #no_bounds_check {
 		e := j.e
 		w, h, stride := j.w, j.h, j.stride
 		ys, uvs := e.d.y_stride, e.d.uv_stride
 		cw := (w + 1) >> 1
-		for py in first ..< end {
-			y0 := py * 2
-			opaque := u8(0xff)
-			for dy in 0 ..< 2 {
-				y := y0 + dy
-				if y >= h do break
-				srow := j.rgba[y * stride:]
-				yrow := e.src_y[y * ys:]
-				arow := e.alpha_plane[y * w:]
-				x := 0
-				op_vec := (#simd[8]u32)(0xff)
-				for ; x + 8 <= w; x += 8 {
-					raw := intrinsics.unaligned_load((^#simd[32]u8)(&srow[x * 4]))
-					r := cast(#simd[8]u32)simd.swizzle(raw, 0, 4, 8, 12, 16, 20, 24, 28)
-					g := cast(#simd[8]u32)simd.swizzle(raw, 1, 5, 9, 13, 17, 21, 25, 29)
-					b := cast(#simd[8]u32)simd.swizzle(raw, 2, 6, 10, 14, 18, 22, 26, 30)
-					a := cast(#simd[8]u32)simd.swizzle(raw, 3, 7, 11, 15, 19, 23, 27, 31)
-					yv := cast(#simd[8]u8)simd.shr(16839 * r + 33059 * g + 6420 * b + (1 << 15) + (16 << 16), 16)
-					(^[8]u8)(&yrow[x])^ = transmute([8]u8)yv
-					(^[8]u8)(&arow[x])^ = transmute([8]u8)cast(#simd[8]u8)a
-					op_vec &= a
-				}
-				if x > 0 && simd.reduce_and(op_vec) != 0xff do opaque = 0
-				for ; x < w; x += 1 {
-					r, g, b, a := int(srow[x * 4]), int(srow[x * 4 + 1]), int(srow[x * 4 + 2]), srow[x * 4 + 3]
-					yrow[x] = u8((16839 * r + 33059 * g + 6420 * b + (1 << 15) + (16 << 16)) >> 16)
-					arow[x] = a
-					opaque &= a
-				}
+		y0 := py * 2
+		opaque := u8(0xff)
+		for dy in 0 ..< 2 {
+			y := y0 + dy
+			if y >= h do break
+			srow := j.rgba[y * stride:]
+			yrow := e.src_y[y * ys:]
+			arow := e.alpha_plane[y * w:]
+			x := 0
+			op_vec := (#simd[8]u32)(0xff)
+			for ; x + 8 <= w; x += 8 {
+				raw := intrinsics.unaligned_load((^#simd[32]u8)(&srow[x * 4]))
+				r := cast(#simd[8]u32)simd.swizzle(raw, 0, 4, 8, 12, 16, 20, 24, 28)
+				g := cast(#simd[8]u32)simd.swizzle(raw, 1, 5, 9, 13, 17, 21, 25, 29)
+				b := cast(#simd[8]u32)simd.swizzle(raw, 2, 6, 10, 14, 18, 22, 26, 30)
+				a := cast(#simd[8]u32)simd.swizzle(raw, 3, 7, 11, 15, 19, 23, 27, 31)
+				yv := cast(#simd[8]u8)simd.shr(16839 * r + 33059 * g + 6420 * b + (1 << 15) + (16 << 16), 16)
+				(^[8]u8)(&yrow[x])^ = transmute([8]u8)yv
+				(^[8]u8)(&arow[x])^ = transmute([8]u8)cast(#simd[8]u8)a
+				op_vec &= a
 			}
-			e.row_has_alpha[py] = u8(opaque != 0xff)
+			if x > 0 && simd.reduce_and(op_vec) != 0xff do opaque = 0
+			for ; x < w; x += 1 {
+				r, g, b, a := int(srow[x * 4]), int(srow[x * 4 + 1]), int(srow[x * 4 + 2]), srow[x * 4 + 3]
+				yrow[x] = u8((16839 * r + 33059 * g + 6420 * b + (1 << 15) + (16 << 16)) >> 16)
+				arow[x] = a
+				opaque &= a
+			}
+		}
+		e.row_has_alpha[py] = u8(opaque != 0xff)
 
-			y1 := min(y0 + 1, h - 1)
-			r0 := j.rgba[y0 * stride:]
-			r1 := j.rgba[y1 * stride:]
-			urow := e.src_u[py * uvs:]
-			vrow := e.src_v[py * uvs:]
-			cx := 0
-			if opaque == 0xff {
-				for ; cx * 2 + 8 <= w; cx += 4 {
-					t0 := intrinsics.unaligned_load((^#simd[32]u8)(&r0[cx * 8]))
-					t1 := intrinsics.unaligned_load((^#simd[32]u8)(&r1[cx * 8]))
-					r4 := cast(#simd[4]i32)simd.swizzle(t0, 0, 8, 16, 24) + cast(#simd[4]i32)simd.swizzle(t0, 4, 12, 20, 28) +
-					      cast(#simd[4]i32)simd.swizzle(t1, 0, 8, 16, 24) + cast(#simd[4]i32)simd.swizzle(t1, 4, 12, 20, 28)
-					g4 := cast(#simd[4]i32)simd.swizzle(t0, 1, 9, 17, 25) + cast(#simd[4]i32)simd.swizzle(t0, 5, 13, 21, 29) +
-					      cast(#simd[4]i32)simd.swizzle(t1, 1, 9, 17, 25) + cast(#simd[4]i32)simd.swizzle(t1, 5, 13, 21, 29)
-					b4 := cast(#simd[4]i32)simd.swizzle(t0, 2, 10, 18, 26) + cast(#simd[4]i32)simd.swizzle(t0, 6, 14, 22, 30) +
-					      cast(#simd[4]i32)simd.swizzle(t1, 2, 10, 18, 26) + cast(#simd[4]i32)simd.swizzle(t1, 6, 14, 22, 30)
-					u := cast(#simd[4]u8)simd.clamp(ashr4(-9719 * r4 - 19081 * g4 + 28800 * b4 + (1 << 17) + (128 << 18), 18), 0, 255)
-					v := cast(#simd[4]u8)simd.clamp(ashr4(28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18), 18), 0, 255)
-					(^[4]u8)(&urow[cx])^ = transmute([4]u8)u
-					(^[4]u8)(&vrow[cx])^ = transmute([4]u8)v
-				}
+		y1 := min(y0 + 1, h - 1)
+		r0 := j.rgba[y0 * stride:]
+		r1 := j.rgba[y1 * stride:]
+		urow := e.src_u[py * uvs:]
+		vrow := e.src_v[py * uvs:]
+		cx := 0
+		if opaque == 0xff {
+			for ; cx * 2 + 8 <= w; cx += 4 {
+				t0 := intrinsics.unaligned_load((^#simd[32]u8)(&r0[cx * 8]))
+				t1 := intrinsics.unaligned_load((^#simd[32]u8)(&r1[cx * 8]))
+				r4 := cast(#simd[4]i32)simd.swizzle(t0, 0, 8, 16, 24) + cast(#simd[4]i32)simd.swizzle(t0, 4, 12, 20, 28) +
+				      cast(#simd[4]i32)simd.swizzle(t1, 0, 8, 16, 24) + cast(#simd[4]i32)simd.swizzle(t1, 4, 12, 20, 28)
+				g4 := cast(#simd[4]i32)simd.swizzle(t0, 1, 9, 17, 25) + cast(#simd[4]i32)simd.swizzle(t0, 5, 13, 21, 29) +
+				      cast(#simd[4]i32)simd.swizzle(t1, 1, 9, 17, 25) + cast(#simd[4]i32)simd.swizzle(t1, 5, 13, 21, 29)
+				b4 := cast(#simd[4]i32)simd.swizzle(t0, 2, 10, 18, 26) + cast(#simd[4]i32)simd.swizzle(t0, 6, 14, 22, 30) +
+				      cast(#simd[4]i32)simd.swizzle(t1, 2, 10, 18, 26) + cast(#simd[4]i32)simd.swizzle(t1, 6, 14, 22, 30)
+				u := cast(#simd[4]u8)simd.clamp(ashr4(-9719 * r4 - 19081 * g4 + 28800 * b4 + (1 << 17) + (128 << 18), 18), 0, 255)
+				v := cast(#simd[4]u8)simd.clamp(ashr4(28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18), 18), 0, 255)
+				(^[4]u8)(&urow[cx])^ = transmute([4]u8)u
+				(^[4]u8)(&vrow[cx])^ = transmute([4]u8)v
 			}
-			for ; cx < cw; cx += 1 {
-				x0 := cx * 2
-				x1 := min(x0 + 1, w - 1)
-				p00, p10 := r0[x0 * 4:], r0[x1 * 4:]
-				p01, p11 := r1[x0 * 4:], r1[x1 * 4:]
-				a00, a10, a01, a11 := p00[3], p10[3], p01[3], p11[3]
-				r4, g4, b4: int
-				if (a00 & a10 & a01 & a11) == 0xff || (a00 | a10 | a01 | a11) == 0 {
-					r4 = int(p00[0]) + int(p10[0]) + int(p01[0]) + int(p11[0])
-					g4 = int(p00[1]) + int(p10[1]) + int(p01[1]) + int(p11[1])
-					b4 = int(p00[2]) + int(p10[2]) + int(p01[2]) + int(p11[2])
-				} else {
-					sr, sg, sb, n := 0, 0, 0, 0
-					if a00 != 0 {sr += int(p00[0]); sg += int(p00[1]); sb += int(p00[2]); n += 1}
-					if a10 != 0 {sr += int(p10[0]); sg += int(p10[1]); sb += int(p10[2]); n += 1}
-					if a01 != 0 {sr += int(p01[0]); sg += int(p01[1]); sb += int(p01[2]); n += 1}
-					if a11 != 0 {sr += int(p11[0]); sg += int(p11[1]); sb += int(p11[2]); n += 1}
-					r4 = (sr * 4 + n / 2) / n
-					g4 = (sg * 4 + n / 2) / n
-					b4 = (sb * 4 + n / 2) / n
-				}
-				urow[cx] = u8(clamp((-9719 * r4 - 19081 * g4 + 28800 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
-				vrow[cx] = u8(clamp((28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
+		}
+		for ; cx < cw; cx += 1 {
+			x0 := cx * 2
+			x1 := min(x0 + 1, w - 1)
+			p00, p10 := r0[x0 * 4:], r0[x1 * 4:]
+			p01, p11 := r1[x0 * 4:], r1[x1 * 4:]
+			a00, a10, a01, a11 := p00[3], p10[3], p01[3], p11[3]
+			r4, g4, b4: int
+			if (a00 & a10 & a01 & a11) == 0xff || (a00 | a10 | a01 | a11) == 0 {
+				r4 = int(p00[0]) + int(p10[0]) + int(p01[0]) + int(p11[0])
+				g4 = int(p00[1]) + int(p10[1]) + int(p01[1]) + int(p11[1])
+				b4 = int(p00[2]) + int(p10[2]) + int(p01[2]) + int(p11[2])
+			} else {
+				sr, sg, sb, n := 0, 0, 0, 0
+				if a00 != 0 {sr += int(p00[0]); sg += int(p00[1]); sb += int(p00[2]); n += 1}
+				if a10 != 0 {sr += int(p10[0]); sg += int(p10[1]); sb += int(p10[2]); n += 1}
+				if a01 != 0 {sr += int(p01[0]); sg += int(p01[1]); sb += int(p01[2]); n += 1}
+				if a11 != 0 {sr += int(p11[0]); sg += int(p11[1]); sb += int(p11[2]); n += 1}
+				r4 = (sr * 4 + n / 2) / n
+				g4 = (sg * 4 + n / 2) / n
+				b4 = (sb * 4 + n / 2) / n
 			}
+			urow[cx] = u8(clamp((-9719 * r4 - 19081 * g4 + 28800 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
+			vrow[cx] = u8(clamp((28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
 		}
 	}
 	if pool != nil && pair_rows > 1 {
-		if work.run(pool, pair_rows, rows, &job) do return true
+		rows :: proc(data: rawptr, _, _: int) {
+			j := (^Job)(data)
+			for !work.stopped() {
+				py := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+				if py >= j.pair_rows do return
+				convert_pair_row(j, py)
+			}
+		}
+		work.lanes(pool, pair_rows, rows, &job)
+		if work.stopped() do return true
 	} else {
-		rows(&job, 0, pair_rows)
+		for py in 0 ..< pair_rows do convert_pair_row(&job, py)
 	}
 
 	has_alpha := false
@@ -1025,9 +1032,29 @@ dct_alpha_blocks :: proc "contextless" (src, pred: []Block4) -> int #no_bounds_c
 
 @(private)
 analyze_segments :: proc(e: ^Lossy_Encoder, pool: ^work.Pool) -> (stopped: bool) {
-	rows :: proc(data: rawptr, first, end: int) #no_bounds_check {
-		e := (^Lossy_Encoder)(data)
-		src_d := Vp8{
+	Job :: struct {
+		e:    ^Lossy_Encoder,
+		next: int,
+	}
+	analyze_row :: proc(e: ^Lossy_Encoder, src_d: ^Vp8, ws: ^[WORKSPACE]u8, src_y4: ^[16]Block4, src_uv4: ^[8]Block4, preds_y: ^[4][16]Block4, preds_uv: ^[4][8]Block4, mb_y: int) #no_bounds_check {
+		rstat := &e.row_stats[mb_y]
+		rstat^ = {}
+		for mb_x in 0 ..< e.d.mb_w {
+			load_mb_source(e, mb_x, mb_y, src_y4, src_uv4)
+			fill_borders(src_d, ws, mb_x, mb_y)
+			make_preds16(ws, mb_x, mb_y, preds_y)
+			make_preds_uv(ws, mb_x, mb_y, preds_uv)
+
+			best_y := max(dct_alpha_blocks(src_y4[:], preds_y[DC_PRED][:]), dct_alpha_blocks(src_y4[:], preds_y[TM_PRED][:]))
+			best_uv := max(dct_alpha_blocks(src_uv4[:], preds_uv[DC_PRED][:]), dct_alpha_blocks(src_uv4[:], preds_uv[TM_PRED][:]))
+			mixed := clamp(255 - ((3 * best_y + best_uv + 2) >> 2), 0, 255)
+			e.mbs[mb_y * e.d.mb_w + mb_x] = {alpha = u8(mixed)}
+			rstat.alphas[mixed] += 1
+			rstat.uv_alpha += i64(best_uv)
+		}
+	}
+	init_src :: proc(e: ^Lossy_Encoder) -> Vp8 {
+		return {
 			frame = {
 				y         = e.src_y,
 				u         = e.src_u,
@@ -1038,33 +1065,36 @@ analyze_segments :: proc(e: ^Lossy_Encoder, pool: ^work.Pool) -> (stopped: bool)
 			mb_w = e.d.mb_w,
 			mb_h = e.d.mb_h,
 		}
+	}
+	if pool != nil && e.d.mb_h > 1 {
+		rows :: proc(data: rawptr, _, _: int) {
+			j := (^Job)(data)
+			e := j.e
+			src_d := init_src(e)
+			ws: [WORKSPACE]u8
+			src_y4: [16]Block4
+			src_uv4: [8]Block4
+			preds_y: [4][16]Block4
+			preds_uv: [4][8]Block4
+			for !work.stopped() {
+				mb_y := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+				if mb_y >= e.d.mb_h do return
+				analyze_row(e, &src_d, &ws, &src_y4, &src_uv4, &preds_y, &preds_uv, mb_y)
+			}
+		}
+		job := Job{e = e}
+		work.lanes(pool, e.d.mb_h, rows, &job)
+		if work.stopped() do return true
+	} else {
+		src_d := init_src(e)
 		ws: [WORKSPACE]u8
 		src_y4: [16]Block4
 		src_uv4: [8]Block4
 		preds_y: [4][16]Block4
 		preds_uv: [4][8]Block4
-		for mb_y in first ..< end {
-			rstat := &e.row_stats[mb_y]
-			rstat^ = {}
-			for mb_x in 0 ..< e.d.mb_w {
-				load_mb_source(e, mb_x, mb_y, &src_y4, &src_uv4)
-				fill_borders(&src_d, &ws, mb_x, mb_y)
-				make_preds16(&ws, mb_x, mb_y, &preds_y)
-				make_preds_uv(&ws, mb_x, mb_y, &preds_uv)
-
-				best_y := max(dct_alpha_blocks(src_y4[:], preds_y[DC_PRED][:]), dct_alpha_blocks(src_y4[:], preds_y[TM_PRED][:]))
-				best_uv := max(dct_alpha_blocks(src_uv4[:], preds_uv[DC_PRED][:]), dct_alpha_blocks(src_uv4[:], preds_uv[TM_PRED][:]))
-				mixed := clamp(255 - ((3 * best_y + best_uv + 2) >> 2), 0, 255)
-				e.mbs[mb_y * e.d.mb_w + mb_x] = {alpha = u8(mixed)}
-				rstat.alphas[mixed] += 1
-				rstat.uv_alpha += i64(best_uv)
-			}
+		for mb_y in 0 ..< e.d.mb_h {
+			analyze_row(e, &src_d, &ws, &src_y4, &src_uv4, &preds_y, &preds_uv, mb_y)
 		}
-	}
-	if pool != nil && e.d.mb_h > 1 {
-		if work.run(pool, e.d.mb_h, rows, e) do return true
-	} else {
-		rows(e, 0, e.d.mb_h)
 	}
 
 	alphas: [256]int

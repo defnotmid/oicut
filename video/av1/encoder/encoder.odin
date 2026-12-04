@@ -7,6 +7,7 @@ package av1_encoder
 
 import work "deps:oplat/work"
 import av1 ".."
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 
@@ -508,9 +509,14 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 
 	if e.config.pool != nil && len(e.tiles) > 1 {
 		// A stop, as a failed append, returns before the references change.
-		if work.run(e.config.pool, len(e.tiles), encode_tiles, raw_data(e.tiles)) do return nil, false, .Stopped
+		batch := Tile_Batch{tiles = e.tiles}
+		work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
+		if work.stopped() do return nil, false, .Stopped
 	} else {
-		encode_tiles(raw_data(e.tiles), 0, len(e.tiles))
+		for &t in e.tiles {
+			context.allocator = t.e.allocator
+			encode_tile(&t)
+		}
 	}
 
 	for &t in e.tiles {
@@ -609,11 +615,20 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 }
 
 @(private)
-encode_tiles :: proc(data: rawptr, first, end: int) {
-	tiles := (cast([^]Tile)data)[first:end]
-	for &t in tiles {
+Tile_Batch :: struct {
+	tiles: []Tile,
+	next:  int,
+}
+
+@(private)
+encode_tiles :: proc(data: rawptr, _, _: int) {
+	b := (^Tile_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.tiles) do return
+		t := &b.tiles[i]
 		context.allocator = t.e.allocator
-		encode_tile(&t)
+		encode_tile(t)
 	}
 }
 

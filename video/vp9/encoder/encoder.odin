@@ -2,6 +2,7 @@ package vp9_encoder
 
 import work "deps:oplat/work"
 import vp9 ".."
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 
@@ -347,9 +348,14 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	}
 	stopped := false
 	if e.config.pool != nil {
-		stopped = work.run(e.config.pool, len(e.tiles), encode_tiles, raw_data(e.tiles))
+		batch := Tile_Batch{tiles = e.tiles}
+		work.lanes(e.config.pool, len(e.tiles), encode_tiles, &batch)
+		stopped = work.stopped()
 	} else {
-		encode_tiles(raw_data(e.tiles), 0, len(e.tiles))
+		for &t in e.tiles {
+			context.allocator = t.e.allocator
+			encode_tile(&t)
+		}
 	}
 	// A stop, as a failed append below, leaves the references and frame
 	// counter untouched.
@@ -366,9 +372,14 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 	build_compressed_header(e)
 	build_sym_probs(e)
 	if e.config.pool != nil {
-		if work.run(e.config.pool, len(e.tiles), flush_tiles, raw_data(e.tiles)) {e.probs = saved; return nil, false, .Stopped}
+		batch := Tile_Batch{tiles = e.tiles}
+		work.lanes(e.config.pool, len(e.tiles), flush_tiles, &batch)
+		if work.stopped() {e.probs = saved; return nil, false, .Stopped}
 	} else {
-		flush_tiles(raw_data(e.tiles), 0, len(e.tiles))
+		for &t in e.tiles {
+			context.allocator = t.e.allocator
+			flush_tile(&t)
+		}
 	}
 	// A failed append leaves the reference and frame counter untouched.
 	failed := e.header.failed
@@ -493,19 +504,31 @@ tile_limits :: proc(sb_cols: int) -> (minimum, maximum: int) {
 }
 
 @(private)
-encode_tiles :: proc(data: rawptr, first, end: int) {
-	tiles := (cast([^]Tile)data)[first:end]
-	for &t in tiles {
+Tile_Batch :: struct {
+	tiles: []Tile,
+	next:  int,
+}
+
+@(private)
+encode_tiles :: proc(data: rawptr, _, _: int) {
+	b := (^Tile_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.tiles) do return
+		t := &b.tiles[i]
 		context.allocator = t.e.allocator
-		encode_tile(&t)
+		encode_tile(t)
 	}
 }
 
 @(private)
-flush_tiles :: proc(data: rawptr, first, end: int) {
-	tiles := (cast([^]Tile)data)[first:end]
-	for &t in tiles {
+flush_tiles :: proc(data: rawptr, _, _: int) {
+	b := (^Tile_Batch)(data)
+	for !work.stopped() {
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.tiles) do return
+		t := &b.tiles[i]
 		context.allocator = t.e.allocator
-		flush_tile(&t)
+		flush_tile(t)
 	}
 }
