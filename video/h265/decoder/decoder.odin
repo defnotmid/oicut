@@ -41,6 +41,10 @@ Decoder :: struct {
 	max_reorder:     int,
 	max_latency:     int,
 	max_dec_pic_buf: int,
+	// The packet being decoded: pictures it starts take its pts, and with
+	// discard set they are decoded for reference but never output.
+	pts:             i64,
+	discard:         bool,
 }
 
 Active_Ctu :: union {
@@ -53,6 +57,34 @@ init_decoder :: proc(d: ^Decoder) {
 	d.sps = make(map[u32]^SPS)
 	d.pps = make(map[u32]^PPS)
 	d.dpb = make([dynamic]Dpb_Picture)
+}
+
+// Forgets every picture and the stream position, for a seek, keeping the
+// parameter sets and the spare picture memory: decoding restarts at a random
+// access point as after init_decoder. Pictures handed out stay valid until
+// released.
+reset_decoder :: proc(d: ^Decoder) {
+	// The picture in progress, unfinished: its slice header goes with it.
+	switch c in d.ctu {
+	case ^Ctu_Decoder(u8):
+		end_ctu_picture(c)
+	case ^Ctu_Decoder(u16):
+		end_ctu_picture(c)
+	}
+	release_decoder_picture(d.cur)
+	d.cur, d.ctu = nil, nil
+	for e in d.dpb do release_decoder_picture(e.pic)
+	clear(&d.dpb)
+	if d.prev_slice != nil {
+		destroy_slice_header(d.prev_slice)
+		free(d.prev_slice)
+		d.prev_slice = nil
+	}
+	destroy_ref_pic_set(&d.cur_rps)
+	d.cur_rps = {}
+	d.poc = {}
+	d.cur_out, d.seen_picture, d.skip_rasl = false, false, false
+	d.pts, d.discard = 0, false
 }
 
 destroy_decoder :: proc(d: ^Decoder) {
@@ -407,8 +439,9 @@ decode_slice :: proc(d: ^Decoder, nal: Nal_Unit, out: ^[dynamic]^Picture) -> boo
 	cur := acquire_picture(d, s)
 	cur.decoder = d
 	cur.poc = int(poc)
+	cur.pts = d.pts
 	d.cur = cur
-	d.cur_out = sh.pic_output_flag
+	d.cur_out = sh.pic_output_flag && !d.discard
 
 	if d.prev_slice != nil {
 		destroy_slice_header(d.prev_slice)

@@ -5,32 +5,44 @@ import media ".."
 
 @(private)
 Test_Sink :: struct {
-	packets: [dynamic]u8,
+	packets: [dynamic][dynamic]u8,
+	pts:     [dynamic]i64, // of each packet
 	frames:  int,
 	width:   int,
 	height:  int,
 	depth:   int,
 	chroma:  media.Chroma,
 	color:   media.Color,
-	pocs:    [dynamic]int,
+	shown:   [dynamic]i64, // each frame's pts, in display order
+	frame:   [dynamic]u8,
 }
 
 @(private)
-on_test_packet :: proc(packet: media.Packet, user: rawptr) {
-	sink := (^Test_Sink)(user)
-	append(&sink.packets, ..packet.data)
+take_test_packets :: proc(t: ^testing.T, session: ^media.Session, sink: ^Test_Sink) {
+	for {
+		out: [dynamic]u8
+		packet, ready, err := media.receive_packet(session, &out)
+		testing.expect_value(t, err, media.Error.None)
+		if !ready || err != .None {delete(out); return}
+		append(&sink.packets, out)
+		append(&sink.pts, packet.pts)
+	}
 }
 
 @(private)
-on_test_frame :: proc(frame: media.Video_Frame, user: rawptr) {
-	sink := (^Test_Sink)(user)
-	sink.frames += 1
-	sink.width = frame.width
-	sink.height = frame.height
-	sink.depth = frame.bit_depth
-	sink.chroma = frame.chroma
-	sink.color = frame.color
-	append(&sink.pocs, frame.poc)
+take_test_frames :: proc(t: ^testing.T, session: ^media.Session, sink: ^Test_Sink) {
+	for {
+		frame, ready, err := media.receive_video(session, &sink.frame)
+		testing.expect_value(t, err, media.Error.None)
+		if !ready || err != .None do return
+		sink.frames += 1
+		sink.width = frame.width
+		sink.height = frame.height
+		sink.depth = frame.bit_depth
+		sink.chroma = frame.chroma
+		sink.color = frame.color
+		append(&sink.shown, frame.pts)
+	}
 }
 
 @(test)
@@ -60,8 +72,11 @@ test_avcodec_round_trip_h264_and_h265 :: proc(t: ^testing.T) {
 
 		sink: Test_Sink
 		defer {
+			for p in sink.packets do delete(p)
 			delete(sink.packets)
-			delete(sink.pocs)
+			delete(sink.pts)
+			delete(sink.shown)
+			delete(sink.frame)
 		}
 
 		y_plane := make([]u8, 64 * 48)
@@ -86,10 +101,13 @@ test_avcodec_round_trip_h264_and_h265 :: proc(t: ^testing.T) {
 				storage_bits = 8,
 				chroma       = .YUV420,
 				planes       = {{y_plane, 64}, {u_plane, 32}, {v_plane, 32}},
+				pts          = i64(100 + f),
 			}
-			testing.expect_value(t, media.encode_video(&encoder, vf, {packet = on_test_packet, user = &sink}), media.Error.None)
+			testing.expect_value(t, media.encode_video(&encoder, vf), media.Error.None)
+			take_test_packets(t, &encoder, &sink)
 		}
-		testing.expect_value(t, media.drain(&encoder, {packet = on_test_packet, user = &sink}), media.Error.None)
+		testing.expect_value(t, media.drain(&encoder), media.Error.None)
+		take_test_packets(t, &encoder, &sink)
 		testing.expect_value(t, media.close(&encoder), media.Error.None)
 		testing.expect(t, len(sink.packets) > 0)
 
@@ -98,8 +116,14 @@ test_avcodec_round_trip_h264_and_h265 :: proc(t: ^testing.T) {
 
 		decoder: media.Session
 		testing.expect_value(t, media.open(&decoder, dec_cfg, providers), media.Error.None)
-		testing.expect_value(t, media.decode(&decoder, {data = sink.packets[:], framing = .Annex_B}, {video = on_test_frame, user = &sink}), media.Error.None)
-		testing.expect_value(t, media.drain(&decoder, {video = on_test_frame, user = &sink}), media.Error.None)
+		// One access unit a packet, with the pts of the frame it codes.
+		testing.expect_value(t, len(sink.packets), 6)
+		for p, i in sink.packets {
+			testing.expect_value(t, media.decode(&decoder, {data = p[:], framing = .Annex_B, pts = sink.pts[i]}), media.Error.None)
+			take_test_frames(t, &decoder, &sink)
+		}
+		testing.expect_value(t, media.drain(&decoder), media.Error.None)
+		take_test_frames(t, &decoder, &sink)
 		testing.expect_value(t, media.close(&decoder), media.Error.None)
 
 		testing.expect_value(t, sink.frames, 6)
@@ -108,5 +132,6 @@ test_avcodec_round_trip_h264_and_h265 :: proc(t: ^testing.T) {
 		testing.expect_value(t, sink.depth, 8)
 		testing.expect_value(t, sink.chroma, media.Chroma.YUV420)
 		testing.expect_value(t, sink.color, media.Color{1, 1, 1, false})
+		for pts, i in sink.shown do testing.expect_value(t, pts, i64(100 + i))
 	}
 }

@@ -22,7 +22,28 @@ destroy_decoder :: proc(state: ^Decoder_State) {
 	delete(state.rbsp_buffer)
 }
 
-// The next decoded frame in output order after decode_nal reported one, nil when none is left.
+// Forgets every picture and the stream position, for a seek, keeping the
+// parameter sets and each picture's memory: the next picture decodes as the
+// first after init_decoder would, held output included.
+reset_decoder :: proc(state: ^Decoder_State) {
+	for &pic in state.pics {
+		buf, motion := pic.buf, pic.motion
+		pic = {}
+		pic.buf, pic.motion = buf, motion
+	}
+	state.curr, state.output, state.output_count = nil, nil, 0
+	state.have_prev_slice = false
+	state.slice_index, state.mbs_decoded = 0, 0
+	state.ref_count = {}
+	state.prev_poc_msb, state.prev_poc_lsb, state.prev_frame_num_offset, state.prev_frame_num, state.prev_ref_frame_num = 0, 0, 0, 0, 0
+	state.prev_ref_has_mmco5 = false
+	state.max_long_term_frame_idx = -1
+	state.pts, state.discard = 0, false
+}
+
+// The next decoded frame in output order after decode_nal reported one, nil
+// when none is left. Its samples stay until the next decode_nal, or until
+// release_output when hold_output keeps them.
 next_output_frame :: proc(state: ^Decoder_State) -> ^Picture {
 	if state.output_count == 0 do return nil
 	state.output = state.output_queue[0]
@@ -107,6 +128,7 @@ start_picture_metadata :: proc(
 	}
 	pic = alloc_picture(state)
 	if pic == nil do return nil, .No_Picture_Buffer
+	pic.pts, pic.discard = state.pts, state.discard
 	set_picture_display(pic, sequence_parameters)
 	state.curr = pic
 	pic.frame_num = i32(header.frame_num)

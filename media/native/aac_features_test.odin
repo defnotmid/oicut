@@ -20,25 +20,26 @@ AAC_Feature_Packets :: struct {
 	data:    [dynamic]u8,
 	packets: [dynamic]AAC_Feature_Packet,
 }
-capture_feature_packet :: proc(packet: media.Packet, user: rawptr) {
-	s := (^AAC_Feature_Packets)(user)
-	if s.state != nil {
-		testing.expect_value(s.t, raw_data(packet.data), raw_data(s.state.aac_encoder.packet))
-		testing.expect_value(s.t, len(packet.data), len(s.state.aac_encoder.packet))
-		testing.expect_value(s.t, len(s.state.encoded), 0)
+// Receives every ready packet: an empty destination describes the next one
+// (still in the encoder's own buffer) without taking it.
+take_feature_packets :: proc(session: ^media.Session, s: ^AAC_Feature_Packets) {
+	for {
+		packet, ready, err := media.receive_packet(session, []u8{})
+		if err == .None && !ready do return
+		testing.expect_value(s.t, err, media.Error.Output_Too_Small)
+		if err != .Output_Too_Small do return
+		if s.state != nil {
+			p := s.state.pending[s.state.taken]
+			testing.expect_value(s.t, raw_data(p.packet), raw_data(s.state.aac_encoder.packet))
+			testing.expect_value(s.t, len(p.packet), len(s.state.aac_encoder.packet))
+			testing.expect_value(s.t, len(s.state.encoded), 0)
+		}
+		at := len(s.data)
+		resize(&s.data, at + packet.size)
+		packet, ready, err = media.receive_packet(session, s.data[at:])
+		testing.expect(s.t, ready && err == .None)
+		append(&s.packets, AAC_Feature_Packet{at, packet.size, packet.framing, packet.sample_index, packet.duration_samples, packet.sample_rate})
 	}
-	append(
-		&s.packets,
-		AAC_Feature_Packet {
-			len(s.data),
-			len(packet.data),
-			packet.framing,
-			packet.sample_index,
-			packet.duration_samples,
-			packet.sample_rate,
-		},
-	)
-	append(&s.data, ..packet.data)
 }
 AAC_Feature_Audio :: struct {
 	t:                 ^testing.T,
@@ -47,15 +48,20 @@ AAC_Feature_Audio :: struct {
 	calls:             int,
 	samples:           [dynamic]f32,
 }
-capture_feature_audio :: proc(frame: media.Audio_Frame, user: rawptr) {
-	s := (^AAC_Feature_Audio)(user)
-	testing.expect_value(s.t, frame.samples_per_channel, s.n)
-	testing.expect_value(s.t, frame.channels, s.channels)
-	testing.expect_value(s.t, frame.sample_rate, s.rate)
-	testing.expect_value(s.t, frame.sample_index, s.first_index + i64(s.calls * s.n))
-	testing.expect_value(s.t, len(frame.samples), s.n * s.channels)
-	append(&s.samples, ..frame.samples)
-	s.calls += 1
+take_feature_audio :: proc(session: ^media.Session, s: ^AAC_Feature_Audio) {
+	for {
+		at := len(s.samples)
+		resize(&s.samples, at + s.n * s.channels)
+		frame, ready, err := media.receive_audio(session, s.samples[at:])
+		resize(&s.samples, at + (ready ? frame.samples_per_channel * frame.channels : 0))
+		testing.expect_value(s.t, err, media.Error.None)
+		if !ready || err != .None do return
+		testing.expect_value(s.t, frame.samples_per_channel, s.n)
+		testing.expect_value(s.t, frame.channels, s.channels)
+		testing.expect_value(s.t, frame.sample_rate, s.rate)
+		testing.expect_value(s.t, frame.sample_index, s.first_index + i64(s.calls * s.n))
+		s.calls += 1
+	}
 }
 aac_feature_input :: proc(input: []f32, n, channels, frame: int) {
 	for i in 0 ..< n do for ch in 0 ..< channels {
@@ -126,10 +132,10 @@ aac_feature_transport_frame_shapes_and_borrowed_packets :: proc(t: ^testing.T) {
 						channels = cfg.channels,
 						samples_per_channel = n,
 					},
-					{packet = capture_feature_packet, user = &packets},
 				),
 				media.Error.None,
 			)
+			take_feature_packets(&encoder, &packets)
 			testing.expect_value(t, len(packets.packets), frame)
 		}
 		for {
@@ -138,11 +144,8 @@ aac_feature_transport_frame_shapes_and_borrowed_packets :: proc(t: ^testing.T) {
 			if e != .None || len(packet) == 0 do break
 			append(&expected, ..packet)
 		}
-		testing.expect_value(
-			t,
-			media.drain(&encoder, {packet = capture_feature_packet, user = &packets}),
-			media.Error.None,
-		)
+		testing.expect_value(t, media.drain(&encoder), media.Error.None)
+		take_feature_packets(&encoder, &packets)
 		testing.expect_value(t, len(packets.packets), 4)
 		testing.expect(t, slice.equal(packets.data[:], expected[:]))
 		for packet, i in packets.packets {
@@ -157,11 +160,8 @@ aac_feature_transport_frame_shapes_and_borrowed_packets :: proc(t: ^testing.T) {
 				testing.expect_value(t, h.raw_block_count, 1)
 			}
 		}
-		testing.expect_value(
-			t,
-			media.drain(&encoder, {packet = capture_feature_packet, user = &packets}),
-			media.Error.None,
-		)
+		testing.expect_value(t, media.drain(&encoder), media.Error.None)
+		take_feature_packets(&encoder, &packets)
 		testing.expect_value(t, len(packets.packets), 4)
 		testing.expect_value(t, media.close(&encoder), media.Error.None)
 
@@ -180,7 +180,10 @@ aac_feature_transport_frame_shapes_and_borrowed_packets :: proc(t: ^testing.T) {
 			first_index = -i64(n),
 		}
 		defer delete(decoded.samples)
-		for p in packets.packets do testing.expect_value(t, media.decode(&decoder, {data = packets.data[p.offset:][:p.bytes], framing = p.framing, sample_index = p.sample_index, duration_samples = p.duration_samples, sample_rate = p.sample_rate}, {audio = capture_feature_audio, user = &decoded}), media.Error.None)
+		for p in packets.packets {
+			testing.expect_value(t, media.decode(&decoder, {data = packets.data[p.offset:][:p.bytes], framing = p.framing, sample_index = p.sample_index, sample_rate = p.sample_rate}), media.Error.None)
+			take_feature_audio(&decoder, &decoded)
+		}
 		testing.expect_value(t, decoded.calls, 4)
 		testing.expect_value(t, media.close(&decoder), media.Error.None)
 	}
@@ -297,12 +300,11 @@ aac_feature_asc_pce_and_transactional_transport_batches :: proc(t: ^testing.T) {
 						framing = framing,
 						sample_index = 37,
 						sample_rate = 48000,
-						duration_samples = n * 3,
 					},
-					{audio = capture_feature_audio, user = &decoded},
 				),
 				media.Error.None,
 			)
+			take_feature_audio(&decoder, &decoded)
 			asc[0] = saved_asc
 			testing.expect_value(t, decoded.calls, 3)
 			testing.expect(t, slice.equal(decoded.samples[:], expected[:]))
@@ -341,26 +343,15 @@ aac_feature_asc_pce_and_transactional_transport_batches :: proc(t: ^testing.T) {
 						aac.Error.None,
 					)
 				}
-				refused := AAC_Feature_Audio {
-					t        = t,
-					n        = n,
-					channels = 3,
-					rate     = 48000,
-				}
-				defer delete(refused.samples)
 				testing.expect_value(
 					t,
-					media.decode(
-						&decoder,
-						{data = broken[:], framing = framing},
-						{audio = capture_feature_audio, user = &refused},
-					),
+					media.decode(&decoder, {data = broken[:], framing = framing}),
 					media.Error.Invalid_Input,
 				)
-				testing.expect_value(t, refused.calls, 0)
+				testing.expect_value(t, len((^State)(decoder.state).pending), 0)
 				testing.expect_value(
 					t,
-					media.decode(&decoder, {data = data[:], framing = framing}, {}),
+					media.decode(&decoder, {data = data[:], framing = framing}),
 					media.Error.Failed,
 				)
 				testing.expect_value(t, media.close(&decoder), media.Error.None)
@@ -390,28 +381,33 @@ aac_feature_asc_pce_and_transactional_transport_batches :: proc(t: ^testing.T) {
 	}
 }
 
+// Each packet goes straight to the decoder and its PCM is received, both
+// into memory the test owns.
 AAC_No_Allocation_Sink :: struct {
 	t:                ^testing.T,
 	encoder, decoder: ^media.Session,
 	packets, frames:  int,
+	packet:           [8192]u8,
+	pcm:              [8 * 960]f32,
 }
-no_allocation_audio :: proc(frame: media.Audio_Frame, user: rawptr) {
-	s := (^AAC_No_Allocation_Sink)(user)
-	testing.expect_value(s.t, frame.sample_index, i64((s.frames - 1) * 960))
-	testing.expect_value(s.t, frame.samples_per_channel, 960)
-	s.frames += 1
-}
-no_allocation_packet :: proc(packet: media.Packet, user: rawptr) {
-	s := (^AAC_No_Allocation_Sink)(user)
-	state := (^State)(s.encoder.state)
-	testing.expect_value(s.t, raw_data(packet.data), raw_data(state.aac_encoder.packet))
-	testing.expect_value(s.t, packet.sample_index, i64((s.packets - 1) * 960))
-	s.packets += 1
-	testing.expect_value(
-		s.t,
-		media.decode(s.decoder, packet, {audio = no_allocation_audio, user = user}),
-		media.Error.None,
-	)
+no_allocation_take :: proc(s: ^AAC_No_Allocation_Sink) {
+	for {
+		packet, ready, err := media.receive_packet(s.encoder, s.packet[:])
+		testing.expect_value(s.t, err, media.Error.None)
+		if !ready || err != .None do return
+		testing.expect_value(s.t, packet.sample_index, i64((s.packets - 1) * 960))
+		s.packets += 1
+		input := media.Packet{data = s.packet[:packet.size], framing = packet.framing, sample_index = packet.sample_index, sample_rate = packet.sample_rate}
+		testing.expect_value(s.t, media.decode(s.decoder, input), media.Error.None)
+		for {
+			frame, done, e := media.receive_audio(s.decoder, s.pcm[:])
+			testing.expect_value(s.t, e, media.Error.None)
+			if !done || e != .None do break
+			testing.expect_value(s.t, frame.sample_index, i64((s.frames - 1) * 960))
+			testing.expect_value(s.t, frame.samples_per_channel, 960)
+			s.frames += 1
+		}
+	}
 }
 
 @(test)
@@ -467,17 +463,14 @@ aac_feature_session_allocator_and_no_frame_allocation :: proc(t: ^testing.T) {
 						channels = 8,
 						samples_per_channel = 960,
 					},
-					{packet = no_allocation_packet, user = &sink},
 				),
 				media.Error.None,
 			)
+			no_allocation_take(&sink)
 		}
-		testing.expect_value(
-			t,
-			media.drain(&encoder, {packet = no_allocation_packet, user = &sink}),
-			media.Error.None,
-		)
-		testing.expect_value(t, media.drain(&decoder, {}), media.Error.None)
+		testing.expect_value(t, media.drain(&encoder), media.Error.None)
+		no_allocation_take(&sink)
+		testing.expect_value(t, media.drain(&decoder), media.Error.None)
 		testing.expect_value(t, owner.total_allocation_count, allocations)
 		testing.expect_value(t, ambient.total_allocation_count, i64(0))
 		testing.expect_value(t, media.close(&encoder), media.Error.None)

@@ -1,6 +1,7 @@
 # Common codec API
 
-`media` owns provider selection, streaming calls, borrowing and drain state.
+`media` owns provider selection and each session's send, receive and drain
+state.
 The `native`, `vulkan`, `videotoolbox`, `mediafoundation`, `audiotoolbox` and
 `avcodec` child packages are explicit providers.
 They use our own Odin codecs, Odin's `vendor:vulkan` bindings (Vulkan is loaded
@@ -54,10 +55,61 @@ err := media.open(&session, config, providers)
 // Check err. session.backend/provider_name identify the selected implementation.
 defer media.close(&session)
 
-err = media.encode_video(&session, frame, {packet=write_packet,user=&output})
-// Check each call, drain at end, then close.
-err = media.drain(&session, {packet=write_packet,user=&output})
+packet: [dynamic]u8 // the caller's, reused for every packet
+defer delete(packet)
+for frame in frames {
+    err = media.encode_video(&session, frame) // check each call
+    for {
+        p, ready, e := media.receive_packet(&session, &packet)
+        if e != .None || !ready do break
+        write(packet[:p.size]) // one access unit
+    }
+}
+err = media.drain(&session)
+// Then receive_packet until nothing is ready, as above, and close.
 ```
+
+Sessions send and receive, as FFmpeg's codecs do. A send (`decode`,
+`encode_video`, `encode_audio`, `drain`) takes input, and what it completes
+becomes ready; `receive_video`, `receive_audio` and `receive_packet` write
+the next output into memory the caller owns and describe it
+(`Decoded_Video`, `Decoded_Audio`, `Encoded_Packet`). Receive until nothing
+is ready, then send: a send while an output is ready returns
+`Output_Pending` and takes nothing. After `drain`, receives give every
+remaining output, then none. Each receive takes a fixed span (`[]u8`, or
+`[]f32` for audio) or a `^[dynamic]` the caller keeps. A span shorter than
+the output returns `Output_Too_Small` with the output's description (its
+size and layout) and takes nothing, so the caller can size its memory
+before the fill; an empty span asks only that. A `^[dynamic]` is written up
+to its capacity, grown only when that is short (keeping the largest
+output's), and resized to the output, or left as it was on an error.
+`Output_Pending`, `Output_Too_Small` and `Out_Of_Memory` leave the session
+as it was. Nothing a session holds is lent: each output is written once,
+into the caller's memory, and stays there.
+
+A decoded picture is tight (`tight_layout`): Y', Cb and Cr one after
+another at `offsets`, rows `strides` bytes apart without padding, cropped to
+the visible picture, then alpha at `alpha_offset` (`alpha_stride` 0 without
+it); bytes at 8 bits and LSB-aligned u16 above, from every provider.
+
+A `Packet` is one access unit: one H.264 or H.265 picture (its parameter
+sets in it or in an earlier packet; a packet of parameter sets alone shows
+nothing), one VP9 frame or superframe, one AV1 temporal unit, one ProRes
+frame, or one audio packet. H.264 and H.265 come as Annex B, as an MP4 or
+Matroska sample (`Framing.Length_Prefixed` with `Packet.nal_length_size`),
+or a NAL unit at a time (`Framing.NAL`; a picture then takes the packet of
+its first slice). `access_units` splits a raw Annex-B stream into access
+units (H.264 7.4.1.2.3, H.265 7.4.2.4.4, an alpha layer's NAL units with
+their picture). `Packet.pts` is opaque and comes back on every frame the
+packet shows, in whatever order the codec shows them (AV1's
+`show_existing_frame` shows in the packet that says so); an encoder carries
+`Video_Frame.pts` to the packet that codes it. `Packet.discard` decodes for
+reference only, for a seek's pre-roll: nothing the packet shows is output
+(AV1 still keeps its showable hidden frames, and intra-only ProRes skips
+the decode). `reset` drops every output not yet received and the stream's
+decoding state, keeping the session's memory and parameter sets: the next
+packet starts at a random access point. It undoes `drain`; a failed session
+stays failed.
 
 `Automatic` tries implemented hardware providers (`Tier.Hardware`: `Vulkan`,
 `VideoToolbox`), then native ones (`Tier.Native`), then system providers
@@ -86,8 +138,8 @@ and replay from a random-access point; the API never switches codec history
 after consuming input. `error_detail` carries the native codec diagnostic where
 available. A failed session rejects further calls until close/reopen.
 
-Keep sessions at stable addresses and close before reuse. Calls and callbacks
-execute on the caller's thread. Re-entry returns `Busy`. The selected allocator
+Keep sessions at stable addresses and close before reuse. Calls execute on
+the caller's thread. Re-entry returns `Busy`. The selected allocator
 owns session allocations, including when a different ambient allocator is
 active at close. The API does not create playback threads or service audio.
 Serialize calls on each session; `Busy` is a re-entry guard, not a cross-thread
@@ -125,29 +177,24 @@ through the same pool. Native decoders and AAC do not use this binding for
 within-stream parallelism.
 
 Video input is planar Y/U/V, with byte strides and explicit `storage_bits`.
-Native HEVC output uses bytes for 8-bit video and 16-bit storage for deeper
-video; Vulkan HEVC output uses 16-bit storage even for 8-bit video; native AVC
-uses bytes. Decoder outputs are cropped views. Callbacks borrow
-frame/packet/sample storage only until they return; copy data you need to retain.
-Native HEVC promptly releases display pictures while preserving DPB references.
-Native HEVC borrows aligned 16-bit input with positive even byte strides and
+A native decoder keeps a picture it shows in its own buffers until the
+picture is received, then takes the buffers back; its references stay in
+the DPB. Native HEVC borrows aligned 16-bit input with positive even byte strides and
 equal chroma strides, validating every active sample before advancing history.
 It copies/pads into the codec-owned source during the synchronous call; the
 adapter adds no packing pass for this input. Byte input, unaligned/odd strides
 and unequal chroma strides use retained conversion scratch. Input planes may be
 released after the call returns.
 
-Native H.264 publishes one complete Annex-B NAL per packet callback, in bitstream
-order: IDR parameter sets followed by slice lanes. These callbacks borrow the
-codec's lane storage directly, without concatenating slices into an adapter
-frame buffer. The common provider uses zero checkpoint capacity. Codec-specific
-`encode_frame_lanes` cannot share a seekable contiguous output history or retain
-checkpoints; use the contiguous encoder API when those features are required.
-Vulkan packet callbacks instead borrow one contiguous packet from retained
-encoder storage; capacity grows only when needed. Vulkan and VideoToolbox keep
-three pictures in flight: the first two calls publish nothing, each later call
-publishes the picture two calls back, and drain publishes the rest. Both
-publication modes retain the common callback-only lifetime.
+Every video encoder's packet is one access unit: in Annex B for H.264 and
+H.265, an IDR's parameter sets first. Native H.264 codes its slices into
+lanes, which the receive writes one after another into the caller's memory,
+with no concatenation in between. The common provider uses zero checkpoint
+capacity. Codec-specific `encode_frame_lanes` cannot share a seekable
+contiguous output history or retain checkpoints; use the contiguous encoder
+API when those features are required. Vulkan and VideoToolbox keep three
+pictures in flight: the first two encodes make nothing ready, each later
+one the packet of the picture two before, and drain the rest.
 
 An H.264 SPS without a bitstream-restriction reorder bound implies the full DPB
 as reorder depth; when the container shows presentation order equals decode
@@ -178,30 +225,31 @@ HEVC with an auxiliary alpha layer (H.265 Annex F: a second layer whose
 VPS extension gives it AuxId 1, as Apple's "HEVC with alpha" and x265
 `--alpha` write) decodes natively (`OICUT_PATENTED` builds): the VPS starts a second decoder for that
 layer, each decoder ignores the other layer's NAL units, and each base
-picture is delivered with the alpha picture of the same POC as
-`Video_Frame.alpha`. Other second layers (MV-HEVC's second view) are
+picture comes with the alpha picture of the same POC as its alpha plane.
+A packet holds both layers' NAL units of its picture. Other second layers (MV-HEVC's second view) are
 ignored, and Vulkan Video, which decodes the base layer only, is not used
 for alpha streams. Alpha layers that signal a POC LSB in IDR slices or the
 multilayer SPS form are refused until a sample with them is available.
 For VP9, `Packet.alpha` carries the alpha stream's frame (WebM
-`BlockAdditional` 1). The session decodes it with its own decoder and returns
-its luma as `Video_Frame.alpha`, with the luma's size, depth and storage.
-ProRes 4444 alpha arrives the same way. ProRes frames are 16-bit storage at
-10 bits (4:2:2) or 12 bits (4:4:4). VP9 frames are bytes at 8 bits and
-16-bit storage otherwise. Both decode synchronously: a packet's picture is
-delivered during its `decode` call, and a VP9 packet holding only hidden
-frames delivers none. `Video_Frame.color` reports the bitstream's colour
-description; matrix 0 (identity) marks VP9 sRGB stored as G, B, R planes.
+`BlockAdditional` 1). The session decodes it with its own decoder and gives
+its luma as the picture's alpha plane, with the luma's size, depth and
+storage. ProRes 4444 alpha arrives the same way. ProRes frames are 16-bit
+storage at 10 bits (4:2:2) or 12 bits (4:4:4). VP9 frames are bytes at 8
+bits and 16-bit storage otherwise. Both decode synchronously: a packet's
+picture is ready when its `decode` returns, and a VP9 packet holding only
+hidden frames makes none ready. `Decoded_Video.color` reports the
+bitstream's colour description; matrix 0 (identity) marks VP9 sRGB stored as G, B, R planes.
 The native options' pool runs ProRes slices, VP9 tile columns and loop
 filter waves. Neither codec has an encoder.
 
-`decode` accepts complete NAL units or complete Annex-B units/streams, and AAC
-ADTS, raw AAC or LOAS packets. Packet fragments, container demuxing and muxing
-are outside this layer: [`mp4`](../container/mp4/README.md)
-muxes/demuxes MP4, and [`video`](../video/README.md) joins both for
-RGBA/PCM files. POC describes codec picture order; video timestamps, time
-bases and source/edit metadata belong to the caller. Do not treat POC as a
-continuous timestamp across random-access resets.
+`decode` takes H.264 and H.265 access units as above, and AAC ADTS, raw AAC
+or LOAS packets. Packet fragments, container demuxing and muxing are outside
+this layer: [`mp4`](../container/mp4/README.md) muxes/demuxes MP4, and
+[`video`](../video/README.md) joins both for RGBA/PCM files. The session
+carries `pts` from packet to frame and never reads it; time bases and edit
+lists belong to the caller. A frame shows at its own packet's time, so a
+file with B-frames muxed without composition offsets gives frames whose
+times are out of order, as FFmpeg does.
 
 Encoders write `Config.color` (ITU-T H.273 primaries/transfer/matrix and
 range) into the SPS VUI, so players convert to RGB as intended; BT.709
@@ -228,22 +276,22 @@ to four AUs per transport frame; native LOAS supports one synchronous program/
 layer and up to 64 AUs. Native output is full-range PCM; parsed DRC remains
 metadata. HE-AAC/SBR/PS and Main/SSR/LTP profiles remain unsupported.
 
-The first accepted encoder input retains lookahead and emits no packet. Later
-calls publish at most one AU/frame directly from native retained packet storage.
-Drain publishes the pending AU and final overlap AU as separate callbacks,
-then completes; repeating drain emits nothing. AAC packet callbacks carry
+The first accepted encoder input retains lookahead and makes no packet
+ready. Each later call makes at most one AU ready. After drain, receives
+give the pending AU and then the final overlap AU, each coded as it is
+received, then none; repeating drain does nothing. AAC packets carry
 `sample_rate`, `duration_samples=N` and `sample_index`, measured per channel in
 the input PCM timeline. Priming begins at `sample_index=-N`; discarding N decoded
 samples places input sample zero at time zero. Preserve the original unpadded
 input length separately for final trimming. There is no container gapless
 metadata in this API.
 
-Audio callbacks publish one N-sample AU view even when the transport contained
-multiple AUs. Their `sample_index` follows explicit incoming packet timing when
+AAC decoding gives one N-sample output per AU, even when the transport
+carried several; the other audio decoders give one per packet. Their
+`sample_index` follows explicit incoming packet timing when
 `Packet.sample_rate` is nonzero; otherwise the session advances its default
-timeline from -N. All PCM and packet views borrow storage only until the
-callback returns. AAC decoder sessions retain a bounded 64-AU PCM area; encoder
-callbacks add no output concatenation or per-AU allocation. Each stream's
+timeline from -N. AAC decoder sessions retain a bounded 64-AU PCM area; the
+encoder adds no output concatenation or per-AU allocation. Each stream's
 overlap/noise history remains ordered. Schedule independent sessions
 concurrently for aggregate throughput, retaining one owner per stream.
 

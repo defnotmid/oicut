@@ -59,6 +59,11 @@ AV1_Decoder :: struct {
 	next_id:             i64,
 	std:                 AV1_Std,
 	initialized, failed: bool,
+	// The temporal unit being sent: the frames it shows (show_existing_frame
+	// included) take its pts and, with discard, are not shown; its hidden
+	// showable frames are kept all the same.
+	pts:                 i64,
+	discard:             bool,
 }
 
 init_av1_decoder :: proc(d: ^AV1_Decoder, config: AV1_Decoder_Config) -> Error {
@@ -141,19 +146,32 @@ av1_prune :: proc(d: ^AV1_Decoder) {
 	}
 }
 
-// Writes the next shown frame into the caller's `into`, resized to the
-// frame; `ready` is false when none is due yet. Call it after each
-// decode_av1_temporal_unit until it is. A kept hidden frame stays, read back
-// to the host, for another show_existing_frame.
-receive_av1_frame :: proc(d: ^AV1_Decoder, into: ^[dynamic]u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+// Writes the next shown frame into dst; `ready` is false when none is due
+// yet. Call it after each decode_av1_temporal_unit until it is. A dst
+// smaller than the frame (frame.size) returns Output_Too_Small with frame and
+// takes nothing. A kept hidden frame stays, read back to the host, for
+// another show_existing_frame.
+receive_av1_frame :: proc(d: ^AV1_Decoder, dst: []u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
 	if d == nil || !d.initialized || d.failed do return {}, false, .Invalid_Argument
-	defer if err != .None && err != .Out_Of_Memory && err != .Invalid_Argument do d.failed = true
+	defer if !keeps_decoder(err) do d.failed = true
 	q := &d.output
-	for len(q.display) > 0 && output_find(q, q.display[0]) < 0 do ordered_remove(&q.display, 0)
+	for len(q.display) > 0 && output_find(q, q.display[0].id) < 0 do ordered_remove(&q.display, 0)
 	if len(q.display) == 0 do return {}, false, .None
 	keep := false
-	for s in d.slots do keep ||= s.kept == q.display[0]
-	return output_receive(q, &d.backend, into, keep)
+	for s in d.slots do keep ||= s.kept == q.display[0].id
+	return output_receive(q, &d.backend, dst, keep)
+}
+
+// Forgets the stream for a seek: every frame not yet received, references
+// and kept frames. The sequence header, the session and its buffers stay;
+// decoding restarts at the next key frame.
+reset_av1_decoder :: proc(d: ^AV1_Decoder) -> Error {
+	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
+	output_reset(&d.output, &d.backend)
+	for &r in d.refs do r = -1
+	for &s in d.slots do s.kept = -1
+	d.pts, d.discard = 0, false
+	return .None
 }
 
 @(private)
@@ -164,7 +182,7 @@ av1_show_existing :: proc(d: ^AV1_Decoder, h: ^av1.Frame_Header) -> Error {
 	if s.kept < 0 do return .Unsupported // a frame shown twice, which encoders do not do
 	// Due after the frames decoded before it, from the samples kept when the
 	// hidden frame was decoded.
-	append(&d.output.display, s.kept)
+	if !d.discard do append(&d.output.display, Display{s.kept, d.pts})
 	if h.frame_type == .Key {
 		// Every reference becomes this frame: the other slots' kept frames
 		// can no longer be shown.
@@ -541,7 +559,8 @@ av1_decode_frame :: proc(d: ^AV1_Decoder, data: []u8, frame: ^av1.Frame) -> Erro
 	s := &d.slots[setup]
 	s.info, s.width, s.height = picture.av1_setup, h.upscaled_width, h.frame_height
 	kept := !h.show_frame && h.showable_frame
-	if h.show_frame || kept {
+	shown := h.show_frame && !d.discard
+	if shown || kept {
 		id := d.next_id
 		d.next_id += 1
 		output_add(
@@ -556,7 +575,7 @@ av1_decode_frame :: proc(d: ^AV1_Decoder, data: []u8, frame: ^av1.Frame) -> Erro
 				coded_height = h.frame_height,
 			},
 		)
-		if h.show_frame do append(&d.output.display, id)
+		if shown do append(&d.output.display, Display{id, d.pts})
 		if kept do s.kept = id
 	} else {
 		release_picture(&d.backend, number)

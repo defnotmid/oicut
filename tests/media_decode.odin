@@ -13,26 +13,16 @@ Sink :: struct {
 	frames:       int,
 	write_pixels: bool,
 	pixels:       [dynamic]u8,
+	frame:        [dynamic]u8,
 }
-receive :: proc(frame: media.Video_Frame, user: rawptr) {
-	s := (^Sink)(user)
-	if media.validate_frame(frame) != .None do os.exit(1)
-	s.frames += 1
-	if !s.write_pixels do return
-	sw, sh := media.chroma_subsampling(frame.chroma)
-	for i in 0 ..< 3 {
-		if i > 0 && frame.chroma == .Monochrome do break
-		w := i == 0 ? frame.width : frame.width / sw
-		h := i == 0 ? frame.height : frame.height / sh
-		p := frame.planes[i]
-		for row in 0 ..< h {
-			data := p.data[row * p.stride:]
-			if frame.bit_depth > 8 || frame.storage_bits == 8 {
-				append(&s.pixels, ..data[:w * (frame.storage_bits / 8)])
-			} else {
-				for col in 0 ..< w do append(&s.pixels, data[col * 2])
-			}
-		}
+// Receives every frame ready; their tight layout is the .yuv file's.
+receive :: proc(session: ^media.Session, s: ^Sink) {
+	for {
+		_, ready, e := media.receive_video(session, &s.frame)
+		check(e)
+		if !ready do return
+		s.frames += 1
+		if s.write_pixels do append(&s.pixels, ..s.frame[:])
 	}
 }
 integer :: proc(s: string) -> int {v, ok := strconv.parse_int(s); if !ok do os.exit(2); return v}
@@ -74,12 +64,19 @@ main :: proc() {
 	sink := Sink {
 		write_pixels = len(os.args) > 7,
 	}
-	defer delete(sink.pixels)
+	defer {delete(sink.pixels); delete(sink.frame)}
 	start := time.tick_now()
-	check(
-		media.decode(&session, {data = data, framing = .Annex_B}, {video = receive, user = &sink}),
-	)
-	check(media.drain(&session, {video = receive, user = &sink}))
+	// One access unit a packet, as a demuxer gives them.
+	units := media.access_units(data, config.codec)
+	for {
+		unit, done, e := media.next_access_unit(&units)
+		check(e)
+		if done do break
+		check(media.decode(&session, {data = unit, framing = .Annex_B}))
+		receive(&session, &sink)
+	}
+	check(media.drain(&session))
+	receive(&session, &sink)
 	seconds := time.duration_seconds(time.tick_since(start))
 	if sink.frames == 0 {fmt.eprintln("no output frames"); os.exit(1)}
 	fmt.printfln(

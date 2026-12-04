@@ -28,6 +28,8 @@ map_error :: proc(err: Error) -> media.Error {
 		return .Unsupported
 	case .Busy:
 		return .Busy
+	case .Output_Too_Small:
+		return .Output_Too_Small
 	case .Driver_Error, .Out_Of_Memory, .Output_Overflow:
 		return .Driver_Error
 	}
@@ -93,8 +95,14 @@ State :: struct {
 	avc_decoder: H264_Decoder,
 	av1_decoder: AV1_Decoder,
 	input:       []u16,
-	packet:      [dynamic]u8, // the encoder appends each packet here, cleared per call
-	frame:       [dynamic]u8, // each decoded frame is written here in turn
+	// The encoder's packet waiting to be received, and the pts of the frames
+	// still in the encoder, oldest first: packets come out in input order,
+	// ENCODE_DEPTH-1 behind.
+	packet:      [dynamic]u8,
+	ready:       bool,
+	packet_pts:  i64,
+	pts:         [dynamic]i64,
+	flushing:    bool, // after drain, each receive takes the encoder's next packet
 }
 
 @(private)
@@ -154,17 +162,16 @@ open_vulkan :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 	session.video_impl = encode_video_vulkan
 	session.decode_impl = decode_vulkan
 	session.drain_impl = drain_vulkan
+	session.reset_impl = reset_vulkan
+	session.next_impl = next_vulkan
+	session.take_impl = take_vulkan
 	return .None
 }
 
 @(private)
-encode_video_vulkan :: proc(
-	session: ^media.Session,
-	frame: media.Video_Frame,
-	receiver: media.Receiver,
-) -> media.Error {
+encode_video_vulkan :: proc(session: ^media.Session, frame: media.Video_Frame) -> media.Error {
 	s := (^State)(session.state)
-	clear(&s.packet)
+	clear(&s.packet) // the last packet was received before this send
 	err: Error
 	if frame.chroma_interleaved {
 		if frame.storage_bits != 8 do return .Unsupported
@@ -205,88 +212,135 @@ encode_video_vulkan :: proc(
 	}
 	if err == .Invalid_Argument do return .Invalid_Input
 	if err != .None do return map_error(err)
-	if len(s.packet) > 0 && receiver.packet != nil do receiver.packet({data = s.packet[:], framing = .Annex_B}, receiver.user)
+	append(&s.pts, frame.pts)
+	take_encoded(s)
 	return .None
 }
 
+// The packet the encoder just appended, if any, waits with its frame's pts.
 @(private)
-drain_vulkan :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
-	state := (^State)(session.state)
+take_encoded :: proc(s: ^State) {
+	if len(s.packet) == 0 || len(s.pts) == 0 do return
+	s.ready, s.packet_pts = true, s.pts[0]
+	ordered_remove(&s.pts, 0)
+}
+
+@(private)
+drain_vulkan :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
 	if session.config.operation == .Encode {
-		for {
-			clear(&state.packet)
-			if err := flush_encoder(&state.encoder, &state.packet); err != .None do return map_error(err)
-			if len(state.packet) == 0 do return .None
-			if receiver.packet != nil do receiver.packet({data = state.packet[:], framing = .Annex_B}, receiver.user)
-		}
+		// The encoder gives the frames it still holds one packet a call:
+		// receives take them.
+		s.flushing = true
+		return .None
 	}
+	err: Error
 	#partial switch session.config.codec {
 	case .H264:
-		if err := flush_h264_decoder(&state.avc_decoder); err != .None do return map_error(err)
+		err = flush_h264_decoder(&s.avc_decoder)
 	case .AV1:
-		if err := flush_av1_decoder(&state.av1_decoder); err != .None do return map_error(err)
-	case .H265:
-		if err := flush_h265_decoder(&state.decoder); err != .None do return map_error(err)
+		err = flush_av1_decoder(&s.av1_decoder)
 	case:
-		return .Unsupported
+		err = flush_h265_decoder(&s.decoder)
 	}
-	return deliver_video(state, session.config.codec, receiver)
+	return map_error(err)
 }
 
-// Hands every frame due to the receiver, each written into the session's
-// one frame buffer (warm after the first) and lent for the callback.
 @(private)
-deliver_video :: proc(s: ^State, codec: media.Codec, receiver: media.Receiver) -> media.Error {
-	for {
-		decoded: Decoder_Frame
-		ready: bool
-		err: Error
-		#partial switch codec {
-		case .H264:
-			decoded, ready, err = receive_h264_frame(&s.avc_decoder, &s.frame)
-		case .AV1:
-			decoded, ready, err = receive_av1_frame(&s.av1_decoder, &s.frame)
-		case:
-			decoded, ready, err = receive_h265_frame(&s.decoder, &s.frame)
-		}
-		if err != .None do return map_error(err)
-		if !ready do return .None
-		if receiver.video == nil do continue
-		frame := media.Video_Frame {
-			width        = decoded.width,
-			height       = decoded.height,
-			coded_width  = decoded.coded_width,
-			coded_height = decoded.coded_height,
-			crop_x       = decoded.crop_x,
-			crop_y       = decoded.crop_y,
-			bit_depth    = decoded.bit_depth,
-			storage_bits = decoded.storage_bits,
-			chroma       = .YUV420,
-			poc          = decoded.poc,
-		}
-		// Tight planes; chroma of an odd size (AV1) covers the last luma row
-		// and column.
-		for i in 0 ..< 3 {
-			rows := i == 0 ? decoded.height : (decoded.height + 1) / 2
-			frame.planes[i] = {s.frame[decoded.offsets[i]:][:rows * decoded.strides[i]], decoded.strides[i]}
-		}
-		receiver.video(frame, receiver.user)
+reset_vulkan :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
+	err: Error
+	#partial switch session.config.codec {
+	case .H264:
+		err = reset_h264_decoder(&s.avc_decoder)
+	case .AV1:
+		err = reset_av1_decoder(&s.av1_decoder)
+	case:
+		err = reset_h265_decoder(&s.decoder)
+	}
+	return map_error(err)
+}
+
+// The frontend's next picture, written into dst; an empty dst only
+// describes it (Output_Too_Small).
+@(private)
+receive_picture :: proc(s: ^State, codec: media.Codec, dst: []u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+	#partial switch codec {
+	case .H264:
+		return receive_h264_frame(&s.avc_decoder, dst)
+	case .AV1:
+		return receive_av1_frame(&s.av1_decoder, dst)
+	case:
+		return receive_h265_frame(&s.decoder, dst)
 	}
 }
 
 @(private)
-decode_vulkan :: proc(
-	session: ^media.Session,
-	packet: media.Packet,
-	receiver: media.Receiver,
-) -> media.Error {
-	state := (^State)(session.state)
+next_vulkan :: proc(session: ^media.Session) -> (media.Output, bool, media.Error) {
+	s := (^State)(session.state)
+	if session.config.operation == .Encode {
+		if !s.ready && s.flushing {
+			clear(&s.packet)
+			if err := flush_encoder(&s.encoder, &s.packet); err != .None do return nil, false, map_error(err)
+			if len(s.packet) == 0 {s.flushing = false} else {take_encoded(s)}
+		}
+		if !s.ready do return nil, false, .None
+		return media.Encoded_Packet{size = len(s.packet), framing = .Annex_B, pts = s.packet_pts}, true, .None
+	}
+	f, _, err := receive_picture(s, session.config.codec, nil)
+	if err == .None do return nil, false, .None
+	if err != .Output_Too_Small do return nil, false, err == .Out_Of_Memory ? .Out_Of_Memory : map_error(err)
+	return media.Decoded_Video {
+			format = {
+				width = f.width,
+				height = f.height,
+				coded_width = f.coded_width,
+				coded_height = f.coded_height,
+				crop_x = f.crop_x,
+				crop_y = f.crop_y,
+				bit_depth = f.bit_depth,
+				storage_bits = f.storage_bits,
+				chroma = .YUV420,
+			},
+			offsets = f.offsets,
+			strides = f.strides,
+			size = f.size,
+			pts = f.pts,
+		},
+		true,
+		.None
+}
+
+@(private)
+take_vulkan :: proc(session: ^media.Session, dst: []u8) -> media.Error {
+	s := (^State)(session.state)
+	if session.config.operation == .Encode {
+		copy(dst, s.packet[:])
+		s.ready = false
+		return .None
+	}
+	_, ready, err := receive_picture(s, session.config.codec, dst)
+	if err == .Out_Of_Memory do return .Out_Of_Memory
+	if err != .None do return map_error(err)
+	return ready ? .None : .Driver_Error // next_vulkan found it ready
+}
+
+@(private)
+decode_vulkan :: proc(session: ^media.Session, packet: media.Packet) -> media.Error {
+	s := (^State)(session.state)
 	if session.config.codec == .AV1 {
 		if packet.framing != .Frame do return .Invalid_Input
-		e := decode_av1_temporal_unit(&state.av1_decoder, packet.data)
+		s.av1_decoder.pts, s.av1_decoder.discard = packet.pts, packet.discard
+		e := decode_av1_temporal_unit(&s.av1_decoder, packet.data)
 		if e == .Invalid_Argument do return .Invalid_Input
-		if e != .None do return map_error(e)
-		return deliver_video(state, session.config.codec, receiver)
+		return map_error(e)
+	}
+	// The picture this access unit starts takes its pts and discard. Pictures
+	// wait in the frontend's output queue until received.
+	if session.config.codec == .H264 {
+		s.avc_decoder.pts, s.avc_decoder.discard = packet.pts, packet.discard
+	} else {
+		s.decoder.pts, s.decoder.discard = packet.pts, packet.discard
 	}
 	it := media.Nal_Iterator {
 		packet = packet,
@@ -294,17 +348,12 @@ decode_vulkan :: proc(
 	for {
 		nal, done, err := media.next_nal(&it)
 		if err != .None do return err
-		if done do break
+		if done do return .None
 		e: Error
-		if session.config.codec ==
-		   .H264 {e = decode_h264_nal(&state.avc_decoder, nal)} else {e = decode_h265_nal(&state.decoder, nal)}
+		if session.config.codec == .H264 {e = decode_h264_nal(&s.avc_decoder, nal)} else {e = decode_h265_nal(&s.decoder, nal)}
 		if e == .Invalid_Argument do return .Invalid_Input
 		if e != .None do return map_error(e)
-		// A packet may hold several pictures: each is taken as it becomes due,
-		// so the decoder never holds more than it must.
-		deliver_video(state, session.config.codec, receiver) or_return
 	}
-	return .None
 }
 
 @(private)
@@ -316,6 +365,6 @@ close_vulkan :: proc(session: ^media.Session) {
 	destroy_av1_decoder(&s.av1_decoder)
 	delete(s.input)
 	delete(s.packet)
-	delete(s.frame)
+	delete(s.pts)
 	free(s)
 }

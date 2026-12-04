@@ -46,11 +46,11 @@ Decode_Picture :: struct {
 	reset:             bool,
 }
 // A decoded picture, the one frame type of every hardware frontend, as
-// written into the caller's buffer: its visible Y', Cb and Cr planes, each
-// from the visible origin with rows `strides` bytes apart, at `offsets`.
-// That is yuv420p at 8 bits and yuv420p10le (LSB-aligned little-endian
-// u16) above, media.Video_Frame's shape; crop and coded size describe where
-// the picture sat in the decoded one.
+// written into the caller's memory: its visible Y', Cb and Cr planes, each
+// from the visible origin with rows `strides` bytes apart, at `offsets`,
+// `size` bytes in all. That is yuv420p at 8 bits and yuv420p10le
+// (LSB-aligned little-endian u16) above, media.Decoded_Video's layout;
+// crop and coded size describe where the picture sat in the decoded one.
 Decoder_Frame :: struct {
 	width, height, bit_depth:  int, // the visible size
 	storage_bits:              int, // 8 or 16
@@ -58,6 +58,21 @@ Decoder_Frame :: struct {
 	coded_width, coded_height: int,
 	poc:                       int,
 	offsets, strides:          [3]int, // bytes
+	size:                      int,
+	pts:                       i64, // of the packet that shows it
+}
+
+// Fills in the tight layout of a picture of frame's visible size and depth:
+// Y' then Cb then Cr, rows without padding; chroma of an odd size covers the
+// last luma row and column.
+frame_layout :: proc(frame: ^Decoder_Frame) {
+	b := frame.bit_depth > 8 ? 2 : 1
+	vcw, vch := (frame.width + 1) / 2, (frame.height + 1) / 2
+	luma, chroma := frame.width * frame.height * b, vcw * vch * b
+	frame.storage_bits = 8 * b
+	frame.offsets = {0, luma, luma + chroma}
+	frame.strides = {frame.width * b, vcw * b, vcw * b}
+	frame.size = luma + 2 * chroma
 }
 
 // The decoder's own pipelining: pictures decoding and reading back at once,
@@ -496,13 +511,12 @@ next_slot :: proc(dec: ^Decoder) -> (number: int, occupied: bool) {
 }
 
 // Waits for submission `number`'s readback and writes its visible samples
-// (frame's size and crop) into the caller's `into`, resized to fit (its
-// capacity never shrinks): Y' then Cb then Cr, tight rows. NV12's
-// interleaved chroma is split; P010 keeps its samples in the high bits, so
-// every sample is shifted down. The slot is then free. Pictures may be read
-// in any order.
-read_picture :: proc(dec: ^Decoder, number: int, frame: ^Decoder_Frame, into: ^[dynamic]u8) -> (err: Error) {
-	if dec == nil || !dec.initialized || dec.failed || frame == nil || into == nil || number < 0 do return .Invalid_Argument
+// (frame's size and crop) into dst, in frame_layout's layout: Y' then Cb
+// then Cr, tight rows. NV12's interleaved chroma is split; P010 keeps its
+// samples in the high bits, so every sample is shifted down. The slot is
+// then free. Pictures may be read in any order.
+read_picture :: proc(dec: ^Decoder, number: int, frame: Decoder_Frame, dst: []u8) -> (err: Error) {
+	if dec == nil || !dec.initialized || dec.failed || number < 0 do return .Invalid_Argument
 	slot := &dec.slots[number % DECODE_DEPTH]
 	if !slot.occupied || slot.number != number do return .Invalid_Argument
 	w, h := slot.width, slot.height
@@ -512,19 +526,14 @@ read_picture :: proc(dec: ^Decoder, number: int, frame: ^Decoder_Frame, into: ^[
 	cw := (w + 1) / 2 // chroma pairs per readback row
 	vcw, vch := (vw + 1) / 2, (vh + 1) / 2
 	luma_bytes, chroma_bytes := vw * vh * b, vcw * vch * b
-	// A Vulkan failure poisons the decoder; running out of memory does not,
-	// and the picture stays for another try. Either leaves `into` as it was.
-	defer if err != .None && err != .Out_Of_Memory do dec.failed = true
+	if frame.storage_bits != 8 * b || frame.size != luma_bytes + 2 * chroma_bytes || len(dst) < frame.size do return .Invalid_Argument
+	// A Vulkan failure poisons the decoder.
+	defer if err != .None do dec.failed = true
 	d := &dec.device
 	wait_timeline(d, {dec.read, u64(number + 1)}) or_return
 	sync_buffer(d, &slot.readback, false) or_return
-	// Every byte is written below.
-	if non_zero_resize(into, luma_bytes + 2 * chroma_bytes) != nil do return .Out_Of_Memory
-	frame.storage_bits = 8 * b
-	frame.offsets = {0, luma_bytes, luma_bytes + chroma_bytes}
-	frame.strides = {vw * b, vcw * b, vcw * b}
 	if b == 1 {
-		src, out := slot.readback.mapped, into[:]
+		src, out := slot.readback.mapped, dst
 		chroma := src[w * h:] // Cb, Cr pairs, cw to a row
 		u, v := out[luma_bytes:][:chroma_bytes], out[luma_bytes + chroma_bytes:][:chroma_bytes]
 		#no_bounds_check {
@@ -545,7 +554,7 @@ read_picture :: proc(dec: ^Decoder, number: int, frame: ^Decoder_Frame, into: ^[
 		}
 	} else {
 		src := ([^]u16)(slot.readback.mapped)
-		out := ([^]u16)(raw_data(into^))
+		out := ([^]u16)(raw_data(dst))
 		chroma := src[w * h:] // Cb, Cr pairs, cw to a row
 		u, v := out[vw * vh:][:vcw * vch], out[vw * vh + vcw * vch:][:vcw * vch]
 		#no_bounds_check {

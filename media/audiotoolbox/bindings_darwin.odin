@@ -66,6 +66,7 @@ AudioConverterComplexInputDataProc :: #type proc "c" (
 foreign audio_toolbox {
 	AudioConverterNew :: proc(source, destination: ^AudioStreamBasicDescription, converter: ^AudioConverterRef) -> OSStatus ---
 	AudioConverterDispose :: proc(converter: AudioConverterRef) -> OSStatus ---
+	AudioConverterReset :: proc(converter: AudioConverterRef) -> OSStatus ---
 	AudioConverterSetProperty :: proc(converter: AudioConverterRef, id: u32, size: u32, data: rawptr) -> OSStatus ---
 	AudioConverterGetProperty :: proc(converter: AudioConverterRef, id: u32, size: ^u32, data: rawptr) -> OSStatus ---
 	AudioConverterFillComplexBuffer :: proc(converter: AudioConverterRef, input: AudioConverterComplexInputDataProc, user: rawptr, packets: ^u32, output: ^AudioBufferList, descriptions: ^AudioStreamPacketDescription) -> OSStatus ---

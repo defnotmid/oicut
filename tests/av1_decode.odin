@@ -19,13 +19,14 @@ Sink :: struct {
 // Writes every frame due, each a tight yuv420p (or yuv420p10le) picture.
 take :: proc(d: ^vulkan.AV1_Decoder, s: ^Sink) {
 	for {
-		_, ready, err := vulkan.receive_av1_frame(d, &s.bytes)
+		frame, ready, err := vulkan.receive_av1_frame(d, s.bytes[:])
+		if err == .Output_Too_Small {resize(&s.bytes, frame.size); continue}
 		if err != .None {
 			fmt.eprintln("receive:", err)
 			os.exit(1)
 		}
 		if !ready do return
-		os.write(s.out, s.bytes[:])
+		os.write(s.out, s.bytes[:frame.size])
 		s.frames += 1
 	}
 }

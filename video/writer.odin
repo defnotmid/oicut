@@ -98,6 +98,7 @@ Writer :: struct {
 	aac_order:      [8]u8, // AAC channel j takes WAVE-order input channel aac_order[j]
 	reorder:        bool,
 	pcm_total:      i64, // input samples per channel
+	packet:         [dynamic]u8, // the video packet being written
 	queue:          [dynamic]u8, // encoded audio waiting to interleave
 	queued:         [dynamic]Queued_Audio,
 	queue_head:     int,
@@ -135,6 +136,10 @@ media_error :: proc(e: media.Error) -> Error {
 		return .Closed
 	case .Stopped:
 		return .Stopped
+	case .Out_Of_Memory:
+		return .Out_Of_Memory
+	case .Output_Pending, .Output_Too_Small:
+		return .Codec_Error // the receiving side broke media's contract
 	}
 	return .Codec_Error
 }
@@ -455,15 +460,55 @@ frame_ticks :: proc(w: ^Writer, seconds: Maybe(f64)) -> (ticks: i64, err: Error)
 
 @(private)
 encode_planes :: proc(w: ^Writer, frame: media.Video_Frame, ticks: i64) -> Error {
-	// Before encoding: an encoder may return the picture during the call.
 	if _, e := append(&w.times, ticks); e != nil do return .Out_Of_Memory
-	if e := media.encode_video(&w.video, frame, {packet = on_video_packet, user = w}); e != .None {
+	if e := media.encode_video(&w.video, frame); e != .None {
 		w.error_detail = w.video.error_detail
 		w.err = media_error(e)
 		return w.err
 	}
 	w.frames += 1
 	w.last_ticks = ticks
+	return receive_video_packets(w)
+}
+
+// Writes every packet the video encoder has ready.
+@(private)
+receive_video_packets :: proc(w: ^Writer) -> Error {
+	for w.err == .None {
+		packet, ready, e := media.receive_packet(&w.video, &w.packet)
+		if e != .None {
+			w.error_detail = w.video.error_detail
+			w.err = media_error(e)
+		}
+		if !ready do break
+		write_video_packet(w, packet, w.packet[:])
+	}
+	return w.err
+}
+
+// Queues every packet the audio encoder has ready, received in place at
+// the end of the queue.
+@(private)
+receive_audio_packets :: proc(w: ^Writer) -> Error {
+	for w.err == .None {
+		// An empty destination asks for the next packet's size.
+		packet, ready, e := media.receive_packet(&w.audio, []u8{})
+		if e == .None && !ready do break
+		if e != .Output_Too_Small {
+			w.error_detail = w.audio.error_detail
+			w.err = media_error(e)
+			break
+		}
+		offset := len(w.queue)
+		if offset + packet.size > cap(w.queue) && reserve(&w.queue, max(2 * cap(w.queue), offset + packet.size)) != nil {w.err = .Out_Of_Memory; break}
+		non_zero_resize(&w.queue, offset + packet.size)
+		if _, _, re := media.receive_packet(&w.audio, w.queue[offset:]); re != .None {
+			w.error_detail = w.audio.error_detail
+			w.err = media_error(re)
+			break
+		}
+		append(&w.queued, Queued_Audio{offset = offset, size = packet.size, pts = packet.sample_index})
+	}
 	return w.err
 }
 
@@ -490,11 +535,9 @@ sample_written :: proc(w: ^Writer) {
 }
 
 @(private)
-on_video_packet :: proc(packet: media.Packet, user: rawptr) {
-	w := (^Writer)(user)
-	if w.err != .None do return
+write_video_packet :: proc(w: ^Writer, packet: media.Encoded_Packet, data: []u8) {
 	if w.config.codec == .VP9 {
-		add_vp9_packet(w, packet)
+		add_vp9_packet(w, packet, data)
 		return
 	}
 	if w.config.codec == .AV1 {
@@ -503,7 +546,7 @@ on_video_packet :: proc(packet: media.Packet, user: rawptr) {
 		if w.queue_head < len(w.queued) && audio_before(w, w.queued[w.queue_head].pts, pts, 0) {
 			flush_audio(w, pts, INTERLEAVE_SECONDS)
 		}
-		if e := mp4.write_video_packet(&w.mux, w.video_track, packet.data, pts, pts, packet.keyframe); e != .None {
+		if e := mp4.write_video_packet(&w.mux, w.video_track, data, pts, pts, packet.keyframe); e != .None {
 			w.err = mp4_error(e)
 			return
 		}
@@ -512,12 +555,12 @@ on_video_packet :: proc(packet: media.Packet, user: rawptr) {
 	}
 	codec: mp4.Codec = w.config.codec == .H264 ? .H264 : .H265
 	if packet.framing == .NAL {
-		add_video_nal(w, codec, packet.data)
+		add_video_nal(w, codec, data)
 		return
 	}
 	pos := 0
 	for {
-		nal, ok := mp4.next_annex_b_nal(packet.data, &pos)
+		nal, ok := mp4.next_annex_b_nal(data, &pos)
 		if !ok do break
 		add_video_nal(w, codec, nal)
 		if w.err != .None do return
@@ -585,15 +628,6 @@ flush_audio :: proc(w: ^Writer, video: i64, seconds: f64) {
 	}
 }
 
-@(private)
-on_audio_packet :: proc(packet: media.Packet, user: rawptr) {
-	w := (^Writer)(user)
-	if w.err != .None do return
-	offset := len(w.queue)
-	if _, e := append(&w.queue, ..packet.data); e != nil {w.err = .Out_Of_Memory; return}
-	append(&w.queued, Queued_Audio{offset = offset, size = len(packet.data), pts = packet.sample_index})
-}
-
 // Appends interleaved PCM (len a multiple of the channel count). Samples are
 // clamped to [-1, 1]; NaN becomes silence. Supply audio before or alongside
 // the video it accompanies to interleave the file; audio written after the
@@ -634,13 +668,13 @@ encode_pcm :: proc(w: ^Writer) -> Error {
 		channels            = w.config.channels,
 		samples_per_channel = len(w.pcm) / w.config.channels,
 	}
-	if e := media.encode_audio(&w.audio, frame, {packet = on_audio_packet, user = w}); e != .None {
+	if e := media.encode_audio(&w.audio, frame); e != .None {
 		w.error_detail = w.audio.error_detail
 		w.err = media_error(e)
 		return w.err
 	}
 	w.pcm_fill = 0
-	return w.err
+	return receive_audio_packets(w)
 }
 
 // Drains the encoders, trims the AAC padding through the edit list, writes
@@ -656,19 +690,21 @@ finish :: proc(w: ^Writer) -> Error {
 		if w.config.codec == .VP9 {
 			finish_opus(w) or_return
 		} else {
-			if e := media.drain(&w.audio, {packet = on_audio_packet, user = w}); e != .None {
+			if e := media.drain(&w.audio); e != .None {
 				w.err = media_error(e)
 				return w.err
 			}
+			receive_audio_packets(w) or_return
 			if e := mp4.set_track_end(&w.mux, w.audio_track, w.pcm_total); e != .None do return mp4_error(e)
 		}
 	}
 	if w.has_video {
-		if e := media.drain(&w.video, {packet = on_video_packet, user = w}); e != .None {
+		if e := media.drain(&w.video); e != .None {
 			w.error_detail = w.video.error_detail
 			w.err = media_error(e)
 			return w.err
 		}
+		receive_video_packets(w) or_return
 		close_video_sample(w)
 		if w.err != .None do return w.err
 		if w.samples != w.frames {
@@ -700,6 +736,7 @@ destroy :: proc(w: ^Writer) {
 	delete(w.alpha_plane)
 	destroy_alpha_scratch(&w.alpha_scratch)
 	delete(w.pcm)
+	delete(w.packet)
 	delete(w.queue)
 	delete(w.queued)
 	delete(w.times)
@@ -715,7 +752,7 @@ video_backend :: proc(w: ^Writer) -> (media.Backend, string) {
 // nanoseconds; it lasts until the next frame where that is already known,
 // else a frame at the configured rate.
 @(private)
-add_vp9_packet :: proc(w: ^Writer, packet: media.Packet) {
+add_vp9_packet :: proc(w: ^Writer, packet: media.Encoded_Packet, data: []u8) {
 	ticks, ok := sample_ticks(w)
 	if !ok do return
 	// The audio up to this frame first, so clusters keep time order.
@@ -723,7 +760,9 @@ add_vp9_packet :: proc(w: ^Writer, packet: media.Packet) {
 	if w.err != .None do return
 	next := w.time_head + 1 < len(w.times) ? w.times[w.time_head + 1] : ticks + w.frame_duration
 	pts := ticks_ns(w, ticks)
-	if e := webm.write_sample(&w.webm, packet.data, pts, packet.keyframe, packet.alpha, ticks_ns(w, next) - pts); e != .None {
+	// The alpha stream's frame follows the colour frame.
+	frame, alpha := data[:packet.size], data[packet.size:][:packet.alpha_size]
+	if e := webm.write_sample(&w.webm, frame, pts, packet.keyframe, alpha, ticks_ns(w, next) - pts); e != .None {
 		w.err = container_error(e)
 		return
 	}
@@ -744,10 +783,11 @@ finish_opus :: proc(w: ^Writer) -> Error {
 	if w.pcm_total == 0 do return .None
 	frames := (w.pcm_total + 959) / 960
 	if tail := w.pcm_total % 960; tail == 0 || tail > 960 - opus.ENCODER_PRE_SKIP {
-		if e := media.drain(&w.audio, {packet = on_audio_packet, user = w}); e != .None {
+		if e := media.drain(&w.audio); e != .None {
 			w.err = media_error(e)
 			return w.err
 		}
+		receive_audio_packets(w) or_return
 		frames += 1
 	}
 	w.audio_discard = frames * 960 - opus.ENCODER_PRE_SKIP - w.pcm_total

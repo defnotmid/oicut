@@ -17,11 +17,15 @@ H264_Decoder :: struct {
 	format_dirty:                      bool,
 	display:                           [dynamic]H264_Display, // pictures the parser has released, in display order
 	seen_picture, initialized, failed: bool,
+	// The access unit being sent: the picture it starts takes its pts and,
+	// with discard, is decoded for reference only and never shown.
+	pts:                               i64,
+	discard:                           bool,
 }
 @(private)
 H264_Display :: struct {
 	pic_id: i32,
-	poc:    i32,
+	pts:    i64,
 }
 
 // no_reordering: the caller asserts that presentation order is decode order.
@@ -49,7 +53,7 @@ destroy_h264_decoder :: proc(d: ^H264_Decoder) {
 	d^ = {}
 }
 
-decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8, receiver: Receiver, user: rawptr) -> (err: Error) {
+decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None do d.failed = true
 	if len(data) < 1 || data[0] & 0x80 != 0 do return .Invalid_Argument
@@ -60,7 +64,7 @@ decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8, receiver: Receiver, user: 
 	reader := avc.init_bit_reader(rbsp)
 	#partial switch nal_type {
 	case .Sequence_Parameter_Set, .Picture_Parameter_Set:
-		if err = h264_finish_picture(d, receiver, user); err != .None do return
+		if err = h264_finish_picture(d); err != .None do return
 		if nal_type == .Sequence_Parameter_Set {
 			value, ok := avcd.parse_sequence_parameter_set(&reader)
 			if !ok do return .Invalid_Argument
@@ -79,7 +83,7 @@ decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8, receiver: Receiver, user: 
 		d.format_dirty = true
 		return .None
 	case .End_Of_Seq, .End_Of_Stream:
-		return flush_h264_decoder(d, receiver, user)
+		return flush_h264_decoder(d)
 	case .Slice_IDR, .Slice_Non_IDR:
 	case .Slice_DPA, .Slice_DPB, .Slice_DPC:
 		return .Unsupported
@@ -93,12 +97,13 @@ decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8, receiver: Receiver, user: 
 	if avcd.sequence_parameter_set_error(s) != .None || avcd.picture_parameter_set_error(p) != .None || header.slice_type == .SP || header.slice_type == .SI do return .Unsupported
 	if header.redundant_pic_cnt > 0 do return .None
 	if avcd.starts_new_picture(state, &header, s) {
-		if err = h264_finish_picture(d, receiver, user); err != .None do return
+		if err = h264_finish_picture(d); err != .None do return
 		if !d.seen_picture && !header.is_idr do return .Unsupported
 		d.seen_picture = true
 		avcd.release_unused_pictures(state)
 		avcd.activate_sequence_parameter_set_metadata(state, s)
 		if header.slice_type == .B && state.max_reorder == 0 && !state.no_reordering do state.max_reorder = state.dpb_size
+		state.pts, state.discard = d.pts, d.discard
 		if _, reason := avcd.start_picture_metadata(state, s, &header); reason != .None do return .Unsupported
 		state.current_sequence_parameter_set_id = state.active_sequence_parameter_set_id
 		state.current_picture_parameter_set_id = state.active_picture_parameter_set_id
@@ -111,13 +116,25 @@ decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8, receiver: Receiver, user: 
 	return append_nal(&d.pictures, data)
 }
 
+// Forgets the stream for a seek: every picture not yet received, the
+// picture being assembled, references and POC state. Parameter sets and the
+// session stay; decoding restarts at the next IDR picture.
+reset_h264_decoder :: proc(d: ^H264_Decoder) -> Error {
+	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
+	reset_pictures(&d.pictures)
+	avcd.reset_decoder(&d.syntax)
+	clear(&d.display)
+	d.seen_picture, d.pts, d.discard = false, 0, false
+	return .None
+}
+
 // Shows every picture still waiting, at the end of the stream.
-flush_h264_decoder :: proc(d: ^H264_Decoder, receiver: Receiver, user: rawptr) -> (err: Error) {
+flush_h264_decoder :: proc(d: ^H264_Decoder) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None do d.failed = true
-	if err = h264_finish_picture(d, receiver, user); err != .None do return
+	if err = h264_finish_picture(d); err != .None do return
 	avcd.flush_output(&d.syntax)
-	h264_show(d, receiver, user)
+	h264_show(d)
 	return .None
 }
 
@@ -146,7 +163,7 @@ h264_update_format :: proc(d: ^H264_Decoder) -> Error {
 }
 
 @(private)
-h264_finish_picture :: proc(d: ^H264_Decoder, receiver: Receiver, user: rawptr) -> Error {
+h264_finish_picture :: proc(d: ^H264_Decoder) -> Error {
 	state := &d.syntax
 	if state.curr == nil do return .None
 	s := &state.sequence_parameters[state.current_sequence_parameter_set_id]
@@ -166,26 +183,26 @@ h264_finish_picture :: proc(d: ^H264_Decoder, receiver: Receiver, user: rawptr) 
 	state.curr = nil
 	state.have_prev_slice = false
 	if err := decode_picture(&d.pictures, frame, i64(pic_id)); err != .None do return err
-	h264_show(d, receiver, user)
+	h264_show(d)
 	return .None
 }
 
 // Shows held pictures while the next in display order has been decoded,
 // and drops those the parser will never show (an IDR can discard them).
 @(private)
-h264_show :: proc(d: ^H264_Decoder, receiver: Receiver, user: rawptr) {
+h264_show :: proc(d: ^H264_Decoder) {
 	for {
 		pic := avcd.next_output_frame(&d.syntax)
 		if pic == nil do break
-		append(&d.display, H264_Display{pic.pic_id, pic.poc})
+		append(&d.display, H264_Display{pic.pic_id, pic.pts})
 	}
 	p := &d.pictures
 	outer: for len(d.display) > 0 {
-		for &h, i in p.held {
+		for h, i in p.held {
 			if i64(d.display[0].pic_id) != h.id do continue
-			h.frame.poc = int(d.display[0].poc)
+			pts := d.display[0].pts
 			ordered_remove(&d.display, 0)
-			show(p, i, receiver, user)
+			show(p, i, pts)
 			continue outer
 		}
 		break

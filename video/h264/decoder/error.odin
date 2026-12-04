@@ -26,6 +26,9 @@ Error :: enum {
 	Unsupported_Slice_Groups,
 	Unsupported_Slice_Type,
 	Unsupported_Data_Partitioning,
+	// A new picture size needs storage a picture kept by hold_output still
+	// holds: release_output it first.
+	Output_Held,
 }
 
 is_unsupported :: proc(err: Error) -> bool {
@@ -91,6 +94,8 @@ error_description :: proc(err: Error) -> string {
 		return "SP/SI slices are not supported"
 	case .Unsupported_Data_Partitioning:
 		return "data partitioning is not supported"
+	case .Output_Held:
+		return "the picture size changed while an output picture was held"
 	}
 	return "unknown H.264 decode error"
 }

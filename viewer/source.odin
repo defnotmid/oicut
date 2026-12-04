@@ -40,7 +40,8 @@ Source :: struct {
 	options:               ^native.Options,
 	session:               media.Session,
 	session_open:          bool,
-	nals:                  media.Nal_Iterator,
+	units:                 media.Access_Unit_Iterator,
+	planes:                [dynamic]u8, // a received raw picture
 	drained:               bool, // the session was drained at the end of the stream
 	cursor:                int, // next ADTS frame
 	queue:                 [dynamic]Frame, // decoded raw video, oldest first
@@ -100,6 +101,7 @@ source_close :: proc(s: ^Source) {
 	delete(s.queue)
 	delete(s.spare)
 	delete(s.pcm)
+	delete(s.planes)
 	delete(s.data)
 	delete(s.label)
 	delete(s.audio_label)
@@ -253,7 +255,7 @@ restart_raw :: proc(s: ^Source) -> bool {
 		return false
 	}
 	s.session_open = true
-	s.nals = {packet = {data = s.data, framing = .Annex_B}}
+	s.units = media.access_units(s.data, s.codec)
 	s.cursor = 0
 	s.decoded = 0
 	s.drained = false
@@ -264,29 +266,41 @@ restart_raw :: proc(s: ^Source) -> bool {
 	return true
 }
 
-// Feeds NAL units until a picture comes out, then drains at the end.
+// Feeds access units until a picture comes out, then drains at the end (or
+// at a malformed rest).
 @(private)
 feed_raw_video :: proc(s: ^Source) -> bool {
-	receiver := media.Receiver{video = on_raw_frame, user = s}
 	for len(s.queue) == 0 {
 		if s.drained do return false
-		nal, done, err := media.next_nal(&s.nals)
+		unit, done, err := media.next_access_unit(&s.units)
 		if err != .None || done {
 			s.drained = true
-			media.drain(&s.session, receiver)
+			media.drain(&s.session)
+			receive_raw_frames(s)
 			return len(s.queue) > 0
 		}
-		if e := media.decode(&s.session, {data = nal, framing = .NAL}, receiver); e != .None {
+		if e := media.decode(&s.session, {data = unit, framing = .Annex_B}); e != .None {
 			s.error_detail = fmt.aprintf("decode: %v %s", e, s.session.error_detail)
 			return false
 		}
+		if !receive_raw_frames(s) do return false
 	}
 	return true
 }
 
+// Converts every picture the decoder has ready to RGBA.
 @(private)
-on_raw_frame :: proc(f: media.Video_Frame, user: rawptr) {
-	s := (^Source)(user)
+receive_raw_frames :: proc(s: ^Source) -> bool {
+	for {
+		f, ready, e := media.receive_video(&s.session, &s.planes)
+		if e != .None {s.error_detail = fmt.aprintf("decode: %v %s", e, s.session.error_detail); return false}
+		if !ready do return true
+		raw_frame(s, f)
+	}
+}
+
+@(private)
+raw_frame :: proc(s: ^Source, f: media.Decoded_Video) {
 	size := f.width * f.height * 4
 	rgba: []u8
 	for len(s.spare) > 0 {
@@ -299,10 +313,9 @@ on_raw_frame :: proc(f: media.Video_Frame, user: rawptr) {
 	m: video.Matrix = f.height <= 576 ? .BT601 : .BT709
 	s.coefficients = video.yuv_to_rgb_coefficients(m, false, f.bit_depth)
 	sx, sy := media.chroma_subsampling(f.chroma)
-	planes := [3][]u8{f.planes[0].data, f.planes[1].data, f.planes[2].data}
-	strides := [3]int{f.planes[0].stride, f.planes[1].stride, f.planes[2].stride}
+	planes := [3][]u8{s.planes[f.offsets[0]:], s.planes[f.offsets[1]:], s.planes[f.offsets[2]:]}
 	if f.chroma == .Monochrome do planes[1], planes[2] = nil, nil
-	video.yuv_to_rgba(planes, strides, f.width, f.height, f.storage_bits, uint(sx >> 1), uint(sy >> 1), &s.coefficients, rgba, f.width * 4)
+	video.yuv_to_rgba(planes, f.strides, f.width, f.height, f.storage_bits, uint(sx >> 1), uint(sy >> 1), &s.coefficients, rgba, f.width * 4)
 	append(&s.queue, Frame{rgba, f.width, f.height, f64(s.decoded) / s.fps, s.decoded})
 	s.decoded += 1
 }
@@ -317,13 +330,17 @@ feed_raw_audio :: proc(s: ^Source) -> bool {
 		packet := s.data[s.cursor:][:length]
 		s.cursor += length
 		before := len(s.pcm)
-		if media.decode(&s.session, {data = packet, framing = .ADTS}, {audio = on_raw_audio, user = s}) != .None do continue
+		if media.decode(&s.session, {data = packet, framing = .ADTS}) != .None do continue
+		for {
+			// An empty destination asks for the next frame's size; it is
+			// received in place after the PCM waiting.
+			f, _, e := media.receive_audio(&s.session, []f32{})
+			if e != .Output_Too_Small do break
+			at, n := len(s.pcm), f.samples_per_channel * f.channels
+			if at + n > cap(s.pcm) do reserve(&s.pcm, max(2 * cap(s.pcm), at + n))
+			resize(&s.pcm, at + n)
+			if _, _, re := media.receive_audio(&s.session, s.pcm[at:]); re != .None {resize(&s.pcm, at); break}
+		}
 		if len(s.pcm) > before do return true
 	}
-}
-
-@(private)
-on_raw_audio :: proc(f: media.Audio_Frame, user: rawptr) {
-	s := (^Source)(user)
-	append(&s.pcm, ..f.samples)
 }

@@ -65,7 +65,8 @@ Chroma :: enum {
 }
 Framing :: enum {
 	Annex_B,
-	NAL,
+	NAL, // one NAL unit, without a start code
+	Length_Prefixed, // NAL units, each after its big-endian length in Packet.nal_length_size bytes (MP4 and Matroska samples)
 	ADTS,
 	Raw_AAC,
 	LOAS,
@@ -98,6 +99,13 @@ Error :: enum {
 	Ended,
 	Failed,
 	Stopped, // the stop flag of the job it ran in cut its work short (oplat:work)
+	// An output waits to be received: the send call took nothing. Receive
+	// until none is ready, then send again.
+	Output_Pending,
+	// The destination is smaller than the output's size, which the call
+	// returns; nothing was taken.
+	Output_Too_Small,
+	Out_Of_Memory, // growing the caller's destination failed; nothing was taken
 }
 
 Config :: struct {
@@ -139,61 +147,125 @@ Config :: struct {
 
 // Strides and lengths are in bytes. Each slice starts at the visible origin;
 // it must contain (height-1)*stride + width*storage_bits/8 bytes.
+// A plane the caller owns: rows `stride` bytes apart from the visible origin,
+// at least (height-1)*stride + width*storage_bits/8 bytes.
 Plane :: struct {
 	data:   []u8,
 	stride: int,
 }
-Video_Frame :: struct {
+
+// What a picture is, for the frames encoders take and the ones decoders give.
+Video_Format :: struct {
 	width, height:                             int,
 	coded_width, coded_height, crop_x, crop_y: int,
 	bit_depth, storage_bits:                   int,
 	chroma:                                    Chroma,
-	planes:                                    [3]Plane,
-	// encode, 4:2:0: planes[1] holds Cb and Cr interleaved (NV12, Vulkan
-	// Video's own layout) and planes[2] is unused.
-	chroma_interleaved:                        bool,
-	poc:                                       int,
-	// Alpha with the luma plane's size, depth and storage; empty without
-	// alpha (decode: ProRes 4444, VP9 with an alpha stream, HEVC with an
-	// auxiliary alpha layer, decoded natively).
-	alpha:                                     Plane,
-	// decode: the colour planes are premultiplied by alpha (HEVC
+	// The colour planes are premultiplied by alpha (HEVC
 	// alpha_channel_use_idc 1); false for straight colour.
 	alpha_premultiplied:                       bool,
-	// decode: the colour description the bitstream carries for this frame;
-	// zero primaries when it has none. Matrix 0 (identity) marks RGB
-	// stored as G, B, R planes.
+	// The colour description the bitstream carries (decode) or the encoder
+	// writes; zero primaries when there is none. Matrix 0 (identity) marks
+	// RGB stored as G, B, R planes.
 	color:                                     Color,
 }
+
+// A picture to encode, in planes the caller owns, read during the call only.
+Video_Frame :: struct {
+	using format:       Video_Format,
+	planes:             [3]Plane,
+	// 4:2:0: planes[1] holds Cb and Cr interleaved (NV12, Vulkan Video's own
+	// layout) and planes[2] is unused.
+	chroma_interleaved: bool,
+	// Alpha with the luma plane's size, depth and storage; empty without
+	// alpha (Config.alpha).
+	alpha:              Plane,
+	pts:                i64, // opaque; comes back on its packet
+}
+
+// A decoded picture as receive_video wrote it into the caller's destination:
+// each plane at its offset, rows `strides` bytes apart with no padding,
+// bytes at 8 bits and LSB-aligned u16 above; `size` bytes in all. Alpha
+// (ProRes 4444, VP9 with an alpha stream, HEVC with an auxiliary alpha
+// layer) follows the colour planes; alpha_stride 0 means none.
+Decoded_Video :: struct {
+	using format:               Video_Format,
+	offsets, strides:           [3]int,
+	alpha_offset, alpha_stride: int,
+	size:                       int,
+	pts:                        i64, // of the packet that shows it
+}
+
+// PCM to encode, read during the call only.
 Audio_Frame :: struct {
 	samples:                                    []f32, // interleaved; exactly samples_per_channel*channels values
 	sample_rate, channels, samples_per_channel: int,
 	sample_index:                               i64,
 }
+
+// Decoded PCM as receive_audio wrote it: samples_per_channel * channels
+// interleaved values at the start of the destination.
+Decoded_Audio :: struct {
+	sample_rate, channels, samples_per_channel: int,
+	sample_index:                               i64,
+	pts:                                        i64, // of the packet it came from
+}
+
+// Coded input to decode, read during the call only. A packet is one access
+// unit: one picture (H.264 and H.265, its parameter sets in it or an earlier
+// packet; a packet of parameter sets alone shows nothing), one
+// VP9 frame or superframe, one AV1 temporal unit, one ProRes frame, or one
+// audio packet. Raw streams are split by their demuxer.
 Packet :: struct {
-	data:             []u8,
+	data:            []u8,
+	framing:         Framing,
+	nal_length_size: int, // Length_Prefixed: 1, 2 or 4
+	// Opaque, never ordered: it comes back on every frame this packet shows
+	// (AV1's show_existing_frame shows in the packet that says so).
+	pts:          i64,
+	// Decode for reference only: nothing this packet shows is output (a
+	// seek's pre-roll). AV1 still keeps its showable hidden frames.
+	discard:      bool,
+	// Audio: a nonzero sample_rate marks explicit timing, the packet's first
+	// sample at sample_index of that rate.
+	sample_index: i64,
+	sample_rate:  int,
+	// VP9: the alpha stream's frame for this packet (WebM BlockAdditional 1),
+	// decoded by its own decoder into the alpha plane. Nil without alpha.
+	alpha:        []u8,
+}
+
+// An encoded packet as receive_packet wrote it: `size` bytes, then VP9's
+// alpha stream packet, `alpha_size` bytes.
+Encoded_Packet :: struct {
+	size, alpha_size: int,
 	framing:          Framing,
-	// AAC samples/channel, in the input PCM timeline. Encoded output starts
-	// at -frame_samples for priming; input sample zero follows that delay.
-	// Preserve the original unpadded input length separately for final padding.
-	// A nonzero sample_rate marks explicit timing on decoder input packets.
+	keyframe:         bool, // VP9 and AV1 (H.264 and H.265 say so in their NAL units)
+	pts:              i64, // of the frame it codes
+	// AAC and Opus samples/channel, in the input PCM timeline. AAC output
+	// starts at -frame_samples for priming; input sample zero follows that
+	// delay. Preserve the unpadded input length separately for final padding.
 	sample_index:     i64,
 	duration_samples: int,
 	sample_rate:      int,
-	// VP9: the alpha stream's frame for this packet (WebM BlockAdditional 1),
-	// decoded by its own decoder into Video_Frame.alpha. Nil without alpha.
-	alpha:            []u8,
-	// encode, VP9: the packet is a keyframe (H.264/H.265 say so in their NAL units).
-	keyframe:         bool,
 }
 
-// Output is borrowed for the callback only. Consume/copy it before returning.
-// Callbacks execute on the calling thread and must not re-enter the session.
-Receiver :: struct {
-	video:  proc(frame: Video_Frame, user: rawptr),
-	audio:  proc(frame: Audio_Frame, user: rawptr),
-	packet: proc(packet: Packet, user: rawptr),
-	user:   rawptr,
+// What a session gives: decoders frames, encoders packets.
+Output :: union {
+	Decoded_Video,
+	Decoded_Audio,
+	Encoded_Packet,
+}
+
+output_size :: proc(output: Output) -> int {
+	switch o in output {
+	case Decoded_Video:
+		return o.size
+	case Decoded_Audio:
+		return o.samples_per_channel * o.channels * size_of(f32)
+	case Encoded_Packet:
+		return o.size + o.alpha_size
+	}
+	return 0
 }
 
 Provider :: struct {
@@ -216,10 +288,19 @@ Session :: struct {
 	error_detail:        string, // provider-owned diagnostic, valid until the next call/close
 	allocator:           mem.Allocator,
 	state:               rawptr,
-	decode_impl:         proc(session: ^Session, packet: Packet, receiver: Receiver) -> Error,
-	video_impl:          proc(session: ^Session, frame: Video_Frame, receiver: Receiver) -> Error,
-	audio_impl:          proc(session: ^Session, frame: Audio_Frame, receiver: Receiver) -> Error,
-	drain_impl:          proc(session: ^Session, receiver: Receiver) -> Error,
+	// Providers. Sends take their input and leave what it completes for
+	// next_impl; media refuses a send while next_impl has one ready.
+	decode_impl:         proc(session: ^Session, packet: Packet) -> Error,
+	video_impl:          proc(session: ^Session, frame: Video_Frame) -> Error,
+	audio_impl:          proc(session: ^Session, frame: Audio_Frame) -> Error,
+	drain_impl:          proc(session: ^Session) -> Error,
+	reset_impl:          proc(session: ^Session) -> Error, // decoders
+	// The next output ready to receive, described (its size) but not taken;
+	// ready is false when none is. After drain it may produce the next.
+	next_impl:           proc(session: ^Session) -> (output: Output, ready: bool, err: Error),
+	// Writes the output next_impl described into dst, exactly its size, and
+	// drops it.
+	take_impl:           proc(session: ^Session, dst: []u8) -> Error,
 	close_impl:          proc(session: ^Session),
 	busy, ended, failed: bool,
 }
@@ -302,10 +383,12 @@ open :: proc(
 				err = provider.open(session, config, provider.user)
 				if err == .None {
 					missing_handler :=
-						config.operation == .Decode ? session.decode_impl == nil : (is_audio(config.codec) ? session.audio_impl == nil : session.video_impl == nil)
+						config.operation == .Decode ? session.decode_impl == nil || session.reset_impl == nil : (is_audio(config.codec) ? session.audio_impl == nil : session.video_impl == nil)
 					if session.state == nil ||
 					   session.close_impl == nil ||
 					   session.drain_impl == nil ||
+					   session.next_impl == nil ||
+					   session.take_impl == nil ||
 					   missing_handler {
 						if session.close_impl != nil do session.close_impl(session)
 						session^ = {}
@@ -346,33 +429,58 @@ begin_call :: proc(session: ^Session, operation: Operation) -> Error {
 	return .None
 }
 
-decode :: proc(session: ^Session, packet: Packet, receiver: Receiver) -> Error {
+// Sessions send and receive, as FFmpeg's codecs do. A send (decode,
+// encode_video, encode_audio, drain) takes input; what it completes becomes
+// ready, and receive_video, receive_audio or receive_packet writes each into
+// memory the caller owns. A send refuses with Output_Pending, taking
+// nothing, while an output is ready: receive until none is, then send. After
+// drain, receives give every remaining output, then none.
+
+// A ready output refuses the send that would overwrite it.
+@(private)
+refuse_pending :: proc(session: ^Session) -> Error {
+	_, ready, err := session.next_impl(session)
+	if err != .None {
+		session.failed = true
+		return err
+	}
+	return ready ? .Output_Pending : .None
+}
+
+@(private)
+keeps_session :: proc(err: Error) -> bool {
+	return err == .None || err == .Busy || err == .Output_Pending || err == .Output_Too_Small || err == .Out_Of_Memory
+}
+
+decode :: proc(session: ^Session, packet: Packet) -> Error {
 	if err := begin_call(session, .Decode); err != .None do return err
 	defer session.busy = false
 	context.allocator = session.allocator
 	if session.decode_impl == nil do return .Unsupported
 	if len(packet.data) == 0 do return .Invalid_Input
-	err := session.decode_impl(session, packet, receiver)
-	// A rejected codec call may have advanced references or emitted outputs.
-	// Recovery starts a new session at a random-access point, never switches
-	// backends in the middle of a stream.
-	if err != .None && err != .Busy do session.failed = true
+	if err := refuse_pending(session); err != .None do return err
+	err := session.decode_impl(session, packet)
+	// A rejected codec call may have advanced references or completed
+	// outputs. Recovery starts a new session at a random-access point, never
+	// switches backends in the middle of a stream.
+	if !keeps_session(err) do session.failed = true
 	return err
 }
 
-encode_video :: proc(session: ^Session, frame: Video_Frame, receiver: Receiver) -> Error {
+encode_video :: proc(session: ^Session, frame: Video_Frame) -> Error {
 	if err := begin_call(session, .Encode); err != .None do return err
 	defer session.busy = false
 	context.allocator = session.allocator
 	if is_audio(session.config.codec) || session.video_impl == nil do return .Wrong_Operation
 	if frame.width != session.config.width || frame.height != session.config.height || frame.chroma != session.config.chroma || frame.bit_depth != (session.config.bit_depth == 0 ? 8 : session.config.bit_depth) do return .Invalid_Input
 	if err := validate_frame(frame); err != .None do return err
-	err := session.video_impl(session, frame, receiver)
+	if err := refuse_pending(session); err != .None do return err
+	err := session.video_impl(session, frame)
 	if err == .Codec_Error || err == .Driver_Error do session.failed = true
 	return err
 }
 
-encode_audio :: proc(session: ^Session, frame: Audio_Frame, receiver: Receiver) -> Error {
+encode_audio :: proc(session: ^Session, frame: Audio_Frame) -> Error {
 	if err := begin_call(session, .Encode); err != .None do return err
 	defer session.busy = false
 	context.allocator = session.allocator
@@ -380,12 +488,14 @@ encode_audio :: proc(session: ^Session, frame: Audio_Frame, receiver: Receiver) 
 	// AAC frames are 1024 samples (or 960); Opus's 960 (20 ms).
 	n := session.config.frame_samples != 0 ? session.config.frame_samples : (session.config.codec == .Opus ? 960 : 1024)
 	if frame.sample_rate != session.config.sample_rate || frame.channels != session.config.channels || frame.samples_per_channel != n || len(frame.samples) != n * frame.channels do return .Invalid_Input
-	err := session.audio_impl(session, frame, receiver)
+	if err := refuse_pending(session); err != .None do return err
+	err := session.audio_impl(session, frame)
 	if err == .Codec_Error || err == .Driver_Error do session.failed = true
 	return err
 }
 
-drain :: proc(session: ^Session, receiver: Receiver) -> Error {
+// Ends the input. Receives then give every remaining output, then none.
+drain :: proc(session: ^Session) -> Error {
 	if session == nil || session.state == nil do return .Closed
 	if session.busy do return .Busy
 	if session.failed do return .Failed
@@ -394,10 +504,185 @@ drain :: proc(session: ^Session, receiver: Receiver) -> Error {
 	defer session.busy = false
 	session.error_detail = ""
 	context.allocator = session.allocator
-	err := session.drain_impl(session, receiver)
+	if err := refuse_pending(session); err != .None do return err
+	err := session.drain_impl(session)
 	if err == .None do session.ended = true
-	if err != .None && err != .Busy do session.failed = true
+	if !keeps_session(err) do session.failed = true
 	return err
+}
+
+// Drops every output not yet received and the stream's decoding state,
+// keeping the session's memory and parameter sets, for a seek: the next
+// packet starts at a random access point. It undoes drain; a failed
+// session stays failed.
+reset :: proc(session: ^Session) -> Error {
+	if session == nil || session.state == nil do return .Closed
+	if session.busy do return .Busy
+	if session.failed do return .Failed
+	if session.config.operation != .Decode do return .Wrong_Operation
+	session.busy = true
+	defer session.busy = false
+	session.error_detail = ""
+	context.allocator = session.allocator
+	err := session.reset_impl(session)
+	if err == .None {session.ended = false} else {session.failed = true}
+	return err
+}
+
+@(private)
+receive :: proc(session: ^Session, operation: Operation, audio: bool, dst: []u8) -> (output: Output, ready: bool, err: Error) {
+	if session == nil || session.state == nil do return nil, false, .Closed
+	if session.busy do return nil, false, .Busy
+	if session.failed do return nil, false, .Failed
+	if session.config.operation != operation || is_audio(session.config.codec) != audio do return nil, false, .Wrong_Operation
+	session.busy = true
+	defer session.busy = false
+	session.error_detail = ""
+	context.allocator = session.allocator
+	defer if !keeps_session(err) do session.failed = true
+	output, ready = session.next_impl(session) or_return
+	if !ready do return nil, false, .None
+	size := output_size(output)
+	if len(dst) < size do return output, false, .Output_Too_Small
+	if err = session.take_impl(session, dst[:size]); err != .None do return output, false, err
+	return output, true, .None
+}
+
+// Writes the next ready picture into dst; ready is false when none is. A
+// dst smaller than the picture returns Output_Too_Small with its layout
+// (frame.size) and takes nothing.
+receive_video_span :: proc(session: ^Session, dst: []u8) -> (frame: Decoded_Video, ready: bool, err: Error) {
+	output: Output
+	output, ready, err = receive(session, .Decode, false, dst)
+	if output != nil do frame = output.(Decoded_Video)
+	return
+}
+
+// As receive_video_span, into a buffer the caller owns: written up to its
+// capacity, grown only when that is short (to the largest picture's, never
+// shrinking), and resized to the picture; left as it was on an error.
+receive_video_into :: proc(session: ^Session, into: ^[dynamic]u8) -> (frame: Decoded_Video, ready: bool, err: Error) {
+	output: Output
+	output, ready, err = receive_into(session, .Decode, false, into)
+	if output != nil do frame = output.(Decoded_Video)
+	return
+}
+
+// Receives into the capacity of a buffer the caller owns, grown to the
+// output's size only when short; on success its length is the output's,
+// otherwise what it was.
+@(private)
+receive_into :: proc(session: ^Session, operation: Operation, audio: bool, into: ^[dynamic]$T) -> (output: Output, ready: bool, err: Error) {
+	if into == nil do return nil, false, .Invalid_Input
+	room :: proc(into: ^[dynamic]$T) -> []u8 {return ([^]u8)(raw_data(into^))[:cap(into^) * size_of(T)]}
+	used := len(into^)
+	output, ready, err = receive(session, operation, audio, room(into))
+	if err == .Output_Too_Small {
+		if non_zero_resize(into, output_size(output) / size_of(T)) != nil do return output, false, .Out_Of_Memory
+		output, ready, err = receive(session, operation, audio, room(into))
+	}
+	non_zero_resize(into, ready ? output_size(output) / size_of(T) : used)
+	return
+}
+
+receive_video :: proc {
+	receive_video_span,
+	receive_video_into,
+}
+
+// Writes the next ready PCM into dst; as receive_video_span.
+receive_audio_span :: proc(session: ^Session, dst: []f32) -> (frame: Decoded_Audio, ready: bool, err: Error) {
+	output: Output
+	output, ready, err = receive(session, .Decode, true, ([^]u8)(raw_data(dst))[:len(dst) * size_of(f32)])
+	if output != nil do frame = output.(Decoded_Audio)
+	return
+}
+
+receive_audio_into :: proc(session: ^Session, into: ^[dynamic]f32) -> (frame: Decoded_Audio, ready: bool, err: Error) {
+	output: Output
+	output, ready, err = receive_into(session, .Decode, true, into)
+	if output != nil do frame = output.(Decoded_Audio)
+	return
+}
+
+receive_audio :: proc {
+	receive_audio_span,
+	receive_audio_into,
+}
+
+// Writes the next ready packet into dst; as receive_video_span.
+receive_packet_span :: proc(session: ^Session, dst: []u8) -> (packet: Encoded_Packet, ready: bool, err: Error) {
+	output: Output
+	output, ready, err = receive(session, .Encode, is_audio(session.config.codec) if session != nil else false, dst)
+	if output != nil do packet = output.(Encoded_Packet)
+	return
+}
+
+receive_packet_into :: proc(session: ^Session, into: ^[dynamic]u8) -> (packet: Encoded_Packet, ready: bool, err: Error) {
+	output: Output
+	output, ready, err = receive_into(session, .Encode, is_audio(session.config.codec) if session != nil else false, into)
+	if output != nil do packet = output.(Encoded_Packet)
+	return
+}
+
+receive_packet :: proc {
+	receive_packet_span,
+	receive_packet_into,
+}
+
+// The tight layout of a picture of this format, as receive_video writes it:
+// the planes one after another, rows without padding, then alpha.
+tight_layout :: proc(format: Video_Format, alpha: bool) -> (layout: Decoded_Video) {
+	layout.format = format
+	size := format.storage_bits / 8
+	sw, sh := chroma_subsampling(format.chroma)
+	planes := format.chroma == .Monochrome ? 1 : 3
+	at := 0
+	for i in 0 ..< planes {
+		w := i == 0 ? format.width : (format.width + sw - 1) / sw
+		h := i == 0 ? format.height : (format.height + sh - 1) / sh
+		layout.offsets[i], layout.strides[i] = at, w * size
+		at += w * size * h
+	}
+	if alpha {
+		layout.alpha_offset, layout.alpha_stride = at, format.width * size
+		at += format.width * size * format.height
+	}
+	layout.size = at
+	return
+}
+
+// Copies a picture's visible samples into dst (at least layout.size bytes)
+// in its tight layout. An interleaved (NV12) source is split.
+copy_tight :: proc(src: Video_Frame, layout: Decoded_Video, dst: []u8) {
+	size := src.storage_bits / 8
+	planes := src.chroma == .Monochrome ? 1 : 3
+	rows :: proc(dst: []u8, dst_stride: int, src: Plane, row_bytes, height: int) {
+		if src.stride == dst_stride {
+			copy(dst[:dst_stride * height], src.data[:(height - 1) * src.stride + row_bytes])
+			return
+		}
+		for y in 0 ..< height do copy(dst[y * dst_stride:][:row_bytes], src.data[y * src.stride:][:row_bytes])
+	}
+	_, sh := chroma_subsampling(src.chroma)
+	for i in 0 ..< planes {
+		h := i == 0 ? src.height : (src.height + sh - 1) / sh
+		stride := layout.strides[i]
+		out := dst[layout.offsets[i]:]
+		if i > 0 && src.chroma_interleaved {
+			// Cb, Cr pairs of `size` bytes each.
+			pairs := src.planes[1]
+			w := stride / size
+			for y in 0 ..< h {
+				row := pairs.data[y * pairs.stride:][:2 * w * size]
+				o := out[y * stride:][:stride]
+				for x in 0 ..< w do for b in 0 ..< size do o[x * size + b] = row[(2 * x + i - 1) * size + b]
+			}
+			continue
+		}
+		rows(out, stride, src.planes[i], stride, h)
+	}
+	if layout.alpha_stride != 0 do rows(dst[layout.alpha_offset:], layout.alpha_stride, src.alpha, layout.alpha_stride, src.height)
 }
 
 chroma_subsampling :: proc(chroma: Chroma) -> (int, int) {
@@ -459,6 +744,22 @@ next_nal :: proc(it: ^Nal_Iterator) -> (data: []u8, done: bool, err: Error) {
 		it.finished = true
 		return it.packet.data, false, .None
 	}
+	if it.packet.framing == .Length_Prefixed {
+		units, size := it.packet.data, it.packet.nal_length_size
+		if size != 1 && size != 2 && size != 4 do return nil, false, .Invalid_Input
+		for it.offset < len(units) {
+			if size > len(units) - it.offset do return nil, false, .Invalid_Input
+			n := 0
+			for b in units[it.offset:][:size] do n = n << 8 | int(b)
+			it.offset += size
+			if n > len(units) - it.offset do return nil, false, .Invalid_Input
+			if n == 0 do continue
+			it.offset += n
+			return units[it.offset - n:it.offset], false, .None
+		}
+		it.finished = true
+		return nil, true, .None
+	}
 	if it.packet.framing != .Annex_B do return nil, false, .Invalid_Input
 	if !it.started {
 		payload, start, found := find_start_code(it.packet.data, 0)
@@ -473,4 +774,70 @@ next_nal :: proc(it: ^Nal_Iterator) -> (data: []u8, done: bool, err: Error) {
 	if end <= pos do return nil, false, .Invalid_Input
 	if more {it.offset = next} else {it.finished = true}
 	return it.packet.data[pos:end], false, .None
+}
+
+// Splits an Annex B stream of H.264 or H.265 into access units, one packet
+// each, as a demuxer would. A unit starts the next access unit once the one
+// gathered holds a picture and the unit is a picture's first slice or one
+// that may only come before it (H.264 7.4.1.2.3, H.265 7.4.2.4.4); an H.265
+// alpha layer's units stay with their base-layer picture (F.7.4.2.4.4).
+Access_Unit_Iterator :: struct {
+	nals:    Nal_Iterator,
+	codec:   Codec,
+	start:   int, // where the access unit being gathered starts in the stream
+	picture: bool, // it holds a picture
+}
+
+access_units :: proc(stream: []u8, codec: Codec) -> Access_Unit_Iterator {
+	return {nals = {packet = {data = stream, framing = .Annex_B}}, codec = codec}
+}
+
+// The next access unit, Annex B framed and borrowed from the stream.
+next_access_unit :: proc(it: ^Access_Unit_Iterator) -> (unit: []u8, done: bool, err: Error) {
+	if it == nil || it.codec != .H264 && it.codec != .H265 do return nil, false, .Invalid_Input
+	stream := it.nals.packet.data
+	for {
+		nal, last, e := next_nal(&it.nals)
+		if e != .None do return nil, false, e
+		if last {
+			if it.start == len(stream) do return nil, true, .None
+			unit, it.start = stream[it.start:], len(stream)
+			return unit, false, .None
+		}
+		if it.picture && starts_access_unit(it.codec, nal) {
+			// Its start code begins 3 bytes before it; a fourth, leading
+			// zero is the last unit's trailing_zero_8bits.
+			at := int(uintptr(raw_data(nal)) - uintptr(raw_data(stream))) - 3
+			unit = stream[it.start:at]
+			it.start, it.picture = at, is_picture_unit(it.codec, nal)
+			return unit, false, .None
+		}
+		it.picture ||= is_picture_unit(it.codec, nal)
+	}
+}
+
+@(private)
+starts_access_unit :: proc(codec: Codec, nal: []u8) -> bool {
+	if codec == .H264 {
+		switch nal[0] & 0x1F {
+		case 1, 5:
+			return len(nal) > 1 && nal[1] & 0x80 != 0 // first_mb_in_slice == 0
+		case 6, 7, 8, 9, 13 ..= 18:
+			return true
+		}
+		return false
+	}
+	if len(nal) < 3 || (nal[0] & 1) << 5 | nal[1] >> 3 != 0 do return false // nuh_layer_id above 0
+	switch (nal[0] >> 1) & 0x3F {
+	case 0 ..= 31:
+		return nal[2] & 0x80 != 0 // first_slice_segment_in_pic_flag
+	case 32 ..= 35, 39, 41 ..= 44, 48 ..= 55:
+		return true
+	}
+	return false
+}
+
+@(private)
+is_picture_unit :: proc(codec: Codec, nal: []u8) -> bool {
+	return codec == .H264 ? nal[0] & 0x1F >= 1 && nal[0] & 0x1F <= 5 : (nal[0] >> 1) & 0x3F < 32
 }

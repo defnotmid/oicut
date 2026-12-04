@@ -101,7 +101,7 @@ IMF2DBuffer :: struct {
 IMFSample_VTable :: struct {
 	using attributes:                      IMFAttributes_VTable,
 	GetSampleFlags, SetSampleFlags:        rawptr,
-	GetSampleTime:                         rawptr,
+	GetSampleTime:                         proc "system" (this: rawptr, time: ^i64) -> HRESULT,
 	SetSampleTime:                         proc "system" (this: rawptr, time: i64) -> HRESULT,
 	GetSampleDuration:                     rawptr,
 	SetSampleDuration:                     proc "system" (this: rawptr, duration: i64) -> HRESULT,
@@ -216,6 +216,7 @@ release :: proc(object: rawptr) {
 @(private) MFT_ENUM_FLAG_SYNCMFT :: 0x01
 @(private) MFT_ENUM_FLAG_LOCALMFT :: 0x10
 @(private) MFT_ENUM_FLAG_SORTANDFILTER :: 0x40
+@(private) MFT_MESSAGE_COMMAND_FLUSH :: 0x0
 @(private) MFT_MESSAGE_COMMAND_DRAIN :: 0x1
 @(private) MFT_MESSAGE_NOTIFY_BEGIN_STREAMING :: 0x1000_0000
 @(private) MFT_MESSAGE_NOTIFY_START_OF_STREAM :: 0x1000_0003

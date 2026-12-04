@@ -13,24 +13,38 @@ import "core:strconv"
 
 Sink :: struct {
 	stream, pixels:               [dynamic]u8,
+	units:                        [dynamic][2]int, // each packet's bytes in stream: one access unit
+	frame:                        [dynamic]u8,
 	frames, width, height, depth: int,
 }
-packet_output :: proc(packet: media.Packet, user: rawptr) {
-	s := (^Sink)(user)
-	append(&s.stream, ..packet.data)
-}
-frame_output :: proc(frame: media.Video_Frame, user: rawptr) {
-	s := (^Sink)(user)
-	if media.validate_frame(frame) != .None || frame.width != s.width || frame.height != s.height || frame.bit_depth != s.depth do os.exit(1)
-	for i in 0 ..< 3 {
-		w, h := i == 0 ? frame.width : frame.width / 2, i == 0 ? frame.height : frame.height / 2
-		for row in 0 ..< h {
-			data := frame.planes[i].data[row * frame.planes[i].stride:]
-			if frame.storage_bits ==
-			   8 {append(&s.pixels, ..data[:w])} else if frame.bit_depth > 8 {append(&s.pixels, ..data[:w * 2])} else {for col in 0 ..< w do append(&s.pixels, data[col * 2])}
-		}
+take_packets :: proc(s: ^Sink, encoder: ^media.Session) {
+	for {
+		_, ready, e := media.receive_packet(encoder, &s.frame)
+		check(e)
+		if !ready do return
+		append(&s.units, [2]int{len(s.stream), len(s.stream) + len(s.frame)})
+		append(&s.stream, ..s.frame[:])
 	}
-	s.frames += 1
+}
+take_frames :: proc(s: ^Sink, decoder: ^media.Session) {
+	for {
+		frame, ready, e := media.receive_video(decoder, &s.frame)
+		check(e)
+		if !ready do return
+		if frame.width != s.width || frame.height != s.height || frame.bit_depth != s.depth || frame.storage_bits != (s.depth > 8 ? 16 : 8) do os.exit(1)
+		// The tight layout is the .yuv file's: Y', Cb, Cr with no padding.
+		append(&s.pixels, ..s.frame[:])
+		s.frames += 1
+	}
+}
+// Decodes the encoded stream a packet at a time.
+decode :: proc(decoder: ^media.Session, encoded: ^Sink, s: ^Sink) {
+	for u in encoded.units {
+		check(media.decode(decoder, {data = encoded.stream[u[0]:u[1]], framing = .Annex_B}))
+		take_frames(s, decoder)
+	}
+	check(media.drain(decoder))
+	take_frames(s, decoder)
 }
 check :: proc(err: media.Error) {if err != .None {fmt.eprintln(err); os.exit(1)}}
 argument_int :: proc(index, fallback: int) -> int {
@@ -65,7 +79,7 @@ main :: proc() {
 		height = h,
 		depth  = depth,
 	}
-	defer {delete(sink.stream); delete(sink.pixels)}
+	defer {delete(sink.stream); delete(sink.pixels); delete(sink.units); delete(sink.frame)}
 	sample_bytes := depth > 8 ? 2 : 1
 	planes: [3][]u8
 	defer for plane in planes do delete(plane)
@@ -89,23 +103,18 @@ main :: proc() {
 				if sample_bytes == 2 do plane[at + 1] = u8(value >> 8)
 			}
 		}
-		check(media.encode_video(&encoder, frame, {packet = packet_output, user = &sink}))
+		check(media.encode_video(&encoder, frame))
+		take_packets(&sink, &encoder)
 	}
-	check(media.drain(&encoder, {packet = packet_output, user = &sink}))
+	check(media.drain(&encoder))
+	take_packets(&sink, &encoder)
 	check(media.close(&encoder))
 	extension := codec == .H264 ? "264" : "265"
 	if os.write_entire_file(fmt.tprintf("%s.%s", prefix, extension), sink.stream[:]) != nil do os.exit(1)
 	config.operation, config.preference = .Decode, .Native
 	decoder: media.Session
 	check(media.open(&decoder, config, providers)); defer media.close(&decoder)
-	check(
-		media.decode(
-			&decoder,
-			{data = sink.stream[:], framing = .Annex_B},
-			{video = frame_output, user = &sink},
-		),
-	)
-	check(media.drain(&decoder, {video = frame_output, user = &sink}))
+	decode(&decoder, &sink, &sink)
 	check(media.close(&decoder))
 	if sink.frames !=
 	   frames {fmt.eprintfln("decoded %d frames, expected %d", sink.frames, frames); os.exit(1)}
@@ -114,17 +123,10 @@ main :: proc() {
 			width  = w,
 			height = h,
 			depth  = depth,
-		}; defer delete(actual.pixels)
+		}; defer {delete(actual.pixels); delete(actual.frame)}
 		config.preference = .Require_Hardware
 		check(media.open(&decoder, config, providers))
-		check(
-			media.decode(
-				&decoder,
-				{data = sink.stream[:], framing = .Annex_B},
-				{video = frame_output, user = &actual},
-			),
-		)
-		check(media.drain(&decoder, {video = frame_output, user = &actual}))
+		decode(&decoder, &sink, &actual)
 		check(media.close(&decoder))
 		if actual.frames != frames ||
 		   !slice.equal(

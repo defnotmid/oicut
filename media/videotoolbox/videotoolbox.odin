@@ -32,12 +32,10 @@ Frame :: struct {
 	width, height, bit_depth, storage_bits: int,
 	coded_width, coded_height:              int,
 	crop_x, crop_y:                         int,
-	poc:                                    int,
 	planes:                                 [3][]u8,
 	strides:                                [3]int,
+	pts:                                    i64, // of the packet that started it
 }
-// Receives each picture in display order. The frame is borrowed until it returns.
-Receiver :: #type proc(frame: Frame, user: rawptr)
 
 // Whole pictures are at most this large (128 MiB).
 MAX_PICTURE_BYTES :: 128 << 20
@@ -52,7 +50,8 @@ Pictures :: struct {
 	session: Session,
 	sample:  [dynamic]u8, // the picture being assembled: 4-byte big-endian lengths, then NAL units
 	held:    [dynamic]Held,
-	spare:   [dynamic][]u8, // buffers of shown pictures, reused while the size stays the same
+	due:     [dynamic]Held, // shown, in display order, until received
+	spare:   [dynamic][]u8, // buffers of received pictures, reused while the size stays the same
 }
 @(private)
 Held :: struct {
@@ -94,12 +93,33 @@ decode_picture :: proc(p: ^Pictures, frame: Frame, id: i64) -> Error {
 	return .None
 }
 
+// Moves held picture `index` to the pictures due, with the pts that shows it.
 @(private)
-show :: proc(p: ^Pictures, index: int, receiver: Receiver, user: rawptr) {
+show :: proc(p: ^Pictures, index: int, pts: i64) {
 	h := p.held[index]
+	h.frame.pts = pts
 	ordered_remove(&p.held, index)
-	if receiver != nil do receiver(h.frame, user)
+	append(&p.due, h)
+}
+
+// Copies the oldest picture due into dst (its frame's planes, back to back:
+// the tight layout) and recycles its buffer.
+@(private)
+take_due :: proc(p: ^Pictures, dst: []u8) {
+	h := p.due[0]
+	copy(dst, h.data)
+	ordered_remove(&p.due, 0)
 	append(&p.spare, h.data)
+}
+
+// Forgets every picture held or due and the one being assembled, for a seek.
+@(private)
+reset_pictures :: proc(p: ^Pictures) {
+	for h in p.held do append(&p.spare, h.data)
+	for h in p.due do append(&p.spare, h.data)
+	clear(&p.held)
+	clear(&p.due)
+	clear(&p.sample)
 }
 
 @(private)
@@ -112,8 +132,10 @@ discard :: proc(p: ^Pictures, index: int) {
 destroy_pictures :: proc(p: ^Pictures) {
 	session_destroy(&p.session)
 	for h in p.held do delete(h.data)
+	for h in p.due do delete(h.data)
 	for buffer in p.spare do delete(buffer)
 	delete(p.held)
+	delete(p.due)
 	delete(p.spare)
 	delete(p.sample)
 	p^ = {}

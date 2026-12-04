@@ -91,7 +91,7 @@ Reader :: struct {
 	keyframes:      [dynamic]f64, // keyframe_times, built on the first call
 	next_feed:      int, // next decode-order sample
 	skip_before:    i64, // leading pictures of the starting keyframe are not fed
-	pending:        [dynamic]i64, // pts of fed samples not yet output
+	decoded:        [dynamic]u8, // a picture received to convert to RGBA, or to drop
 	last_output:    i64,
 	want_from:      i64, // earlier output is dropped without conversion
 	drained:        bool,
@@ -494,7 +494,7 @@ close_reader :: proc(r: ^Reader) {
 	for b in r.free do delete(b)
 	delete(r.free)
 	delete(r.queue)
-	delete(r.pending)
+	delete(r.decoded)
 	delete(r.parameter_sets)
 	delete(r.keyframes)
 	free(r.conversion.tone)
@@ -574,9 +574,30 @@ check_video :: proc(r: ^Reader) {
 	r.error_detail = undecodable_detail(r)
 }
 
-// Restarts video decoding at decode-order sample k (a keyframe).
+// Restarts video decoding at decode-order sample k (a keyframe): the open
+// session forgets the stream, keeping its parameter sets and memory; a
+// failed one, or none, is opened.
 @(private)
 reset_video :: proc(r: ^Reader, k: int) -> Error {
+	if r.session_open && !r.session.failed {
+		if e := media.reset(&r.session); e != .None {r.error_detail = r.session.error_detail; return media_error(e)}
+	} else {
+		open_video(r) or_return
+	}
+	r.next_feed = k
+	r.skip_before = r.index.pts[k]
+	for q in r.queue[r.queue_head:] do append(&r.free, q.data)
+	clear(&r.queue)
+	r.queue_head = 0
+	r.last_output = min(i64)
+	r.drained = false
+	r.err = .None
+	return .None
+}
+
+// Opens the video decoder and gives it the track's parameter sets.
+@(private)
+open_video :: proc(r: ^Reader) -> Error {
 	if r.session_open {media.close(&r.session); r.session_open = false}
 	config := video_config(r)
 	codec := config.codec
@@ -627,79 +648,88 @@ reset_video :: proc(r: ^Reader, k: int) -> Error {
 	for nal in r.parameter_sets {
 		// AV1's configuration OBUs go in as a packet without frames.
 		framing: media.Framing = codec == .AV1 ? .Frame : .NAL
-		if e := media.decode(&r.session, {data = nal, framing = framing}, {video = on_frame, user = r}); e != .None {
+		if e := media.decode(&r.session, {data = nal, framing = framing}); e != .None {
 			r.error_detail = r.session.error_detail
 			return media_error(e)
 		}
 	}
-	r.next_feed = k
-	r.skip_before = r.index.pts[k]
-	clear(&r.pending)
-	for q in r.queue[r.queue_head:] do append(&r.free, q.data)
-	clear(&r.queue)
-	r.queue_head = 0
-	r.last_output = min(i64)
-	r.drained = false
-	r.err = .None
 	return .None
 }
 
+// Receives every picture the decoder has ready. Those at or after want_from
+// are queued: for Planar as received, else converted to RGBA.
 @(private)
-on_frame :: proc(f: media.Video_Frame, user: rawptr) {
-	r := (^Reader)(user)
-	if len(r.pending) == 0 {r.err = .Codec_Error; r.error_detail = "decoder produced more pictures than samples"; return}
-	// Pictures leave the decoder in presentation order: each takes the
-	// smallest outstanding timestamp.
-	first := 0
-	for p, i in r.pending do if p < r.pending[first] do first = i
-	pts := r.pending[first]
-	unordered_remove(&r.pending, first)
-	r.last_output = pts
-	if r.video.bit_depth == 0 || r.video.codec == .VP9 {
-		r.video.bit_depth = f.bit_depth
-		r.video.chroma = f.chroma
-	}
-	if r.color_from_frames && f.color.primaries != 0 {
-		// Matrix 0 is H.273's identity: RGB in G, B, R planes, kept as is.
-		c := f.color
-		if c.matrix_coeffs != 0 do c = resolve_color({}, true, c, r.video.height)
-		r.video.color = c
-		r.color_from_frames = false
-	}
-	if pts < r.want_from do return
-	color := r.video.color
-	// Matrix 0, H.273's identity, marks G, B, R planes (VP9 sRGB).
-	if f.color.primaries != 0 && f.color.matrix_coeffs == 0 do color.matrix_coeffs = 0
-	planar := r.config.format == .Planar
-	frame := f
-	if !r.video.has_alpha do frame.alpha = {}
-	size := planar ? planar_bytes(frame) : frame.width * frame.height * 4
-	buffer: []u8
-	for len(r.free) > 0 {
-		b := pop(&r.free)
-		if len(b) == size {buffer = b; break}
-		delete(b)
-	}
-	if buffer == nil do buffer = make([]u8, size)
-	job := Convert_Job {
-		frame = frame,
-		dst   = buffer,
-	}
-	set_alpha(&job, {frame.alpha.data, frame.alpha.stride, r.config.premultiplied_alpha}, frame.alpha_premultiplied)
-	queued := Queued_Frame{pts = pts, data = buffer, width = frame.width, height = frame.height}
-	if planar {
-		queued.planar = planar_layout(frame, color, buffer)
-		job.planar = &queued.planar
-	} else {
+receive_frames :: proc(r: ^Reader) -> Error {
+	for {
+		// An empty destination asks for the next picture's layout.
+		f, ready, e := media.receive_video(&r.session, []u8{})
+		if e == .None && !ready do return .None
+		if e != .Output_Too_Small {r.error_detail = r.session.error_detail; return media_error(e)}
+		r.last_output = f.pts
+		if r.video.bit_depth == 0 || r.video.codec == .VP9 {
+			r.video.bit_depth = f.bit_depth
+			r.video.chroma = f.chroma
+		}
+		if r.color_from_frames && f.color.primaries != 0 {
+			// Matrix 0 is H.273's identity: RGB in G, B, R planes, kept as is.
+			c := f.color
+			if c.matrix_coeffs != 0 do c = resolve_color({}, true, c, r.video.height)
+			r.video.color = c
+			r.color_from_frames = false
+		}
+		planar := r.config.format == .Planar
+		if f.pts < r.want_from || !planar {
+			if _, _, re := media.receive_video(&r.session, &r.decoded); re != .None {r.error_detail = r.session.error_detail; return media_error(re)}
+			if f.pts < r.want_from do continue
+		}
+		color := r.video.color
+		// Matrix 0, H.273's identity, marks G, B, R planes (VP9 sRGB).
+		if f.color.primaries != 0 && f.color.matrix_coeffs == 0 do color.matrix_coeffs = 0
+		size := planar ? f.size : f.width * f.height * 4
+		buffer: []u8
+		for len(r.free) > 0 {
+			b := pop(&r.free)
+			if len(b) == size {buffer = b; break}
+			delete(b)
+		}
+		if buffer == nil do buffer = make([]u8, size)
+		queued := Queued_Frame{pts = f.pts, data = buffer, width = f.width, height = f.height}
+		if planar {
+			if _, _, re := media.receive_video(&r.session, buffer); re != .None {
+				append(&r.free, buffer)
+				r.error_detail = r.session.error_detail
+				return media_error(re)
+			}
+			queued.planar = planar_view(f, color, r.video.has_alpha, buffer)
+			append(&r.queue, queued)
+			continue
+		}
+		frame := frame_view(f, r.decoded[:])
+		if !r.video.has_alpha do frame.alpha = {}
+		job := Convert_Job {
+			frame = frame,
+			dst   = buffer,
+		}
+		set_alpha(&job, {frame.alpha.data, frame.alpha.stride, r.config.premultiplied_alpha}, frame.alpha_premultiplied)
 		prepare_conversion(&r.conversion, &job, color)
+		// Bands of rows convert independently on the caller's pool.
+		if run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil) {
+			append(&r.free, buffer)
+			r.err = .Stopped
+			return .Stopped
+		}
+		append(&r.queue, queued)
 	}
-	// Bands of rows convert (or copy) independently on the caller's pool.
-	if run_bands(&job, r.config.native_options != nil ? r.config.native_options.pool : nil) {
-		append(&r.free, buffer)
-		r.err = .Stopped
-		return
-	}
-	append(&r.queue, queued)
+}
+
+// The planes of a picture received into data, as conversion reads them.
+@(private)
+frame_view :: proc(f: media.Decoded_Video, data: []u8) -> (frame: media.Video_Frame) {
+	frame.format = f.format
+	frame.pts = f.pts
+	for i in 0 ..< (f.chroma == .Monochrome ? 1 : 3) do frame.planes[i] = {data[f.offsets[i]:], f.strides[i]}
+	if f.alpha_stride != 0 do frame.alpha = {data[f.alpha_offset:], f.alpha_stride}
+	return
 }
 
 // Rows per conversion band; even, so subsampled chroma rows align.
@@ -712,7 +742,6 @@ Convert_Job :: struct {
 	alpha:        Alpha_Plane,
 	coefficients: ^Yuv_To_Rgb,
 	tone:         ^Tone_Map, // set: HDR or wide-gamut conversion instead
-	planar:       ^Planar, // set: copy the planes here instead of converting
 	dst:          []u8,
 	gbr:          bool,
 	// The decoded colour is premultiplied and straight RGBA is wanted.
@@ -739,10 +768,6 @@ convert_bands :: proc(data: rawptr, first, end: int) {
 	for band in first ..< end {
 		y0 := band * CONVERT_BAND
 		rows := min(CONVERT_BAND, f.height - y0)
-		if job.planar != nil {
-			copy_planar_band(f, job.planar, y0, rows)
-			continue
-		}
 		planes: [3][]u8
 		strides: [3]int
 		for i in 0 ..< 3 {
@@ -780,52 +805,36 @@ read_video_sample :: proc(r: ^Reader, i: int) -> (data, alpha: []u8, err: Error)
 	return p.data, nil, .None
 }
 
-// Feeds one decode-order sample, or drains after the last.
+// Feeds one decode-order sample, or drains after the last, and receives
+// what that makes ready. A sample presented before want_from is decoded for
+// reference only.
 @(private)
 advance_video :: proc(r: ^Reader) -> Error {
-	receiver := media.Receiver {
-		video = on_frame,
-		user  = r,
-	}
+	// What a stopped conversion left waiting goes first.
+	receive_frames(r) or_return
 	if r.next_feed >= len(r.index.pts) {
-		if e := media.drain(&r.session, receiver); e != .None {r.error_detail = r.session.error_detail; return media_error(e)}
+		if e := media.drain(&r.session); e != .None {r.error_detail = r.session.error_detail; return media_error(e)}
 		r.drained = true
-		return r.err
+		return receive_frames(r)
 	}
 	i := r.next_feed
 	r.next_feed += 1
 	pts := r.index.pts[i]
 	if pts < r.skip_before do return .None
 	data, alpha := read_video_sample(r, i) or_return
-	append(&r.pending, pts)
-	if r.video.codec == .ProRes || r.video.codec == .VP9 || r.video.codec == .AV1 {
-		if de := media.decode(&r.session, {data = data, framing = .Frame, alpha = alpha}, receiver); de != .None {
-			r.error_detail = r.session.error_detail
-			return media_error(de)
-		}
-		// ProRes and VP9 deliver each packet's picture during the call; a VP9
-		// packet holding only hidden frames leaves its timestamp unused. AV1
-		// pictures come back from the GPU a few packets later, one per
-		// temporal unit, so their timestamps stay queued.
-		if r.video.codec != .AV1 || r.session.backend == .Native do clear(&r.pending)
-		return r.err
+	packet := media.Packet {
+		data    = data,
+		framing = .Frame,
+		pts     = pts,
+		discard = pts < r.want_from,
+		alpha   = alpha,
 	}
-	size := r.nal_length_size
-	for pos := 0; pos < len(data); {
-		if pos + size > len(data) do return .Invalid_Data
-		n := 0
-		for b in data[pos:][:size] do n = n << 8 | int(b)
-		pos += size
-		if n == 0 do continue
-		if n > len(data) - pos do return .Invalid_Data
-		if de := media.decode(&r.session, {data = data[pos:][:n], framing = .NAL}, receiver); de != .None {
-			r.error_detail = r.session.error_detail
-			return media_error(de)
-		}
-		if r.err != .None do return r.err
-		pos += n
+	if r.video.codec == .H264 || r.video.codec == .H265 do packet.framing, packet.nal_length_size = .Length_Prefixed, r.nal_length_size
+	if e := media.decode(&r.session, packet); e != .None {
+		r.error_detail = r.session.error_detail
+		return media_error(e)
 	}
-	return r.err
+	return receive_frames(r)
 }
 
 // Number of samples presented before pts (its rank in the pts order).

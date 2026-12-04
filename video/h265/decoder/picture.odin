@@ -28,6 +28,8 @@ Picture :: struct {
 	crop_w:      int,
 	crop_h:      int,
 	poc:         int,
+	// Of the packet the picture starts in (Decoder.pts).
+	pts:         i64,
 
 	// The collocated motion field, subsampled to 16x16 as 8.5.3.2.9 allows.
 	// Reference pictures are held by POC so a later picture need not read the

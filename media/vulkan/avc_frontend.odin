@@ -29,6 +29,10 @@ H264_Decoder :: struct {
 	gpu_pic_ids:                                  [avcd.MAX_PICTURES]i32,
 	output:                                       Output_Queue, // pictures by pic_id
 	seen_picture, all_intra, initialized, failed: bool,
+	// The access unit being sent: the picture it starts takes its pts and,
+	// with discard, is decoded for reference only and never shown.
+	pts:                                          i64,
+	discard:                                      bool,
 }
 
 init_h264_decoder :: proc(d: ^H264_Decoder, config: H264_Decoder_Config) -> Error {
@@ -66,16 +70,17 @@ h264_picture_index :: proc(d: ^H264_Decoder, pic: ^avcd.Picture) -> int {
 }
 
 // Takes the pictures the native decoder has released for output, in order,
-// each with its display POC.
+// each with its display POC and pts. The native picture holds no samples
+// here, so it goes straight back.
 @(private)
 h264_take_display :: proc(d: ^H264_Decoder) {
 	for {
 		pic := avcd.next_output_frame(&d.syntax)
 		if pic == nil do return
-		i := output_find(&d.output, i64(pic.pic_id))
-		if i < 0 do continue // never decoded
-		d.output.pictures[i].frame.poc = int(pic.poc)
-		append(&d.output.display, i64(pic.pic_id))
+		if i := output_find(&d.output, i64(pic.pic_id)); i >= 0 {
+			d.output.pictures[i].frame.poc = int(pic.poc)
+			append(&d.output.display, Display{i64(pic.pic_id), pic.pts})
+		}
 	}
 }
 
@@ -97,13 +102,29 @@ h264_prune :: proc(d: ^H264_Decoder) {
 	}
 }
 
-// Writes the next picture in display order into the caller's `into`,
-// resized to the frame; `ready` is false when none is due yet. Call it after
-// each decode_h264_nal and flush_h264_decoder until it is.
-receive_h264_frame :: proc(d: ^H264_Decoder, into: ^[dynamic]u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+// Writes the next picture in display order into dst; `ready` is false when
+// none is due yet. Call it after each decode_h264_nal and
+// flush_h264_decoder until it is. A dst smaller than the picture (frame.size)
+// returns Output_Too_Small with frame and takes nothing.
+receive_h264_frame :: proc(d: ^H264_Decoder, dst: []u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
 	if d == nil || !d.initialized || d.failed do return {}, false, .Invalid_Argument
-	defer if err != .None && err != .Out_Of_Memory && err != .Invalid_Argument do d.failed = true
-	return output_receive(&d.output, &d.backend, into, false)
+	defer if !keeps_decoder(err) do d.failed = true
+	return output_receive(&d.output, &d.backend, dst, false)
+}
+
+// Forgets the stream for a seek: every picture not yet received, the
+// picture in progress, references and POC state. Parameter sets, the
+// session and its buffers stay; decoding restarts at the next IDR picture.
+reset_h264_decoder :: proc(d: ^H264_Decoder) -> Error {
+	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
+	output_reset(&d.output, &d.backend)
+	avcd.reset_decoder(&d.syntax)
+	for &slot in d.gpu_slots do slot = -1
+	d.gpu_pic_ids = {}
+	clear(&d.packet)
+	clear(&d.slice_offsets)
+	d.seen_picture, d.pts, d.discard = false, 0, false
+	return .None
 }
 
 @(private)
@@ -309,6 +330,7 @@ decode_h264_nal :: proc(d: ^H264_Decoder, data: []u8) -> (err: Error) {
 		avcd.activate_sequence_parameter_set_metadata(state, s)
 		if s.max_reference_frames > 16 || state.dpb_size > 16 do return .Unsupported
 		if header.slice_type == .B && state.max_reorder == 0 && !state.no_reordering do state.max_reorder = state.dpb_size
+		state.pts, state.discard = d.pts, d.discard
 		if _, reason := avcd.start_picture_metadata(state, s, &header); reason != .None do return .Unsupported
 		state.current_sequence_parameter_set_id = state.active_sequence_parameter_set_id
 		state.current_picture_parameter_set_id = state.active_picture_parameter_set_id

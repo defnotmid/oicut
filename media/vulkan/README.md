@@ -30,13 +30,23 @@ Decoding takes the stream and gives the pictures in two calls, as
 FFmpeg's send and receive do. `decode_h264_nal`, `decode_h265_nal` and
 `decode_av1_temporal_unit` parse and submit; `receive_h264_frame`,
 `receive_h265_frame` and `receive_av1_frame` write the next picture in
-display order into the caller's `into: ^[dynamic]u8`, resized to the frame
-(it keeps the largest frame's capacity), until one says none is due. After
-the last packet, `flush_*_decoder` makes every waiting picture due. Nothing
-the decoder holds is handed out: the picture is a copy in the caller's
-memory, described by `Decoder_Frame` (sizes, crop, POC, and each plane's
-offset and stride). It is tight yuv420p at 8 bits and yuv420p10le
-(LSB-aligned u16) above, `media.Video_Frame`'s shape.
+display order into the caller's `dst: []u8`, until one says none is due; a
+`dst` shorter than the picture returns `Output_Too_Small` with its
+`Decoder_Frame` and takes nothing, so the caller sizes its memory from the
+layout. After the last packet, `flush_*_decoder` makes every waiting
+picture due. Nothing the decoder holds is handed out: the picture is a copy
+in the caller's memory, described by `Decoder_Frame` (sizes, crop, POC, pts,
+and each plane's offset and stride). It is tight yuv420p at 8 bits and
+yuv420p10le (LSB-aligned u16) above, `media.Decoded_Video`'s layout.
+
+Each decode call takes one access unit, and the decoder's `pts` and
+`discard`, set before it, go to the picture it starts: `Decoder_Frame.pts`
+gives that pts back, and with `discard` the picture is decoded for reference
+only and never shown (AV1 still keeps a showable hidden frame, and a
+`show_existing_frame` takes the pts of the temporal unit that shows it).
+`reset_*_decoder` forgets the stream for a seek, every picture not yet
+received included, and keeps the session, its buffers and the parameter
+sets; decoding restarts at the next random access point.
 
 The decoder pipelines `DECODE_DEPTH` (3; `-define:OICUT_DECODE_DEPTH=n`)
 pictures, each slot with its own output image, bitstream and readback
@@ -149,8 +159,9 @@ DPB layout; combining 320-wide HEVC decode and encode into one Context returns
 are alive, including lazy frontends that have not received an SPS. Sessions
 release their holds at close. Empty Context close is idempotent. Context and
 sessions must remain at stable addresses. One submitting owner serializes all
-host access to Context queues. No lock is held through callbacks; a decode
-callback may synchronously encode using the shared device.
+host access to Context queues. No lock is held between calls: a picture
+just received may be encoded at once by another session on the shared
+device.
 
 ## Validation
 

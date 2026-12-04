@@ -34,12 +34,19 @@ H265_Decoder :: struct {
 	// the next picture must be a random access point.
 	seen_picture, skip_rasl, has_pending: bool,
 	initialized, failed:                  bool,
+	// The access unit being sent: the picture it starts takes its pts and,
+	// with discard, is decoded for reference only and never shown.
+	pts:                                  i64,
+	discard:                              bool,
+	pending_pts:                          i64, // the pending picture's
+	pending_discard:                      bool,
 }
 // A picture in the decoded picture buffer; its samples are held in
 // `pictures` while it waits for output.
 @(private)
 H265_Entry :: struct {
 	poc:               i32,
+	pts:               i64,
 	reference, output: bool, // still referenced; waiting for output
 	latency:           int, // pictures decoded since, while it waits
 }
@@ -70,7 +77,7 @@ destroy_h265_decoder :: proc(d: ^H265_Decoder) {
 	d^ = {}
 }
 
-decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8, receiver: Receiver, user: rawptr) -> (err: Error) {
+decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None do d.failed = true
 	nal, ok := hevc.parse_nal_into(data, &d.syntax)
@@ -78,7 +85,7 @@ decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8, receiver: Receiver, user: 
 	if nal.layer_id != 0 do return .None
 	#partial switch nal.type {
 	case .VPS_NUT, .SPS_NUT, .PPS_NUT:
-		if err = h265_finish_picture(d, receiver, user); err != .None do return
+		if err = h265_finish_picture(d); err != .None do return
 		#partial switch nal.type {
 		case .VPS_NUT:
 			value, good := hevc.parse_vps(nal.rbsp)
@@ -103,11 +110,11 @@ decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8, receiver: Receiver, user: 
 	case .EOS_NUT, .EOB_NUT:
 		// What follows starts afresh at a random access point (8.1.3), whose
 		// C.5.2.2 rules decide what still waiting is shown: after a CRA, nothing.
-		if err = h265_finish_picture(d, receiver, user); err != .None do return
+		if err = h265_finish_picture(d); err != .None do return
 		d.seen_picture = false
 		return .None
 	case .AUD_NUT:
-		return h265_finish_picture(d, receiver, user)
+		return h265_finish_picture(d)
 	}
 	if !hevc.nal_type_is_vcl(nal.type) do return .None
 	pps_id, good := hevc.peek_pps_id(nal)
@@ -121,7 +128,7 @@ decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8, receiver: Receiver, user: 
 	header, good_header := hevc.parse_slice_header(nal.rbsp, nal.type, s, p)
 	if !good_header do return .Invalid_Argument
 	if header.first_slice_segment_in_pic {
-		if err = h265_finish_picture(d, receiver, user); err != .None {hevc.destroy_slice_header(&header); return}
+		if err = h265_finish_picture(d); err != .None {hevc.destroy_slice_header(&header); return}
 		irap := hevc.nal_type_is_irap(nal.type)
 		if !d.seen_picture && !irap {hevc.destroy_slice_header(&header); return .Unsupported}
 		if irap do d.skip_rasl = !d.seen_picture || hevc.nal_type_is_idr(nal.type) || (nal.type >= .BLA_W_LP && nal.type <= .BLA_N_LP)
@@ -129,6 +136,7 @@ decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8, receiver: Receiver, user: 
 		// Leading pictures that reference pictures before a random-access start.
 		if d.skip_rasl && (nal.type == .RASL_N || nal.type == .RASL_R) {hevc.destroy_slice_header(&header); return .None}
 		d.pending, d.pending_type, d.pending_temporal_id, d.has_pending = header, nal.type, nal.temporal_id, true
+		d.pending_pts, d.pending_discard = d.pts, d.discard
 	} else {
 		same_picture := d.has_pending && header.pps_id == d.pending.pps_id && (header.dependent_slice_segment || header.pic_order_cnt_lsb == d.pending.pic_order_cnt_lsb)
 		hevc.destroy_slice_header(&header)
@@ -138,32 +146,47 @@ decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8, receiver: Receiver, user: 
 	return append_nal(&d.pictures, data)
 }
 
+// Forgets the stream for a seek: every picture not yet received, the
+// picture being assembled, the buffer model and POC state. Parameter sets
+// and the session stay; decoding restarts at the next random access point.
+reset_h265_decoder :: proc(d: ^H265_Decoder) -> Error {
+	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
+	reset_pictures(&d.pictures)
+	if d.has_pending do hevc.destroy_slice_header(&d.pending)
+	d.has_pending = false
+	clear(&d.dpb)
+	d.poc = {}
+	d.seen_picture, d.skip_rasl = false, false
+	d.pts, d.discard = 0, false
+	return .None
+}
+
 // Shows every picture still waiting, at the end of the stream.
-flush_h265_decoder :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) -> (err: Error) {
+flush_h265_decoder :: proc(d: ^H265_Decoder) -> (err: Error) {
 	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
 	defer if err != .None do d.failed = true
-	if err = h265_finish_picture(d, receiver, user); err != .None do return
-	h265_bump_all(d, receiver, user)
+	if err = h265_finish_picture(d); err != .None do return
+	h265_bump_all(d)
 	return .None
 }
 
 // C.5.2.4: shows the waiting picture with the lowest POC.
 @(private)
-h265_bump :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) -> bool {
+h265_bump :: proc(d: ^H265_Decoder) -> bool {
 	best := -1
 	for e, i in d.dpb do if e.output && (best < 0 || e.poc < d.dpb[best].poc) do best = i
 	if best < 0 do return false
 	d.dpb[best].output = false
 	for h, i in d.pictures.held {
-		if h.id == i64(d.dpb[best].poc) {show(&d.pictures, i, receiver, user); break}
+		if h.id == i64(d.dpb[best].poc) {show(&d.pictures, i, d.dpb[best].pts); break}
 	}
 	h265_remove_unused(d)
 	return true
 }
 
 @(private)
-h265_bump_all :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) {
-	for h265_bump(d, receiver, user) {}
+h265_bump_all :: proc(d: ^H265_Decoder) {
+	for h265_bump(d) {}
 }
 
 @(private)
@@ -207,7 +230,7 @@ h265_update_format :: proc(d: ^H265_Decoder, s: ^hevc.SPS) -> Error {
 }
 
 @(private)
-h265_finish_picture :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) -> Error {
+h265_finish_picture :: proc(d: ^H265_Decoder) -> Error {
 	if !d.has_pending do return .None
 	defer {
 		hevc.destroy_slice_header(&d.pending)
@@ -225,7 +248,7 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) 
 	// the buffer or shows all of it (a CRA always releases); otherwise the
 	// reference picture set decides what stays.
 	if no_rasl {
-		if !header.no_output_of_prior_pics && d.pending_type != .CRA_NUT do h265_bump_all(d, receiver, user)
+		if !header.no_output_of_prior_pics && d.pending_type != .CRA_NUT do h265_bump_all(d)
 		for len(d.pictures.held) > 0 do discard(&d.pictures, 0)
 		clear(&d.dpb)
 	} else {
@@ -244,7 +267,7 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) 
 			for group in groups do for ref in group do if ref == e.poc do e.reference = true
 		}
 		h265_remove_unused(d)
-		for h265_full(d, true) do if !h265_bump(d, receiver, user) do break
+		for h265_full(d, true) do if !h265_bump(d) do break
 	}
 
 	if err := h265_update_format(d, s); err != .None do return err
@@ -258,18 +281,17 @@ h265_finish_picture :: proc(d: ^H265_Decoder, receiver: Receiver, user: rawptr) 
 		coded_height = int(s.pic_height_in_luma_samples),
 		crop_x       = int(s.conf_win_left) * 2,
 		crop_y       = int(s.conf_win_top) * 2,
-		poc          = int(poc),
 	}
 	if err := decode_picture(&d.pictures, frame, i64(poc)); err != .None do return err
 
 	// C.5.2.3: store the picture, then show what the limits no longer allow to wait.
-	output := header.pic_output_flag
+	output := header.pic_output_flag && !d.pending_discard
 	if output {
 		for &e in d.dpb do if e.output do e.latency += 1
 	} else {
 		discard(&d.pictures, len(d.pictures.held) - 1)
 	}
-	append(&d.dpb, H265_Entry{poc = poc, reference = true, output = output})
-	for h265_full(d, false) do if !h265_bump(d, receiver, user) do break
+	append(&d.dpb, H265_Entry{poc = poc, pts = d.pending_pts, reference = true, output = output})
+	for h265_full(d, false) do if !h265_bump(d) do break
 	return .None
 }

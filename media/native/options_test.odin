@@ -95,47 +95,29 @@ bound_native_frame :: proc(
 	return f
 }
 
+// The H.264 lanes wait in the encoder, uncopied, until received as one
+// access unit: SPS and PPS ahead of an IDR's four slices.
 @(private)
-Native_Lane_Sink :: struct {
-	t:       ^testing.T,
-	session: ^media.Session,
-	output:  Packet_Sink,
-	lane:    int,
-	idr:     bool,
-}
-
-@(private)
-capture_native_lane :: proc(packet: media.Packet, user: rawptr) {
-	s := (^Native_Lane_Sink)(user)
-	state := (^State)(s.session.state)
-	encoder := state.avc_encoder
-	testing.expect_value(s.t, packet.framing, media.Framing.Annex_B)
-	testing.expect(s.t, len(packet.data) != 0 && raw_data(state.encoded) == nil)
-	expected := encoder.nal_lanes[s.lane]
-	testing.expect(
-		s.t,
-		raw_data(packet.data) == raw_data(expected) && len(packet.data) == len(expected),
-	)
-	// One callback owns exactly one complete NAL, rather than a partial row or
-	// a whole-frame concatenation. No allocation is needed to inspect framing.
+take_native_lanes :: proc(t: ^testing.T, session: ^media.Session, idr: bool, output: ^Packet_Sink) {
+	state := (^State)(session.state)
+	testing.expect(t, len(state.pending) == 1 && raw_data(state.pending[0].lanes) == raw_data(state.avc_encoder.nal_lanes) && raw_data(state.encoded) == nil)
+	start := len(output.ranges)
+	take_packets(t, session, output)
+	testing.expect_value(t, len(output.ranges), start + 1)
+	r := output.ranges[start]
 	it := media.Nal_Iterator {
-		packet = packet,
+		packet = {data = output.data[r.offset:][:r.length], framing = .Annex_B},
 	}
-	nal, done, error := media.next_nal(&it)
-	testing.expect_value(s.t, error, media.Error.None)
-	testing.expect(s.t, !done && len(nal) != 0)
-	if len(nal) != 0 {
-		kind := s.idr ? u8(5) : u8(1)
-		if s.idr && s.lane < 2 do kind = s.lane == 0 ? 7 : 8
-		testing.expect_value(s.t, nal[0] & 31, kind)
+	kinds: [dynamic]u8
+	defer delete(kinds)
+	for {
+		nal, done, error := media.next_nal(&it)
+		testing.expect_value(t, error, media.Error.None)
+		if done || error != .None do break
+		append(&kinds, nal[0] & 31)
 	}
-	_, done, error = media.next_nal(&it)
-	testing.expect(s.t, done && error == .None)
-	testing.expect_value(s.t, media.close(s.session), media.Error.Busy)
-	testing.expect_value(s.t, media.drain(s.session, {}), media.Error.Busy)
-	testing.expect_value(s.t, media.encode_video(s.session, {}, {}), media.Error.Busy)
-	capture_packet(packet, &s.output)
-	s.lane += 1
+	want := idr ? []u8{7, 8, 5, 5, 5, 5} : []u8{1, 1, 1, 1}
+	testing.expect(t, slice.equal(kinds[:], want))
 }
 
 @(test)
@@ -196,14 +178,10 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 				state.hevc_encoder.config.tiles_rows == 2,
 			)
 		}
-		serial_output: Packet_Sink
-		parallel_output := Native_Lane_Sink {
-			t       = t,
-			session = &parallel,
-		}
+		serial_output, parallel_output: Packet_Sink
 		defer {delete(serial_output.data); delete(serial_output.ranges)
-			delete(parallel_output.output.data)
-			delete(parallel_output.output.ranges)}
+			delete(parallel_output.data)
+			delete(parallel_output.ranges)}
 		oracle: avce.Encoder_State
 		oracle_output: [dynamic]u8
 		defer avce.destroy_encoder(&oracle)
@@ -229,25 +207,13 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 			frame := bound_native_frame(cfg, frame_index, 8, &buffers)
 			testing.expect_value(
 				t,
-				media.encode_video(
-					&serial,
-					frame,
-					{packet = capture_packet, user = &serial_output},
-				),
+				media.encode_video(&serial, frame),
 				media.Error.None,
 			)
+			take_packets(t, &serial, &serial_output)
 			if codec == .H264 {
-				parallel_output.lane, parallel_output.idr = 0, frame_index % 3 == 0
-				testing.expect_value(
-					t,
-					media.encode_video(
-						&parallel,
-						frame,
-						{packet = capture_native_lane, user = &parallel_output},
-					),
-					media.Error.None,
-				)
-				testing.expect_value(t, parallel_output.lane, parallel_output.idr ? 6 : 4)
+				testing.expect_value(t, media.encode_video(&parallel, frame), media.Error.None)
+				take_native_lanes(t, &parallel, frame_index % 3 == 0, &parallel_output)
 				testing.expect_value(
 					t,
 					avce.encode_frame(
@@ -264,20 +230,13 @@ test_native_provider_pool_and_ordered_lanes_preserve_bytes :: proc(t: ^testing.T
 				)
 				testing.expect(t, slice.equal(serial_output.data[:], oracle_output[:]))
 			} else {
-				testing.expect_value(
-					t,
-					media.encode_video(
-						&parallel,
-						frame,
-						{packet = capture_packet, user = &parallel_output.output},
-					),
-					media.Error.None,
-				)
+				testing.expect_value(t, media.encode_video(&parallel, frame), media.Error.None)
+				take_packets(t, &parallel, &parallel_output)
 			}
-			testing.expect(t, slice.equal(serial_output.data[:], parallel_output.output.data[:]))
+			testing.expect(t, slice.equal(serial_output.data[:], parallel_output.data[:]))
 		}
-		testing.expect_value(t, media.drain(&serial, {}), media.Error.None)
-		testing.expect_value(t, media.drain(&parallel, {}), media.Error.None)
+		testing.expect_value(t, media.drain(&serial), media.Error.None)
+		testing.expect_value(t, media.drain(&parallel), media.Error.None)
 	}
 }
 
@@ -316,12 +275,14 @@ test_native_hevc_borrowed_u16_matches_normalized_fallback :: proc(t: ^testing.T)
 			old := [2]u8{bad.planes[0].data[0], bad.planes[0].data[1]}
 			limit := u16(1) << uint(depth)
 			bad.planes[0].data[0], bad.planes[0].data[1] = u8(limit), u8(limit >> 8)
-			testing.expect_value(t, media.encode_video(&direct, bad, {}), media.Error.Invalid_Input)
+			testing.expect_value(t, media.encode_video(&direct, bad), media.Error.Invalid_Input)
 			testing.expect(t, !direct.failed && ((^State)(direct.state)).hevc_encoder.frame_index == index)
 			bad.planes[0].data[0], bad.planes[0].data[1] = old[0], old[1]
 			before := direct_bytes
-			testing.expect_value(t, media.encode_video(&direct, frame, {packet = capture_packet, user = &direct_output}), media.Error.None)
-			testing.expect_value(t, media.encode_video(&fallback, fallback_frame, {packet = capture_packet, user = &fallback_output}), media.Error.None)
+			testing.expect_value(t, media.encode_video(&direct, frame), media.Error.None)
+			take_packets(t, &direct, &direct_output)
+			testing.expect_value(t, media.encode_video(&fallback, fallback_frame), media.Error.None)
+			take_packets(t, &fallback, &fallback_output)
 			testing.expect(t, direct_bytes == before)
 			testing.expect(t, raw_data(((^State)(direct.state)).input) == nil)
 			testing.expect(t, len(((^State)(fallback.state)).input) > 0)

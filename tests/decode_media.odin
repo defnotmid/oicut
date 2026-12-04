@@ -14,7 +14,7 @@ import "core:time"
 
 // decode_media h264|h265 <in.annexb> <out.yuv|-> [hardware|native|system] [WxH] [depth=N]
 //
-// Decodes an Annex B stream through media, one NAL unit per packet,
+// Decodes an Annex B stream through media, one access unit per packet,
 // with VideoToolbox or Vulkan Video (where available), the native decoder,
 // or (system) the system codecs alone (Media Foundation, libavcodec), and
 // writes the visible 4:2:0 frames in display order: yuv420p, or yuv420p10le
@@ -49,7 +49,7 @@ main :: proc() {
 
 	Output :: struct {
 		file:   ^os.File,
-		row:    [dynamic]u8,
+		frame:  [dynamic]u8,
 		frames: int,
 	}
 	out: Output
@@ -59,22 +59,17 @@ main :: proc() {
 		out.file = file
 	}
 	defer if out.file != nil do os.close(out.file)
-	on_frame :: proc(frame: media.Video_Frame, user: rawptr) {
-		out := (^Output)(user)
-		out.frames += 1
-		if out.file == nil do return
-		b := frame.storage_bits / 8
-		clear(&out.row)
-		for i in 0 ..< 3 {
-			w, h := frame.width, frame.height
-			if i > 0 do w, h = (w + 1) / 2, (h + 1) / 2
-			for row in 0 ..< h do append(&out.row, ..frame.planes[i].data[row * frame.planes[i].stride:][:w * b])
+	// Receives every frame ready; its tight layout is yuv420p (yuv420p10le
+	// above 8 bits) as it stands.
+	receive :: proc(session: ^media.Session, out: ^Output) {
+		for {
+			_, ready, e := media.receive_video(session, &out.frame)
+			if e != .None {fmt.eprintln("receive:", e, session.error_detail); os.exit(1)}
+			if !ready do return
+			out.frames += 1
+			if out.file == nil do continue
+			if _, we := os.write(out.file, out.frame[:]); we != nil {fmt.eprintln("cannot write output"); os.exit(1)}
 		}
-		if _, e := os.write(out.file, out.row[:]); e != nil {fmt.eprintln("cannot write output"); os.exit(1)}
-	}
-	receiver := media.Receiver {
-		video = on_frame,
-		user  = &out,
 	}
 
 	session: media.Session
@@ -83,19 +78,19 @@ main :: proc() {
 	if e := media.open(&session, config, providers); e != .None {fmt.eprintln("open:", e); os.exit(1)}
 	defer media.close(&session)
 	start := time.tick_now()
-	it := media.Nal_Iterator {
-		packet = {data = data, framing = .Annex_B},
-	}
+	units := media.access_units(data, config.codec)
 	for {
-		nal, done, e := media.next_nal(&it)
+		unit, done, e := media.next_access_unit(&units)
 		if e != .None {fmt.eprintln("framing:", e); os.exit(1)}
 		if done do break
-		if de := media.decode(&session, {data = nal, framing = .NAL}, receiver); de != .None {
+		if de := media.decode(&session, {data = unit, framing = .Annex_B}); de != .None {
 			fmt.eprintln("decode:", de, session.error_detail)
 			os.exit(1)
 		}
+		receive(&session, &out)
 	}
-	if e := media.drain(&session, receiver); e != .None {fmt.eprintln("drain:", e, session.error_detail); os.exit(1)}
+	if e := media.drain(&session); e != .None {fmt.eprintln("drain:", e, session.error_detail); os.exit(1)}
+	receive(&session, &out)
 	elapsed := time.duration_milliseconds(time.tick_since(start))
 	fmt.printfln("%s: %d frames in %.1f ms (%.1f fps)", session.provider_name, out.frames, elapsed, f64(out.frames) / elapsed * 1000)
 }

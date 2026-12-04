@@ -2,7 +2,7 @@
 // by video.Reader's containers into resident packets, then decoded by the
 // native provider through media, a fresh session per round. Decode and drain
 // are timed (opening the session is not), median of seven after a warmup.
-// Frames or samples are counted, never touched. An image is a WebP file
+// Frames and PCM are received into warm buffers and counted. An image is a WebP file
 // decoded whole to RGBA, its bytes resident. THREADS=n gives the native
 // provider a pool of n workers (the caller and n - 1 threads).
 //   [THREADS=n] decode_benchmark FILE video|audio|image
@@ -34,10 +34,27 @@ fail :: proc(what: string, args: ..any) -> ! {
 
 Count :: struct {
 	units: i64,
+	frame: [dynamic]u8,
+	pcm:   [dynamic]f32,
 }
 
-on_video :: proc(f: media.Video_Frame, user: rawptr) {(^Count)(user).units += 1}
-on_audio :: proc(f: media.Audio_Frame, user: rawptr) {(^Count)(user).units += i64(f.samples_per_channel)}
+// Receives everything ready, counting frames or samples per channel.
+receive_all :: proc(session: ^media.Session, c: ^Count) {
+	for {
+		ready: bool
+		e: media.Error
+		if media.is_audio(session.config.codec) {
+			f: media.Decoded_Audio
+			f, ready, e = media.receive_audio(session, &c.pcm)
+			if ready do c.units += i64(f.samples_per_channel)
+		} else {
+			_, ready, e = media.receive_video(session, &c.frame)
+			if ready do c.units += 1
+		}
+		if e != .None do fail("receive: %v %s", e, session.error_detail)
+		if !ready do return
+	}
+}
 
 main :: proc() {
 	if len(os.args) != 3 || os.args[2] != "video" && os.args[2] != "audio" && os.args[2] != "image" {
@@ -67,18 +84,21 @@ main :: proc() {
 	}
 	providers := [1]media.Provider{native.provider(&options)}
 	count: Count
-	receiver := media.Receiver{video = on_video, audio = on_audio, user = &count}
 	times: [ROUNDS - 1]f64
 	units: i64
 	for round in 0 ..< ROUNDS {
 		session: media.Session
 		if e := media.open(&session, config, providers[:]); e != .None do fail("session: %v %s", e, session.error_detail)
-		count = {}
+		count.units = 0
 		start := time.tick_now()
 		framing: media.Framing = config.codec == .AV1 ? .Frame : .NAL
-		for nal in setup do if e := media.decode(&session, {data = nal, framing = framing}, receiver); e != .None do fail("parameter set: %v", e)
-		for p in packets do if e := media.decode(&session, p, receiver); e != .None do fail("decode: %v %s", e, session.error_detail)
-		if e := media.drain(&session, receiver); e != .None do fail("drain: %v", e)
+		for nal in setup do if e := media.decode(&session, {data = nal, framing = framing}); e != .None do fail("parameter set: %v", e)
+		for p in packets {
+			if e := media.decode(&session, p); e != .None do fail("decode: %v %s", e, session.error_detail)
+			receive_all(&session, &count)
+		}
+		if e := media.drain(&session); e != .None do fail("drain: %v", e)
+		receive_all(&session, &count)
 		ms := time.duration_milliseconds(time.tick_since(start))
 		media.close(&session)
 		if round > 0 do times[round - 1] = ms
@@ -137,17 +157,10 @@ video_track :: proc(r: ^video.Reader, setup: ^[dynamic][]u8, packets: ^[dynamic]
 			if e != .None do fail("video sample %d: %v", i, e)
 			data = p.data
 		}
-		if !nal {
+		if nal {
+			append(packets, media.Packet{data = slice.clone(data), framing = .Length_Prefixed, nal_length_size = r.nal_length_size})
+		} else {
 			append(packets, media.Packet{data = slice.clone(data), framing = .Frame, alpha = alpha != nil ? slice.clone(alpha) : nil})
-			continue
-		}
-		size := r.nal_length_size
-		for pos := 0; pos < len(data); {
-			n := 0
-			for b in data[pos:][:size] do n = n << 8 | int(b)
-			pos += size
-			if n > 0 do append(packets, media.Packet{data = slice.clone(data[pos:][:n]), framing = .NAL})
-			pos += n
 		}
 	}
 	return config

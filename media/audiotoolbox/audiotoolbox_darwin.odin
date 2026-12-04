@@ -34,6 +34,18 @@ State :: struct {
 	slot_frames:  int,
 	end_of_input: bool,
 	packet:       [dynamic]u8,
+	// Outputs waiting to be received, oldest first from `taken`, each at its
+	// offset in pcm (decoding, in samples) or packet (encoding, in bytes); the
+	// buffers are refilled from the start once all are taken.
+	outputs:      [dynamic]Pending,
+	taken:        int,
+	used:         int,
+}
+
+@(private)
+Pending :: struct {
+	output: media.Output,
+	at:     int,
 }
 
 @(private)
@@ -59,10 +71,13 @@ platform_open :: proc(session: ^media.Session, config: media.Config) -> media.Er
 	session.state = s
 	session.close_impl = close_session
 	session.drain_impl = drain_session
+	session.next_impl = next_session
+	session.take_impl = take_session
 	if s.encode {
 		session.audio_impl = encode_session
 	} else {
 		session.decode_impl = decode_session
+		session.reset_impl = reset_session
 	}
 	return .None
 }
@@ -74,6 +89,7 @@ destroy_state :: proc(s: ^State) {
 	delete(s.pcm)
 	for slot in s.slots do delete(slot)
 	delete(s.packet)
+	delete(s.outputs)
 	s^ = {}
 }
 
@@ -187,27 +203,31 @@ decode_input :: proc "c" (converter: AudioConverterRef, packets: ^u32, data: ^Au
 	return 0
 }
 
-// Decodes one raw AAC frame, delivering its samples.
+// Decodes one raw AAC frame after the PCM already waiting; its samples wait
+// to be received unless discarded.
 @(private)
-decode_frame :: proc(session: ^media.Session, s: ^State, frame: []u8, index: i64, receiver: media.Receiver) -> media.Error {
+decode_frame :: proc(session: ^media.Session, s: ^State, frame: []u8, index: i64, pts: i64, discard: bool) -> media.Error {
 	s.input, s.input_given = frame, false
 	capacity := 4096
-	resize(&s.pcm, capacity * s.channels)
+	at := s.used
+	resize(&s.pcm, at + capacity * s.channels)
 	frames := u32(capacity)
-	buffers := AudioBufferList{1, {{u32(s.channels), u32(len(s.pcm) * 4), raw_data(s.pcm)}}}
+	buffers := AudioBufferList{1, {{u32(s.channels), u32(capacity * s.channels * 4), &s.pcm[at]}}}
 	status := AudioConverterFillComplexBuffer(s.converter, decode_input, s, &frames, &buffers, nil)
 	if status != 0 && status != NO_MORE do return fail(session, s, "AudioConverterFillComplexBuffer", status)
 	if frames == 0 do return .None
 	if index != max(i64) do s.next_index = index
-	if receiver.audio != nil {
-		receiver.audio({samples = s.pcm[:int(frames) * s.channels], sample_rate = int(s.out_rate), channels = s.channels, samples_per_channel = int(frames), sample_index = s.next_index}, receiver.user)
+	if !discard {
+		output := media.Decoded_Audio{sample_rate = int(s.out_rate), channels = s.channels, samples_per_channel = int(frames), sample_index = s.next_index, pts = pts}
+		append(&s.outputs, Pending{output, at})
+		s.used = at + int(frames) * s.channels
 	}
 	s.next_index += i64(frames)
 	return .None
 }
 
 @(private)
-decode_session :: proc(session: ^media.Session, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_session :: proc(session: ^media.Session, packet: media.Packet) -> media.Error {
 	s := (^State)(session.state)
 	// A timed packet places the output: its index in the decoded rate.
 	index := max(i64)
@@ -215,7 +235,7 @@ decode_session :: proc(session: ^media.Session, packet: media.Packet, receiver: 
 	#partial switch packet.framing {
 	case .Raw_AAC, .Frame:
 		if s.converter == nil do return .Invalid_Input
-		return decode_frame(session, s, packet.data, index, receiver)
+		return decode_frame(session, s, packet.data, index, packet.pts, packet.discard)
 	case .ADTS:
 		data := packet.data
 		for len(data) > 0 {
@@ -231,7 +251,7 @@ decode_session :: proc(session: ^media.Session, packet: media.Packet, receiver: 
 				if e := create_decoder(s); e != .None {session.error_detail = "AudioToolbox: the ADTS configuration is not decodable"; return e}
 				if s.out_rate > 0 && index != max(i64) do index = i64(f64(packet.sample_index) * s.out_rate / f64(packet.sample_rate))
 			}
-			if e := decode_frame(session, s, data[header:length], index, receiver); e != .None do return e
+			if e := decode_frame(session, s, data[header:length], index, packet.pts, packet.discard); e != .None do return e
 			index = max(i64)
 			data = data[length:]
 		}
@@ -256,45 +276,84 @@ encode_input :: proc "c" (converter: AudioConverterRef, packets: ^u32, data: ^Au
 	return 0
 }
 
-// Takes every packet the converter can make from the input it has.
+// Takes every packet the converter can make from the input it has, each
+// after the packets already waiting.
 @(private)
-pump :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
-	resize(&s.packet, 1536 * s.channels)
+pump :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	for {
+		at, room := s.used, 1536 * s.channels
+		resize(&s.packet, at + room)
 		count: u32 = 1
 		description: AudioStreamPacketDescription
-		buffers := AudioBufferList{1, {{u32(s.channels), u32(len(s.packet)), raw_data(s.packet)}}}
+		buffers := AudioBufferList{1, {{u32(s.channels), u32(room), &s.packet[at]}}}
 		status := AudioConverterFillComplexBuffer(s.converter, encode_input, s, &count, &buffers, &description)
 		if status != 0 && status != NO_MORE do return fail(session, s, "AudioConverterFillComplexBuffer", status)
 		if count == 0 do return .None
 		size := description.data_byte_size != 0 ? int(description.data_byte_size) : int(buffers.buffers[0].byte_size)
-		if receiver.packet != nil {
-			receiver.packet({data = s.packet[:size], framing = .Raw_AAC, sample_index = s.next_index, duration_samples = 1024, sample_rate = s.sample_rate}, receiver.user)
-		}
+		output := media.Encoded_Packet{size = size, framing = .Raw_AAC, sample_index = s.next_index, duration_samples = 1024, sample_rate = s.sample_rate}
+		append(&s.outputs, Pending{output, at})
+		s.used = at + size
 		s.next_index += 1024
 	}
 }
 
 @(private)
-encode_session :: proc(session: ^media.Session, frame: media.Audio_Frame, receiver: media.Receiver) -> media.Error {
+encode_session :: proc(session: ^media.Session, frame: media.Audio_Frame) -> media.Error {
 	s := (^State)(session.state)
 	s.slot = 1 - s.slot
 	resize(&s.slots[s.slot], len(frame.samples))
 	copy(s.slots[s.slot][:], frame.samples)
 	s.offset, s.slot_frames = 0, frame.samples_per_channel
-	return pump(session, s, receiver)
+	return pump(session, s)
 }
 
 @(private)
-drain_session :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
+drain_session :: proc(session: ^media.Session) -> media.Error {
 	s := (^State)(session.state)
 	s.end_of_input = true
-	if s.encode do return pump(session, s, receiver)
+	if s.encode do return pump(session, s)
 	// The decoder's last samples: what it holds back (HE-AAC's filter banks).
 	if s.converter == nil do return .None
 	for {
 		before := s.next_index
-		if e := decode_frame(session, s, nil, max(i64), receiver); e != .None do return e
+		if e := decode_frame(session, s, nil, max(i64), 0, false); e != .None do return e
 		if s.next_index == before do return .None
 	}
+}
+
+@(private)
+next_session :: proc(session: ^media.Session) -> (media.Output, bool, media.Error) {
+	s := (^State)(session.state)
+	if s.taken == len(s.outputs) do return nil, false, .None
+	return s.outputs[s.taken].output, true, .None
+}
+
+@(private)
+take_session :: proc(session: ^media.Session, dst: []u8) -> media.Error {
+	s := (^State)(session.state)
+	p := s.outputs[s.taken]
+	if s.encode {
+		copy(dst, s.packet[p.at:][:len(dst)])
+	} else {
+		copy(dst, ([^]u8)(&s.pcm[p.at])[:len(dst)])
+	}
+	s.taken += 1
+	if s.taken == len(s.outputs) {
+		clear(&s.outputs)
+		s.taken, s.used = 0, 0
+	}
+	return .None
+}
+
+// Drops the PCM not yet received and the converter's state, for a seek.
+@(private)
+reset_session :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
+	clear(&s.outputs)
+	s.taken, s.used = 0, 0
+	s.end_of_input = false
+	if s.converter != nil {
+		if status := AudioConverterReset(s.converter); status != 0 do return fail(session, s, "AudioConverterReset", status)
+	}
+	return .None
 }

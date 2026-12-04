@@ -89,34 +89,37 @@ main :: proc() {
 	}
 	playback := median(times[:])
 
-	// Same samples through media.decode directly (no conversion or timing).
+	// Same samples through media directly: received, not converted.
 	demux: mp4.Reader
 	mp4.open_stream(&demux, mp4.memory_stream(&m))
 	t := &demux.tracks[0]
-	frames_out := 0
-	count :: proc(f: media.Video_Frame, user: rawptr) {(^int)(user)^ += 1}
+	frame: [dynamic]u8
+	defer delete(frame)
+	receive :: proc(session: ^media.Session, frame: ^[dynamic]u8) {
+		for {
+			_, ready, _ := media.receive_video(session, frame)
+			if !ready do return
+		}
+	}
 	for r in 0 ..< ROUNDS {
 		session: media.Session
 		dc := media.default_config(.H264, .Decode)
 		dc.preference, dc.no_reordering = .Native, true
 		providers := [1]media.Provider{native.provider()}
 		media.open(&session, dc, providers[:])
-		receiver := media.Receiver{video = count, user = &frames_out}
 		c := t.config
 		sps_len := int(c[6]) << 8 | int(c[7])
-		media.decode(&session, {data = c[8:][:sps_len], framing = .NAL}, receiver)
+		media.decode(&session, {data = c[8:][:sps_len], framing = .NAL})
 		pps_at := 8 + sps_len + 1
-		media.decode(&session, {data = c[pps_at + 2:][:int(c[pps_at]) << 8 | int(c[pps_at + 1])], framing = .NAL}, receiver)
+		media.decode(&session, {data = c[pps_at + 2:][:int(c[pps_at]) << 8 | int(c[pps_at + 1])], framing = .NAL})
 		start := time.tick_now()
 		for i in 0 ..< len(t.samples) {
 			s, _ := mp4.read_sample(&demux, 0, i)
-			for pos := 0; pos < len(s.data); {
-				n := int(s.data[pos]) << 24 | int(s.data[pos + 1]) << 16 | int(s.data[pos + 2]) << 8 | int(s.data[pos + 3])
-				media.decode(&session, {data = s.data[pos + 4:][:n], framing = .NAL}, receiver)
-				pos += 4 + n
-			}
+			media.decode(&session, {data = s.data, framing = .Length_Prefixed, nal_length_size = 4})
+			receive(&session, &frame)
 		}
-		media.drain(&session, receiver)
+		media.drain(&session)
+		receive(&session, &frame)
 		times[r] = time.duration_milliseconds(time.tick_since(start)) / f64(FRAMES)
 		media.close(&session)
 	}

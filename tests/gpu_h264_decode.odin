@@ -12,10 +12,11 @@ State :: struct {
 // Appends every frame due, each a tight yuv420p picture.
 take :: proc(d: ^vulkan.H264_Decoder, s: ^State) {
 	for {
-		_, ready, e := vulkan.receive_h264_frame(d, &s.frame)
+		frame, ready, e := vulkan.receive_h264_frame(d, s.frame[:])
+		if e == .Output_Too_Small {resize(&s.frame, frame.size); continue}
 		if e != .None {fmt.eprintln("receive:", e); os.exit(1)}
 		if !ready do return
-		append(&s.data, ..s.frame[:])
+		append(&s.data, ..s.frame[:frame.size])
 		s.frames += 1
 	}
 }

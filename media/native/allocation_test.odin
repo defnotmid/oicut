@@ -59,13 +59,10 @@ test_native_avc_lazy_storage_failure_maps_diagnostic_and_preserves_delivery_life
 	input: [3][1024]u8
 	testing.expect_value(
 		t,
-		media.encode_video(
-			&encoder,
-			test_video_input(cfg, 0, &input),
-			{packet = capture_packet, user = &encoded},
-		),
+		media.encode_video(&encoder, test_video_input(cfg, 0, &input)),
 		media.Error.None,
 	)
+	take_packets(t, &encoder, &encoded)
 	testing.expect_value(t, media.close(&encoder), media.Error.None)
 	cfg.operation = .Decode
 	for allowed in 0 ..< 3 {
@@ -87,21 +84,16 @@ test_native_avc_lazy_storage_failure_maps_diagnostic_and_preserves_delivery_life
 		)
 		if decoder.state == nil do return
 		f.remaining = allowed
-		frames := 0
 		packet := media.Packet {
 			data    = encoded.data[:],
 			framing = .Annex_B,
 		}
-		receiver := media.Receiver {
-			video = count_video,
-			user  = &frames,
-		}
-		testing.expect_value(t, media.decode(&decoder, packet, receiver), media.Error.Codec_Error)
+		testing.expect_value(t, media.decode(&decoder, packet), media.Error.Codec_Error)
 		testing.expect_value(t, decoder.error_detail, avcd.error_description(.Allocation_Failed))
-		testing.expect_value(t, frames, 0)
+		testing.expect_value(t, len((^State)(decoder.state).pending), 0)
 		testing.expect(t, decoder.failed && ((^State)(decoder.state)).avc_decoder.curr == nil)
-		testing.expect_value(t, media.decode(&decoder, packet, receiver), media.Error.Failed)
-		testing.expect_value(t, media.drain(&decoder, receiver), media.Error.Failed)
+		testing.expect_value(t, media.decode(&decoder, packet), media.Error.Failed)
+		testing.expect_value(t, media.drain(&decoder), media.Error.Failed)
 		testing.expect_value(t, media.close(&decoder), media.Error.None)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)

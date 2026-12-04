@@ -15,7 +15,7 @@ H265_Decoder_Config :: struct {
 // hardware returns them. Pictures go by a decode counter, since POCs restart.
 @(private)
 H265_Entry :: struct {
-	id:                i64,
+	id, pts:           i64,
 	poc:               i32,
 	reference, output: bool, // still referenced; waiting for output
 	latency:           int, // pictures decoded since, while it waits
@@ -57,6 +57,12 @@ H265_Decoder :: struct {
 	max_reorder, max_latency, max_dpb:                         int,
 	poc:                                                       hevc.Poc_State,
 	seen_picture, skip_rasl, has_pending, initialized, failed: bool,
+	// The access unit being sent: the picture it starts takes its pts and,
+	// with discard, is decoded for reference only and never shown.
+	pts:                                                       i64,
+	discard:                                                   bool,
+	pending_pts:                                               i64, // the pending picture's
+	pending_discard:                                           bool,
 }
 
 init_h265_decoder :: proc(d: ^H265_Decoder, config: H265_Decoder_Config) -> Error {
@@ -96,7 +102,7 @@ h265_bump :: proc(d: ^H265_Decoder) -> bool {
 	for e, i in d.dpb do if e.output && (best < 0 || e.poc < d.dpb[best].poc) do best = i
 	if best < 0 do return false
 	d.dpb[best].output = false
-	append(&d.output.display, d.dpb[best].id)
+	append(&d.output.display, Display{d.dpb[best].id, d.dpb[best].pts})
 	h265_remove_unused(d)
 	return true
 }
@@ -141,13 +147,33 @@ h265_prune :: proc(d: ^H265_Decoder) {
 	}
 }
 
-// Writes the next picture in display order into the caller's `into`,
-// resized to the frame; `ready` is false when none is due yet. Call it after
-// each decode_h265_nal and flush_h265_decoder until it is.
-receive_h265_frame :: proc(d: ^H265_Decoder, into: ^[dynamic]u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
+// Writes the next picture in display order into dst; `ready` is false when
+// none is due yet. Call it after each decode_h265_nal and
+// flush_h265_decoder until it is. A dst smaller than the picture (frame.size)
+// returns Output_Too_Small with frame and takes nothing.
+receive_h265_frame :: proc(d: ^H265_Decoder, dst: []u8) -> (frame: Decoder_Frame, ready: bool, err: Error) {
 	if d == nil || !d.initialized || d.failed do return {}, false, .Invalid_Argument
-	defer if err != .None && err != .Out_Of_Memory && err != .Invalid_Argument do d.failed = true
-	return output_receive(&d.output, &d.backend, into, false)
+	defer if !keeps_decoder(err) do d.failed = true
+	return output_receive(&d.output, &d.backend, dst, false)
+}
+
+// Forgets the stream for a seek: every picture not yet received, the
+// picture in progress, the buffer model, references and POC state.
+// Parameter sets, the session and its buffers stay; decoding restarts at the
+// next random access point, as at the start of a stream.
+reset_h265_decoder :: proc(d: ^H265_Decoder) -> Error {
+	if d == nil || !d.initialized || d.failed do return .Invalid_Argument
+	output_reset(&d.output, &d.backend)
+	if d.has_pending do hevc.destroy_slice_header(&d.pending)
+	d.has_pending = false
+	clear(&d.packet)
+	clear(&d.slice_offsets)
+	clear(&d.dpb)
+	d.slots = {}
+	d.poc = {}
+	d.seen_picture, d.skip_rasl = false, false
+	d.pts, d.discard = 0, false
+	return .None
 }
 
 @(private)
@@ -394,9 +420,9 @@ h265_finish_picture :: proc(d: ^H265_Decoder) -> Error {
 		},
 	)
 	// C.5.2.3: store the picture, then output what the limits no longer let wait.
-	output := header.pic_output_flag
+	output := header.pic_output_flag && !d.pending_discard
 	if output do for &e in d.dpb do if e.output do e.latency += 1
-	append(&d.dpb, H265_Entry{id = id, poc = poc, reference = true, output = output})
+	append(&d.dpb, H265_Entry{id = id, pts = d.pending_pts, poc = poc, reference = true, output = output})
 	for h265_full(d, false) do if !h265_bump(d) do break
 	h265_prune(d)
 	hevc.destroy_slice_header(&d.pending)
@@ -469,6 +495,7 @@ decode_h265_nal :: proc(d: ^H265_Decoder, data: []u8) -> (err: Error) {
 				   nal.type == .RASL_R) {hevc.destroy_slice_header(&header); return .None}
 		d.pending, d.pending_type, d.pending_temporal_id, d.has_pending =
 			header, nal.type, nal.temporal_id, true
+		d.pending_pts, d.pending_discard = d.pts, d.discard
 	} else {
 		same_picture :=
 			d.has_pending &&

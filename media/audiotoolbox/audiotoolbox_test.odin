@@ -12,14 +12,21 @@ Packets :: struct {
 	data:    [dynamic]u8,
 	ranges:  [dynamic][2]int,
 	indices: [dynamic]i64,
+	scratch: [dynamic]u8,
 }
 
+// Receives every packet ready.
 @(private = "file")
-on_packet :: proc(p: media.Packet, user: rawptr) {
-	c := (^Packets)(user)
-	append(&c.ranges, [2]int{len(c.data), len(c.data) + len(p.data)})
-	append(&c.data, ..p.data)
-	append(&c.indices, p.sample_index)
+take_packets :: proc(t: ^testing.T, session: ^media.Session, c: ^Packets) -> bool {
+	for {
+		at := len(c.data)
+		packet, ready, err := media.receive_packet(session, &c.scratch)
+		if !testing.expect_value(t, err, media.Error.None) do return false
+		if !ready do return true
+		append(&c.data, ..c.scratch[:])
+		append(&c.ranges, [2]int{at, len(c.data)})
+		append(&c.indices, packet.sample_index)
+	}
 }
 
 @(private = "file")
@@ -28,11 +35,18 @@ Decoded :: struct {
 	rate:    int,
 }
 
+// Receives all PCM ready.
 @(private = "file")
-on_audio :: proc(f: media.Audio_Frame, user: rawptr) {
-	d := (^Decoded)(user)
-	d.rate = f.sample_rate
-	for v, i in f.samples do d.samples[(f.sample_index + i64(i / f.channels)) * i64(f.channels) + i64(i % f.channels)] = v
+take_audio :: proc(t: ^testing.T, session: ^media.Session, d: ^Decoded) -> bool {
+	pcm: [dynamic]f32
+	defer delete(pcm)
+	for {
+		f, ready, err := media.receive_audio(session, &pcm)
+		if !testing.expect_value(t, err, media.Error.None) do return false
+		if !ready do return true
+		d.rate = f.sample_rate
+		for v, i in pcm do d.samples[(f.sample_index + i64(i / f.channels)) * i64(f.channels) + i64(i % f.channels)] = v
+	}
 }
 
 @(private = "file")
@@ -57,10 +71,10 @@ encode :: proc(t: ^testing.T, providers: []media.Provider, out: ^Packets) -> boo
 	pcm: [1024 * 2]f32
 	for frame in 0 ..< FRAMES {
 		for i in 0 ..< 1024 do for c in 0 ..< 2 do pcm[i * 2 + c] = tone(frame * 1024 + i, c)
-		e := media.encode_audio(&session, {samples = pcm[:], sample_rate = RATE, channels = 2, samples_per_channel = 1024}, {packet = on_packet, user = out})
-		if !testing.expect_value(t, e, media.Error.None) do return false
+		e := media.encode_audio(&session, {samples = pcm[:], sample_rate = RATE, channels = 2, samples_per_channel = 1024})
+		if !testing.expect_value(t, e, media.Error.None) || !take_packets(t, &session, out) do return false
 	}
-	return testing.expect_value(t, media.drain(&session, {packet = on_packet, user = out}), media.Error.None)
+	return testing.expect_value(t, media.drain(&session), media.Error.None) && take_packets(t, &session, out)
 }
 
 @(private = "file")
@@ -73,12 +87,11 @@ decode :: proc(t: ^testing.T, providers: []media.Provider, packets: ^Packets, ou
 	session: media.Session
 	if !testing.expect_value(t, media.open(&session, config, providers), media.Error.None) do return false
 	defer media.close(&session)
-	receiver := media.Receiver{audio = on_audio, user = out}
 	for r, i in packets.ranges {
-		e := media.decode(&session, {data = packets.data[r[0]:r[1]], framing = .Raw_AAC, sample_index = packets.indices[i], sample_rate = RATE}, receiver)
-		if !testing.expect_value(t, e, media.Error.None) do return false
+		e := media.decode(&session, {data = packets.data[r[0]:r[1]], framing = .Raw_AAC, sample_index = packets.indices[i], sample_rate = RATE})
+		if !testing.expect_value(t, e, media.Error.None) || !take_audio(t, &session, out) do return false
 	}
-	return testing.expect_value(t, media.drain(&session, receiver), media.Error.None)
+	return testing.expect_value(t, media.drain(&session), media.Error.None) && take_audio(t, &session, out)
 }
 
 // Signal-to-noise of b against a over the samples both have from 0 to
@@ -117,7 +130,7 @@ test_audiotoolbox_aac :: proc(t: ^testing.T) {
 
 	// Apple's encoder and decoder: the tone back at its position.
 	apple: Packets
-	defer {delete(apple.data); delete(apple.ranges); delete(apple.indices)}
+	defer {delete(apple.data); delete(apple.ranges); delete(apple.indices); delete(apple.scratch)}
 	if !encode(t, at, &apple) do return
 	testing.expect(t, apple.indices[0] < 0) // priming before sample zero
 	round: Decoded
@@ -130,7 +143,7 @@ test_audiotoolbox_aac :: proc(t: ^testing.T) {
 
 	// oicut's encoder, decoded by Apple and by oicut: the same picture of it.
 	ours: Packets
-	defer {delete(ours.data); delete(ours.ranges); delete(ours.indices)}
+	defer {delete(ours.data); delete(ours.ranges); delete(ours.indices); delete(ours.scratch)}
 	if !encode(t, oicut, &ours) do return
 	by_apple, by_oicut: Decoded
 	defer {delete(by_apple.samples); delete(by_oicut.samples)}

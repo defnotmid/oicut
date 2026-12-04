@@ -36,10 +36,18 @@ probe :: proc(config: media.Config, user: rawptr) -> media.Error {
 
 @(private)
 State :: struct {
-	avc:    H264_Decoder,
-	hevc:   H265_Decoder,
-	encoder: Encoder,
-	detail: string,
+	avc:      H264_Decoder,
+	hevc:     H265_Decoder,
+	encoder:  Encoder,
+	detail:   string,
+	// The encoder's packet waiting to be received, borrowed from it until
+	// the next encoder call, and the pts of the frames it still holds,
+	// oldest first: packets come out in input order.
+	packet:   media.Encoded_Packet,
+	data:     []u8,
+	ready:    bool,
+	pts:      [dynamic]i64,
+	flushing: bool, // after drain, each receive takes the encoder's next packet
 }
 
 @(private)
@@ -72,28 +80,11 @@ open_videotoolbox :: proc(session: ^media.Session, config: media.Config, user: r
 	session.state = s
 	session.decode_impl = decode_videotoolbox
 	session.drain_impl = drain_videotoolbox
+	session.reset_impl = reset_videotoolbox
+	session.next_impl = next_videotoolbox
+	session.take_impl = take_videotoolbox
 	session.close_impl = close_videotoolbox
 	return .None
-}
-
-@(private)
-receive :: proc(frame: Frame, user: rawptr) {
-	receiver := (^media.Receiver)(user)
-	if receiver.video == nil do return
-	out := media.Video_Frame {
-		width        = frame.width,
-		height       = frame.height,
-		coded_width  = frame.coded_width,
-		coded_height = frame.coded_height,
-		crop_x       = frame.crop_x,
-		crop_y       = frame.crop_y,
-		bit_depth    = frame.bit_depth,
-		storage_bits = frame.storage_bits,
-		chroma       = .YUV420,
-		poc          = frame.poc,
-	}
-	for i in 0 ..< 3 do out.planes[i] = {frame.planes[i], frame.strides[i]}
-	receiver.video(out, receiver.user)
 }
 
 @(private)
@@ -112,9 +103,14 @@ report :: proc(session: ^media.Session, err: Error, status: i32, pixel_format: u
 }
 
 @(private)
-decode_videotoolbox :: proc(session: ^media.Session, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_videotoolbox :: proc(session: ^media.Session, packet: media.Packet) -> media.Error {
 	s := (^State)(session.state)
-	receiver := receiver
+	// The picture this access unit starts takes its pts and discard.
+	if session.config.codec == .H264 {
+		s.avc.pts, s.avc.discard = packet.pts, packet.discard
+	} else {
+		s.hevc.pts, s.hevc.discard = packet.pts, packet.discard
+	}
 	it := media.Nal_Iterator {
 		packet = packet,
 	}
@@ -123,19 +119,70 @@ decode_videotoolbox :: proc(session: ^media.Session, packet: media.Packet, recei
 		if err != .None do return err
 		if done do return .None
 		if session.config.codec == .H264 {
-			if e := decode_h264_nal(&s.avc, nal, receive, &receiver); e != .None do return report(session, e, s.avc.pictures.session.status, s.avc.pictures.session.pixel_format)
+			if e := decode_h264_nal(&s.avc, nal); e != .None do return report(session, e, s.avc.pictures.session.status, s.avc.pictures.session.pixel_format)
 		} else {
-			if e := decode_h265_nal(&s.hevc, nal, receive, &receiver); e != .None do return report(session, e, s.hevc.pictures.session.status, s.hevc.pictures.session.pixel_format)
+			if e := decode_h265_nal(&s.hevc, nal); e != .None do return report(session, e, s.hevc.pictures.session.status, s.hevc.pictures.session.pixel_format)
 		}
 	}
 }
 
 @(private)
-drain_videotoolbox :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
+drain_videotoolbox :: proc(session: ^media.Session) -> media.Error {
 	s := (^State)(session.state)
-	receiver := receiver
-	if session.config.codec == .H264 do return report(session, flush_h264_decoder(&s.avc, receive, &receiver), s.avc.pictures.session.status, s.avc.pictures.session.pixel_format)
-	return report(session, flush_h265_decoder(&s.hevc, receive, &receiver), s.hevc.pictures.session.status, s.hevc.pictures.session.pixel_format)
+	if session.config.codec == .H264 do return report(session, flush_h264_decoder(&s.avc), s.avc.pictures.session.status, s.avc.pictures.session.pixel_format)
+	return report(session, flush_h265_decoder(&s.hevc), s.hevc.pictures.session.status, s.hevc.pictures.session.pixel_format)
+}
+
+@(private)
+reset_videotoolbox :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
+	return map_error(session.config.codec == .H264 ? reset_h264_decoder(&s.avc) : reset_h265_decoder(&s.hevc))
+}
+
+@(private)
+next_videotoolbox :: proc(session: ^media.Session) -> (media.Output, bool, media.Error) {
+	s := (^State)(session.state)
+	if session.config.operation == .Encode {
+		if !s.ready && s.flushing {
+			data, keyframe, more, err := encoder_drain(&s.encoder)
+			if err != .None do return nil, false, report(session, err, s.encoder.status)
+			if !more {s.flushing = false} else {take_encoded(s, data, keyframe)}
+		}
+		if !s.ready do return nil, false, .None
+		return s.packet, true, .None
+	}
+	p := session.config.codec == .H264 ? &s.avc.pictures : &s.hevc.pictures
+	if len(p.due) == 0 do return nil, false, .None
+	f := p.due[0].frame
+	// The held buffer is the tight layout: Y', Cb, Cr back to back.
+	layout := media.tight_layout(
+		{
+			width = f.width,
+			height = f.height,
+			coded_width = f.coded_width,
+			coded_height = f.coded_height,
+			crop_x = f.crop_x,
+			crop_y = f.crop_y,
+			bit_depth = f.bit_depth,
+			storage_bits = f.storage_bits,
+			chroma = .YUV420,
+		},
+		false,
+	)
+	layout.pts = f.pts
+	return layout, true, .None
+}
+
+@(private)
+take_videotoolbox :: proc(session: ^media.Session, dst: []u8) -> media.Error {
+	s := (^State)(session.state)
+	if session.config.operation == .Encode {
+		copy(dst, s.data)
+		s.ready = false
+		return .None
+	}
+	take_due(session.config.codec == .H264 ? &s.avc.pictures : &s.hevc.pictures, dst)
+	return .None
 }
 
 @(private)
@@ -145,6 +192,7 @@ close_videotoolbox :: proc(session: ^media.Session) {
 	destroy_h265_decoder(&s.hevc)
 	encoder_destroy(&s.encoder)
 	delete(s.detail)
+	delete(s.pts)
 	free(s)
 }
 
@@ -156,23 +204,36 @@ open_encoder :: proc(session: ^media.Session, s: ^State, config: media.Config) -
 	session.video_impl = encode_videotoolbox
 	session.close_impl = close_videotoolbox
 	session.drain_impl = drain_encoder
+	session.next_impl = next_videotoolbox
+	session.take_impl = take_videotoolbox
 	if err != .None do return report(session, err, s.encoder.status)
 	return .None
 }
 
+// A packet the encoder gave, borrowed until its next call, waits with its
+// frame's pts.
 @(private)
-drain_encoder :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
-	s := (^State)(session.state)
-	for {
-		packet, keyframe, more, err := encoder_drain(&s.encoder)
-		if err != .None do return report(session, err, s.encoder.status)
-		if !more do return .None
-		if receiver.packet != nil do receiver.packet({data = packet, framing = .Annex_B, keyframe = keyframe}, receiver.user)
+take_encoded :: proc(s: ^State, data: []u8, keyframe: bool) {
+	if len(data) == 0 do return
+	pts: i64
+	if len(s.pts) > 0 {
+		pts = s.pts[0]
+		ordered_remove(&s.pts, 0)
 	}
+	s.data, s.ready = data, true
+	s.packet = {size = len(data), framing = .Annex_B, keyframe = keyframe, pts = pts}
+}
+
+// The encoder gives the frames it still holds one packet a call: receives
+// take them.
+@(private)
+drain_encoder :: proc(session: ^media.Session) -> media.Error {
+	(^State)(session.state).flushing = true
+	return .None
 }
 
 @(private)
-encode_videotoolbox :: proc(session: ^media.Session, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
+encode_videotoolbox :: proc(session: ^media.Session, frame: media.Video_Frame) -> media.Error {
 	s := (^State)(session.state)
 	if frame.storage_bits != 8 do return .Unsupported
 	chroma := Encoder_Chroma {
@@ -182,6 +243,7 @@ encode_videotoolbox :: proc(session: ^media.Session, frame: media.Video_Frame, r
 	}
 	packet, keyframe, err := encoder_encode(&s.encoder, frame.planes[0].data, frame.planes[0].stride, chroma)
 	if err != .None do return report(session, err, s.encoder.status)
-	if packet != nil && receiver.packet != nil do receiver.packet({data = packet, framing = .Annex_B, keyframe = keyframe}, receiver.user)
+	append(&s.pts, frame.pts)
+	take_encoded(s, packet, keyframe)
 	return .None
 }

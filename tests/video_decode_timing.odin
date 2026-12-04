@@ -2,7 +2,6 @@ package main
 
 import work "deps:oplat/work"
 import benchmark_support "support"
-import avc "../video/h264"
 import media "../media"
 import native "../media/native"
 import "core:fmt"
@@ -12,14 +11,16 @@ import "core:strconv"
 import "core:sys/linux"
 import "core:time"
 
-// Resident NAL input, fresh states, bounded streaming picture release.
-// Seven codec-only rounds count borrowed frames without touching pixel planes.
+// Resident input split into access units, fresh states, bounded streaming
+// picture release. Seven codec-only rounds receive each frame into the job's
+// warm buffer and count it.
 // A separate verification pass hashes every visible 8-bit YUV420 pixel in
 // display order for every independent stream. It is outside all codec timers.
 // VIDEO_CPUS optionally pins fixed caller/worker slots; codecs set no affinity.
 Job :: struct {
 	session:                    media.Session,
 	packets:                    []media.Packet,
+	frame:                      [dynamic]u8,
 	err:                        media.Error,
 	frames, width, height, cpu: int,
 	hash:                       u64,
@@ -34,26 +35,32 @@ integer :: proc(s: string) -> int {
 	return v
 }
 
-receive :: proc(frame: media.Video_Frame, user: rawptr) {
-	j := (^Job)(user)
-	j.frames += 1
-	if frame.width != j.width ||
-	   frame.height != j.height ||
-	   frame.bit_depth != 8 ||
-	   frame.chroma != .YUV420 {
-		j.err = .Invalid_Input; return
-	}
-	if !j.verify do return
-	for plane, c in frame.planes {
-		w, h := c == 0 ? j.width : j.width / 2, c == 0 ? j.height : j.height / 2
+// Receives every frame ready, hashing it on the verification pass.
+receive :: proc(j: ^Job) {
+	for j.err == .None {
+		frame, ready, e := media.receive_video(&j.session, &j.frame)
+		if e != .None {j.err = e; return}
+		if !ready do return
+		j.frames += 1
+		if frame.width != j.width ||
+		   frame.height != j.height ||
+		   frame.bit_depth != 8 ||
+		   frame.chroma != .YUV420 {
+			j.err = .Invalid_Input; return
+		}
+		if !j.verify do continue
 		bytes := frame.storage_bits / 8
 		if bytes != 1 && bytes != 2 {j.err = .Invalid_Input; return}
-		for y in 0 ..< h do for x in 0 ..< w {
-			offset := y * plane.stride + x * bytes
-			value := u16(plane.data[offset])
-			if bytes == 2 do value |= u16(plane.data[offset + 1]) << 8
-			if value > 255 {j.err = .Invalid_Input; return}
-			j.hash = (j.hash ~ u64(value)) * 1099511628211
+		for c in 0 ..< 3 {
+			w, h := c == 0 ? j.width : j.width / 2, c == 0 ? j.height : j.height / 2
+			plane := j.frame[frame.offsets[c]:]
+			for y in 0 ..< h do for x in 0 ..< w {
+				offset := y * frame.strides[c] + x * bytes
+				value := u16(plane[offset])
+				if bytes == 2 do value |= u16(plane[offset + 1]) << 8
+				if value > 255 {j.err = .Invalid_Input; return}
+				j.hash = (j.hash ~ u64(value)) * 1099511628211
+			}
 		}
 	}
 }
@@ -61,18 +68,14 @@ receive :: proc(frame: media.Video_Frame, user: rawptr) {
 run_range :: proc(data: rawptr, first, end: int) {
 	jobs := (^[]Job)(data)
 	for &j in jobs^[first:end] {
-		receiver := media.Receiver {
-			video = receive,
-			user  = &j,
-		}
 		for packet in j.packets {
-			e := media.decode(&j.session, packet, receiver)
+			e := media.decode(&j.session, packet)
 			if e != .None {j.err = e; break}
+			receive(&j)
 			if j.err != .None do break
 		}
 		if j.err == .None {
-			drain_error := media.drain(&j.session, receiver)
-			if drain_error != .None && j.err == .None do j.err = drain_error
+			if e := media.drain(&j.session); e != .None {j.err = e} else {receive(&j)}
 		}
 	}
 }
@@ -108,19 +111,22 @@ main :: proc() {
 	}
 	input, e := os.read_entire_file(os.args[1], context.allocator); if e != nil do os.exit(1)
 	defer delete(input)
-	nals := avc.find_nal_units(input); defer delete(nals)
-	if len(nals) == 0 do os.exit(2)
-	packets := make([]media.Packet, len(nals)); defer delete(packets)
-	for nal, i in nals do packets[i] = {
-		data    = input[nal.offset:nal.offset + nal.length],
-		framing = .NAL,
+	packets: [dynamic]media.Packet; defer delete(packets)
+	units := media.access_units(input, codec)
+	for {
+		unit, done, ue := media.next_access_unit(&units)
+		if ue != .None do os.exit(2)
+		if done do break
+		append(&packets, media.Packet{data = unit, framing = .Annex_B})
 	}
+	if len(packets) == 0 do os.exit(2)
 	jobs := make([]Job, workers); defer delete(jobs)
 	cpus, pinned := os.lookup_env("VIDEO_CPUS", context.allocator); defer delete(cpus)
 	allowed: CPU_Mask
 	n, ae := linux.sched_getaffinity(0, size_of(allowed), &allowed)
 	if ae != nil || n <= 0 do os.exit(2)
-	for &j in jobs do j.width, j.height, j.packets, j.pinned = w, h, packets, pinned
+	for &j in jobs do j.width, j.height, j.packets, j.pinned = w, h, packets[:], pinned
+	defer for j in jobs do delete(j.frame)
 	if pinned {
 		start, slot := 0, 0
 		for end in 0 ..= len(cpus) {

@@ -7,23 +7,35 @@ import "core:testing"
 
 @(private = "file")
 Capture :: struct {
-	stream: [dynamic]u8,
-	luma:   [dynamic][]u8,
-	sizes:  [dynamic][2]int,
+	stream:  [dynamic]u8,
+	packets: [dynamic][2]int, // each packet's range in stream
+	luma:    [dynamic][]u8,
+	sizes:   [dynamic][2]int,
+	frame:   [dynamic]u8,
 }
 
 @(private = "file")
-on_packet :: proc(p: media.Packet, user: rawptr) {
-	append(&(^Capture)(user).stream, ..p.data)
+take_packets :: proc(t: ^testing.T, session: ^media.Session, c: ^Capture) {
+	for {
+		_, ready, err := media.receive_packet(session, &c.frame)
+		testing.expect_value(t, err, media.Error.None)
+		if !ready || err != .None do return
+		append(&c.packets, [2]int{len(c.stream), len(c.stream) + len(c.frame)})
+		append(&c.stream, ..c.frame[:])
+	}
 }
 
 @(private = "file")
-on_frame :: proc(f: media.Video_Frame, user: rawptr) {
-	c := (^Capture)(user)
-	y := make([]u8, f.width * f.height)
-	for row in 0 ..< f.height do copy(y[row * f.width:][:f.width], f.planes[0].data[row * f.planes[0].stride:][:f.width])
-	append(&c.luma, y)
-	append(&c.sizes, [2]int{f.width, f.height})
+take_frames :: proc(t: ^testing.T, session: ^media.Session, c: ^Capture) {
+	for {
+		f, ready, err := media.receive_video(session, &c.frame)
+		testing.expect_value(t, err, media.Error.None)
+		if !ready || err != .None do return
+		y := make([]u8, f.width * f.height)
+		for row in 0 ..< f.height do copy(y[row * f.width:][:f.width], c.frame[f.offsets[0] + row * f.strides[0]:][:f.width])
+		append(&c.luma, y)
+		append(&c.sizes, [2]int{f.width, f.height})
+	}
 }
 
 // Off Windows the provider reports itself unavailable. On Windows with Media
@@ -49,6 +61,8 @@ test_h264_round_trip :: proc(t: ^testing.T) {
 	c: Capture
 	defer {
 		delete(c.stream)
+		delete(c.packets)
+		delete(c.frame)
 		for y in c.luma do delete(y)
 		delete(c.luma)
 		delete(c.sizes)
@@ -73,9 +87,11 @@ test_h264_round_trip :: proc(t: ^testing.T) {
 			chroma       = .YUV420,
 			planes       = {{source[:W * H], W}, {source[W * H:][:W * H / 4], W / 2}, {source[W * H * 5 / 4:], W / 2}},
 		}
-		testing.expect_value(t, media.encode_video(&session, frame, {packet = on_packet, user = &c}), media.Error.None)
+		testing.expect_value(t, media.encode_video(&session, frame), media.Error.None)
+		take_packets(t, &session, &c)
 	}
-	testing.expect_value(t, media.drain(&session, {packet = on_packet, user = &c}), media.Error.None)
+	testing.expect_value(t, media.drain(&session), media.Error.None)
+	take_packets(t, &session, &c)
 	media.close(&session)
 	testing.expect(t, len(c.stream) > 0)
 
@@ -83,9 +99,13 @@ test_h264_round_trip :: proc(t: ^testing.T) {
 	decode.width, decode.height = W, H
 	testing.expect_value(t, probe(decode, nil), media.Error.None)
 	testing.expect_value(t, media.open(&session, decode, providers), media.Error.None)
-	receiver := media.Receiver{video = on_frame, user = &c}
-	if e := media.decode(&session, {data = c.stream[:], framing = .Annex_B}, receiver); e != .None do log.errorf("decode: %v %s", e, session.error_detail)
-	testing.expect_value(t, media.drain(&session, receiver), media.Error.None)
+	// One access unit a packet, as the encoder gave them.
+	for r in c.packets {
+		if e := media.decode(&session, {data = c.stream[r[0]:r[1]], framing = .Annex_B}); e != .None do log.errorf("decode: %v %s", e, session.error_detail)
+		take_frames(t, &session, &c)
+	}
+	testing.expect_value(t, media.drain(&session), media.Error.None)
+	take_frames(t, &session, &c)
 	media.close(&session)
 
 	testing.expect_value(t, len(c.luma), FRAMES)

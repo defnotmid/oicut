@@ -18,6 +18,9 @@ Error :: enum {
 	Out_Of_Memory,
 	Output_Overflow,
 	Busy,
+	// The destination is smaller than the output, which the call describes;
+	// nothing was taken.
+	Output_Too_Small,
 }
 
 Codec :: enum {

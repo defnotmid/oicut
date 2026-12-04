@@ -2,7 +2,6 @@ package video
 
 import work "deps:oplat/work"
 import media "../media"
-import "core:slice"
 
 // What a Frame carries.
 Frame_Format :: enum u8 {
@@ -111,75 +110,26 @@ run_bands :: proc(job: ^Convert_Job, pool: ^work.Pool) -> (stopped: bool) {
 	return false
 }
 
-// Bytes a frame's planes take in planar output.
+// A picture received into data (media's tight layout: the planes one after
+// another, then alpha) as a Planar. Alpha only when the track has it.
 @(private)
-planar_bytes :: proc(f: media.Video_Frame) -> int {
-	cw, ch := chroma_size(f)
-	bytes := f.bit_depth > 8 ? 2 : 1
-	return (f.width * f.height * (len(f.alpha.data) > 0 ? 2 : 1) + 2 * cw * ch) * bytes
-}
-
-@(private)
-chroma_size :: proc(f: media.Video_Frame) -> (w, h: int) {
-	if f.chroma == .Monochrome do return 0, 0
-	sx, sy := media.chroma_subsampling(f.chroma)
-	return (f.width + sx - 1) / sx, (f.height + sy - 1) / sy
-}
-
-// The planar layout of a frame in `buffer` (planar_bytes long).
-@(private)
-planar_layout :: proc(f: media.Video_Frame, color: media.Color, buffer: []u8) -> (p: Planar) {
-	bytes := f.bit_depth > 8 ? 2 : 1
-	cw, ch := chroma_size(f)
+planar_view :: proc(f: media.Decoded_Video, color: media.Color, alpha: bool, data: []u8) -> (p: Planar) {
 	p = {
 		width        = f.width,
 		height       = f.height,
 		chroma       = f.chroma,
 		bit_depth    = f.bit_depth,
-		storage_bits = 8 * bytes,
+		storage_bits = f.storage_bits,
 		color        = color,
-		strides      = {f.width * bytes, cw * bytes, cw * bytes},
 	}
-	at := 0
-	take :: proc(buffer: []u8, at: ^int, n: int) -> []u8 {
-		s := buffer[at^:][:n]
-		at^ += n
-		return s
+	_, sy := media.chroma_subsampling(f.chroma)
+	for i in 0 ..< (f.chroma == .Monochrome ? 1 : 3) {
+		rows := i == 0 ? f.height : (f.height + sy - 1) / sy
+		p.planes[i], p.strides[i] = data[f.offsets[i]:][:f.strides[i] * rows], f.strides[i]
 	}
-	p.planes[0] = take(buffer, &at, p.strides[0] * f.height)
-	if cw > 0 {
-		p.planes[1] = take(buffer, &at, p.strides[1] * ch)
-		p.planes[2] = take(buffer, &at, p.strides[2] * ch)
-	}
-	if len(f.alpha.data) > 0 {
-		p.alpha_stride = p.strides[0]
-		p.alpha = take(buffer, &at, p.alpha_stride * f.height)
+	if alpha && f.alpha_stride != 0 {
+		p.alpha, p.alpha_stride = data[f.alpha_offset:][:f.alpha_stride * f.height], f.alpha_stride
 		p.alpha_premultiplied = f.alpha_premultiplied
 	}
 	return
-}
-
-// Copies one band of rows of every plane into the planar layout. 16-bit
-// storage of 8-bit samples (Vulkan Video's output) narrows to bytes.
-@(private)
-copy_planar_band :: proc(f: ^media.Video_Frame, p: ^Planar, y0, rows: int) {
-	copy_rows :: proc(src: media.Plane, #no_alias dst: []u8, dst_stride, first, count, samples, src_bits, dst_bits: int) {
-		for y in first ..< first + count {
-			from := src.data[y * src.stride:]
-			to := dst[y * dst_stride:][:samples * dst_bits / 8]
-			if src_bits == dst_bits {
-				copy(to, from[:len(to)])
-			} else {
-				wide := slice.reinterpret([]u16, from[:samples * 2])
-				for i in 0 ..< samples do to[i] = u8(wide[i])
-			}
-		}
-	}
-	copy_rows(f.planes[0], p.planes[0], p.strides[0], y0, rows, f.width, f.storage_bits, p.storage_bits)
-	if len(f.alpha.data) > 0 do copy_rows(f.alpha, p.alpha, p.alpha_stride, y0, rows, f.width, f.storage_bits, p.storage_bits)
-	cw, ch := chroma_size(f^)
-	if cw == 0 do return
-	_, sy := media.chroma_subsampling(f.chroma)
-	first, end := y0 / sy, min((y0 + rows + sy - 1) / sy, ch)
-	for i in 1 ..= 2 do copy_rows(f.planes[i], p.planes[i], p.strides[i], first, end - first, cw, f.storage_bits, p.storage_bits)
 }

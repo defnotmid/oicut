@@ -13,10 +13,11 @@ when #config(OICUT_GPU_HEVC_TEST, false) {
 	// Appends every picture due, each tight yuv420p (u16le above 8 bits).
 	hevc_test_take :: proc(t: ^testing.T, d: ^H265_Decoder, out: ^HEVC_Test_Output) {
 		for {
-			_, ready, err := receive_h265_frame(d, &out.frame)
+			frame, ready, err := receive_h265_frame(d, out.frame[:])
+			if err == .Output_Too_Small {resize(&out.frame, frame.size); continue}
 			testing.expect_value(t, err, Error.None)
 			if !ready || err != .None do return
-			append(&out.bytes, ..out.frame[:])
+			append(&out.bytes, ..out.frame[:frame.size])
 			out.frames += 1
 		}
 	}

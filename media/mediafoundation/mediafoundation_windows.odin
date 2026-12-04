@@ -3,6 +3,7 @@ package media_mediafoundation
 
 import media ".."
 import "core:fmt"
+import "core:slice"
 import win "core:sys/windows"
 
 @(private)
@@ -14,20 +15,46 @@ State :: struct {
 	out_size:         u32, // otherwise: our output sample's buffer size
 	time:             i64, // input sample time, 100 ns units
 	duration:         i64,
-	// Decoding: the access unit being gathered, and the output format.
+	// Decoding: the access unit being gathered, with the pts and discard of
+	// the packet it came in, and the output format.
 	au:               [dynamic]u8,
 	au_has_vcl:       bool,
-	frames:           int,
+	au_pts:           i64,
+	au_discard:       bool,
+	// Each distinct parameter set seen, least recently first: a flush may
+	// drop the transform's, so the access unit after a reset carries them.
+	parameter_sets:   [dynamic][]u8,
+	frames:           int, // decoded, for diagnostics
+	pts:              i64, // the packet being sent
+	discard:          bool,
 	coded_w, coded_h: int,
 	crop:             [4]int, // x, y, width, height
 	stride:           int, // MF_MT_DEFAULT_STRIDE, zero when absent
 	depth:            int,
-	planes:           [3][dynamic]u8,
 	// Encoding: the sequence header for a first packet that lacks one.
 	width, height:    int,
 	sent_header:      bool,
-	packet:           [dynamic]u8,
 	detail:           [160]u8,
+	// Each sample given to the transform by its time, for the output that
+	// carries it back.
+	times:            [dynamic]Timed,
+	// Outputs waiting to be received, oldest first from `taken`, each at its
+	// offset in data; data is refilled from the start once all are taken.
+	outputs:          [dynamic]Pending,
+	taken, used:      int,
+	data:             [dynamic]u8,
+}
+
+@(private)
+Timed :: struct {
+	time, pts: i64,
+	discard:   bool,
+}
+
+@(private)
+Pending :: struct {
+	output: media.Output,
+	at:     int,
 }
 
 @(private)
@@ -50,8 +77,11 @@ platform_open :: proc(session: ^media.Session, config: media.Config) -> media.Er
 	session.state = s
 	session.close_impl = close_session
 	session.drain_impl = drain_session
+	session.next_impl = next_session
+	session.take_impl = take_session
 	if config.operation == .Decode {
 		session.decode_impl = decode_session
+		session.reset_impl = reset_session
 	} else {
 		session.video_impl = encode_session
 	}
@@ -62,8 +92,11 @@ platform_open :: proc(session: ^media.Session, config: media.Config) -> media.Er
 destroy_state :: proc(s: ^State) {
 	release(s.mft)
 	delete(s.au)
-	for p in s.planes do delete(p)
-	delete(s.packet)
+	for p in s.parameter_sets do delete(p)
+	delete(s.parameter_sets)
+	delete(s.times)
+	delete(s.outputs)
+	delete(s.data)
 	s^ = {}
 }
 
@@ -257,7 +290,7 @@ new_sample :: proc(size: int) -> (sample: ^IMFSample, buffer: ^IMFMediaBuffer, d
 }
 
 @(private)
-submit :: proc(session: ^media.Session, s: ^State, size: int, fill: proc(dst: []u8, user: rawptr), user: rawptr, receiver: media.Receiver) -> media.Error {
+submit :: proc(session: ^media.Session, s: ^State, size: int, fill: proc(dst: []u8, user: rawptr), user: rawptr, pts: i64, discard: bool) -> media.Error {
 	sample, buffer, dst := new_sample(size)
 	if sample == nil {session.error_detail = "Media Foundation: sample allocation failed"; return .Codec_Error}
 	defer release(sample)
@@ -267,19 +300,20 @@ submit :: proc(session: ^media.Session, s: ^State, size: int, fill: proc(dst: []
 	release(buffer)
 	sample->SetSampleTime(s.time)
 	sample->SetSampleDuration(s.duration)
+	append(&s.times, Timed{s.time, pts, discard})
 	s.time += s.duration
 	for attempt in 0 ..< 2 {
 		hr := s.mft->ProcessInput(0, sample, 0)
 		if hr >= 0 do break
 		if hr != MF_E_NOTACCEPTING || attempt == 1 {fail(session, s, "ProcessInput", hr); return .Codec_Error}
-		if e := pull(session, s, receiver); e != .None do return e
+		if e := pull(session, s); e != .None do return e
 	}
-	return pull(session, s, receiver)
+	return pull(session, s)
 }
 
 // Takes every output the transform has ready.
 @(private)
-pull :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
+pull :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	for {
 		out := MFT_OUTPUT_DATA_BUFFER{}
 		if !s.provides_samples {
@@ -301,14 +335,16 @@ pull :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> me
 		}
 		if hr < 0 {release(out.sample); fail(session, s, "ProcessOutput", hr); return .Codec_Error}
 		if out.sample == nil do continue
-		e := s.encode ? emit_packet(session, s, out.sample, receiver) : emit_frame(session, s, out.sample, receiver)
+		e := s.encode ? emit_packet(session, s, out.sample) : emit_frame(session, s, out.sample)
 		release(out.sample)
 		if e != .None do return e
 	}
 }
 
 @(private)
-emit_frame :: proc(session: ^media.Session, s: ^State, sample: ^IMFSample, receiver: media.Receiver) -> media.Error {
+emit_frame :: proc(session: ^media.Session, s: ^State, sample: ^IMFSample) -> media.Error {
+	pts, discard := sample_timing(s, sample)
+	if discard do return .None
 	buffer: ^IMFMediaBuffer
 	if sample->ConvertToContiguousBuffer(&buffer) < 0 {session.error_detail = "Media Foundation: no output buffer"; return .Codec_Error}
 	defer release(buffer)
@@ -322,61 +358,52 @@ emit_frame :: proc(session: ^media.Session, s: ^State, sample: ^IMFSample, recei
 		if b2->Lock2D(&base, &p) < 0 {session.error_detail = "Media Foundation: output lock failed"; return .Codec_Error}
 		defer b2->Unlock2D()
 		pitch = int(p)
-		return copy_frame(s, base, pitch, receiver)
+		return copy_frame(s, base, pitch, pts)
 	}
 	if buffer->Lock(&base, nil, nil) < 0 {session.error_detail = "Media Foundation: output lock failed"; return .Codec_Error}
 	defer buffer->Unlock()
 	bytes := s.depth > 8 ? 2 : 1
 	pitch = s.stride > 0 ? s.stride : s.coded_w * bytes
-	return copy_frame(s, base, pitch, receiver)
+	return copy_frame(s, base, pitch, pts)
 }
 
 // Copies the visible picture out of NV12 or P010 (10 bits in each u16's
-// high bits) into tight planar planes.
+// high bits), after the outputs already waiting, in media's tight layout.
 @(private)
-copy_frame :: proc(s: ^State, base: [^]u8, pitch: int, receiver: media.Receiver) -> media.Error {
+copy_frame :: proc(s: ^State, base: [^]u8, pitch: int, pts: i64) -> media.Error {
 	x0, y0, w, h := s.crop[0], s.crop[1], s.crop[2], s.crop[3]
 	if w <= 0 || h <= 0 || x0 + w > s.coded_w || y0 + h > s.coded_h do return .Codec_Error
 	bytes := s.depth > 8 ? 2 : 1
 	cw, ch := (w + 1) / 2, (h + 1) / 2
-	resize(&s.planes[0], w * h * bytes)
-	resize(&s.planes[1], cw * ch * bytes)
-	resize(&s.planes[2], cw * ch * bytes)
+	layout := media.tight_layout({width = w, height = h, coded_width = s.coded_w, coded_height = s.coded_h, crop_x = x0, crop_y = y0, bit_depth = s.depth, storage_bits = 8 * bytes, chroma = .YUV420}, false)
+	layout.pts = pts
+	at := s.used
+	resize(&s.data, at + layout.size)
+	out := s.data[at:][:layout.size]
+	planes := [3][]u8{out[:layout.offsets[1]], out[layout.offsets[1]:layout.offsets[2]], out[layout.offsets[2]:]}
 	uv := base[pitch * s.coded_h:]
 	if bytes == 1 {
-		for y in 0 ..< h do copy(s.planes[0][y * w:][:w], base[(y0 + y) * pitch + x0:][:w])
+		for y in 0 ..< h do copy(planes[0][y * w:][:w], base[(y0 + y) * pitch + x0:][:w])
 		for y in 0 ..< ch {
 			row := uv[(y0 / 2 + y) * pitch + (x0 / 2) * 2:]
-			u, v := s.planes[1][y * cw:][:cw], s.planes[2][y * cw:][:cw]
+			u, v := planes[1][y * cw:][:cw], planes[2][y * cw:][:cw]
 			for x in 0 ..< cw {u[x] = row[2 * x]; v[x] = row[2 * x + 1]}
 		}
 	} else {
-		luma := ([^]u16)(raw_data(s.planes[0]))
+		luma := ([^]u16)(raw_data(planes[0]))
 		for y in 0 ..< h {
 			row := ([^]u16)(&base[(y0 + y) * pitch + x0 * 2])
 			for x in 0 ..< w do luma[y * w + x] = row[x] >> 6
 		}
-		u, v := ([^]u16)(raw_data(s.planes[1])), ([^]u16)(raw_data(s.planes[2]))
+		u, v := ([^]u16)(raw_data(planes[1])), ([^]u16)(raw_data(planes[2]))
 		for y in 0 ..< ch {
 			row := ([^]u16)(&uv[(y0 / 2 + y) * pitch + (x0 / 2) * 4])
 			for x in 0 ..< cw {u[y * cw + x] = row[2 * x] >> 6; v[y * cw + x] = row[2 * x + 1] >> 6}
 		}
 	}
-	frame := media.Video_Frame {
-		width        = w,
-		height       = h,
-		coded_width  = s.coded_w,
-		coded_height = s.coded_h,
-		crop_x       = x0,
-		crop_y       = y0,
-		bit_depth    = s.depth,
-		storage_bits = 8 * bytes,
-		chroma       = .YUV420,
-		poc          = s.frames,
-		planes       = {{s.planes[0][:], w * bytes}, {s.planes[1][:], cw * bytes}, {s.planes[2][:], cw * bytes}},
-	}
+	append(&s.outputs, Pending{layout, at})
+	s.used = at + layout.size
 	s.frames += 1
-	if receiver.video != nil do receiver.video(frame, receiver.user)
 	return .None
 }
 
@@ -399,16 +426,17 @@ classify :: proc(codec: media.Codec, nal: []u8) -> (starts, vcl, keep: bool) {
 }
 
 @(private)
-flush_au :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
+flush_au :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	if !s.au_has_vcl do return .None
 	defer {clear(&s.au); s.au_has_vcl = false}
-	return submit(session, s, len(s.au), proc(dst: []u8, user: rawptr) {copy(dst, (^[dynamic]u8)(user)[:])}, &s.au, receiver)
+	return submit(session, s, len(s.au), proc(dst: []u8, user: rawptr) {copy(dst, (^[dynamic]u8)(user)[:])}, &s.au, s.au_pts, s.au_discard)
 }
 
 @(private)
-decode_session :: proc(session: ^media.Session, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_session :: proc(session: ^media.Session, packet: media.Packet) -> media.Error {
 	s := (^State)(session.state)
 	com()
+	s.pts, s.discard = packet.pts, packet.discard
 	it := media.Nal_Iterator {
 		packet = packet,
 	}
@@ -419,8 +447,12 @@ decode_session :: proc(session: ^media.Session, packet: media.Packet, receiver: 
 		starts, vcl, keep := classify(s.codec, nal)
 		if !keep do continue
 		if starts && s.au_has_vcl {
-			if e := flush_au(session, s, receiver); e != .None do return e
+			if e := flush_au(session, s); e != .None do return e
 		}
+		// An access unit takes the pts of the packet its picture starts in,
+		// not of parameter sets sent ahead of it.
+		if vcl && !s.au_has_vcl do s.au_pts, s.au_discard = s.pts, s.discard
+		if !vcl && is_parameter_set(s.codec, nal) do remember_parameter_set(s, nal)
 		append(&s.au, 0, 0, 0, 1)
 		append(&s.au, ..nal)
 		s.au_has_vcl ||= vcl
@@ -428,14 +460,16 @@ decode_session :: proc(session: ^media.Session, packet: media.Packet, receiver: 
 }
 
 @(private)
-drain_session :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
+drain_session :: proc(session: ^media.Session) -> media.Error {
 	s := (^State)(session.state)
 	com()
 	if !s.encode {
-		if e := flush_au(session, s, receiver); e != .None do return e
+		if e := flush_au(session, s); e != .None do return e
 	}
 	s.mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
-	return pull(session, s, receiver)
+	e := pull(session, s)
+	clear(&s.times) // what never came out never will
+	return e
 }
 
 // NV12 at a stride of the width: luma, then interleaved Cb and Cr.
@@ -458,13 +492,13 @@ fill_nv12 :: proc(dst: []u8, user: rawptr) {
 }
 
 @(private)
-encode_session :: proc(session: ^media.Session, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
+encode_session :: proc(session: ^media.Session, frame: media.Video_Frame) -> media.Error {
 	s := (^State)(session.state)
 	if frame.storage_bits != 8 || frame.chroma != .YUV420 do return .Unsupported
 	if frame.width != s.width || frame.height != s.height do return .Invalid_Input
 	com()
 	frame := frame
-	return submit(session, s, s.width * s.height * 3 / 2, fill_nv12, &frame, receiver)
+	return submit(session, s, s.width * s.height * 3 / 2, fill_nv12, &frame, frame.pts, false)
 }
 
 // Annex B NAL unit types in data: whether it carries an SPS.
@@ -479,7 +513,8 @@ has_sps :: proc(codec: media.Codec, data: []u8) -> bool {
 }
 
 @(private)
-emit_packet :: proc(session: ^media.Session, s: ^State, sample: ^IMFSample, receiver: media.Receiver) -> media.Error {
+emit_packet :: proc(session: ^media.Session, s: ^State, sample: ^IMFSample) -> media.Error {
+	pts, _ := sample_timing(s, sample)
 	buffer: ^IMFMediaBuffer
 	if sample->ConvertToContiguousBuffer(&buffer) < 0 {session.error_detail = "Media Foundation: no output buffer"; return .Codec_Error}
 	defer release(buffer)
@@ -490,23 +525,96 @@ emit_packet :: proc(session: ^media.Session, s: ^State, sample: ^IMFSample, rece
 	data := p[:length]
 	clean: u32
 	sample->GetUINT32(&MFSampleExtension_CleanPoint, &clean)
+	at := s.used
 	if !s.sent_header && !has_sps(s.codec, data) {
 		// The parameter sets went to the output type instead of the stream.
 		current: ^IMFMediaType
 		if s.mft->GetOutputCurrentType(0, &current) >= 0 {
 			size: u32
 			if current->GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER, &size) >= 0 && size > 0 {
-				resize(&s.packet, int(size))
-				current->GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, raw_data(s.packet), size, nil)
-				append(&s.packet, ..data)
-				data = s.packet[:]
+				resize(&s.data, at + int(size))
+				current->GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &s.data[at], size, nil)
 			}
 			release(current)
 		}
 	}
 	s.sent_header = true
-	if receiver.packet != nil do receiver.packet({data = data, framing = .Annex_B, keyframe = clean != 0}, receiver.user)
+	append(&s.data, ..data)
+	packet := media.Encoded_Packet{size = len(s.data) - at, framing = .Annex_B, keyframe = clean != 0, pts = pts}
+	append(&s.outputs, Pending{packet, at})
+	s.used = len(s.data)
 	return .None
+}
+
+// The pts and discard of the sample given at this output's time.
+@(private)
+sample_timing :: proc(s: ^State, sample: ^IMFSample) -> (pts: i64, discard: bool) {
+	time: i64
+	if sample->GetSampleTime(&time) < 0 do return
+	for e, i in s.times do if e.time == time {
+		ordered_remove(&s.times, i)
+		return e.pts, e.discard
+	}
+	return
+}
+
+@(private)
+next_session :: proc(session: ^media.Session) -> (media.Output, bool, media.Error) {
+	s := (^State)(session.state)
+	if s.taken == len(s.outputs) do return nil, false, .None
+	return s.outputs[s.taken].output, true, .None
+}
+
+@(private)
+take_session :: proc(session: ^media.Session, dst: []u8) -> media.Error {
+	s := (^State)(session.state)
+	copy(dst, s.data[s.outputs[s.taken].at:][:len(dst)])
+	s.taken += 1
+	if s.taken == len(s.outputs) {
+		clear(&s.outputs)
+		clear(&s.data)
+		s.taken, s.used = 0, 0
+	}
+	return .None
+}
+
+// Drops what waits and the transform's pictures, for a seek: the next
+// packet starts at a random access point, the parameter sets seen ahead of it.
+@(private)
+reset_session :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
+	com()
+	if hr := s.mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); hr < 0 {fail(session, s, "ProcessMessage", hr); return .Codec_Error}
+	clear(&s.outputs)
+	clear(&s.data)
+	clear(&s.times)
+	clear(&s.au)
+	s.taken, s.used, s.au_has_vcl = 0, 0, false
+	for p in s.parameter_sets {
+		append(&s.au, 0, 0, 0, 1)
+		append(&s.au, ..p)
+	}
+	return .None
+}
+
+// H.264 SPS and PPS; H.265 VPS, SPS and PPS.
+@(private)
+is_parameter_set :: proc(codec: media.Codec, nal: []u8) -> bool {
+	if codec == .H264 do return nal[0] & 0x1f == 7 || nal[0] & 0x1f == 8
+	t := (nal[0] >> 1) & 0x3f
+	return t >= 32 && t <= 34
+}
+
+// Keeps one copy of each distinct parameter set, the latest last, so that
+// given again in order a set that replaced another under its id wins.
+@(private)
+remember_parameter_set :: proc(s: ^State, nal: []u8) {
+	for p, i in s.parameter_sets do if slice.equal(p, nal) {
+		ordered_remove(&s.parameter_sets, i)
+		append(&s.parameter_sets, p)
+		return
+	}
+	append(&s.parameter_sets, slice.clone(nal))
 }
 
 // The output of CoTaskMemAlloc (MFTEnumEx's array).

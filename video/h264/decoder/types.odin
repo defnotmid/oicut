@@ -29,6 +29,13 @@ Picture :: struct {
 	non_existing:        bool,
 	is_idr:              bool,
 	in_use:              bool,
+	// Kept by hold_output and not yet given back with release_output: its
+	// samples stay until then.
+	held:                bool,
+	// Of the packet the picture starts in (Decoder_State.pts and .discard): a
+	// discarded picture is decoded for reference but never output.
+	pts:                 i64,
+	discard:             bool,
 	motion:              []Reference_Motion,
 }
 
@@ -42,7 +49,11 @@ Cabac_Engine :: struct {
 	ctx:    [h264.CABAC_TOTAL_CONTEXT_COUNT]u8, // pStateIdx << 1 | valMPS
 }
 
-MAX_PICTURES :: 18
+// Up to 16 pictures held for reference or output, the current one, and up
+// to 16 more output and kept by hold_output until the caller releases them
+// (one access unit may output every waiting picture). A picture's memory is allocated
+// on its first use, so slots no stream reaches cost nothing.
+MAX_PICTURES :: 34
 
 Decoder_State :: struct {
 	allocator:                         mem.Allocator, // owns SPS-activated pixel/motion storage
@@ -76,6 +87,10 @@ Decoder_State :: struct {
 	output_queue:                      [MAX_PICTURES]^Picture,
 	output_count:                      int,
 	output:                            ^Picture, // last frame handed to the caller
+	// The packet being decoded: pictures it starts take its pts, and with
+	// discard set they are never output.
+	pts:                               i64,
+	discard:                           bool,
 
 	// Reference picture lists of the current slice
 	ref_list:                          [2][32]^Picture,

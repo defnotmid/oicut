@@ -53,6 +53,8 @@ activate_sequence_parameter_set :: proc(
 		state.storage_height != coded_h ||
 		state.storage_format != format
 	if resize {
+		// New storage frees every picture's samples.
+		for pic in state.pics do if pic.held do return .Output_Held
 		macroblocks := make(#soa[]h264.Macroblock, sequence_parameters.macroblock_count)
 		if macroblocks.type == nil || len(macroblocks) != sequence_parameters.macroblock_count {
 			if macroblocks.type != nil do delete(macroblocks)
@@ -175,15 +177,29 @@ release_pictures :: proc(state: ^Decoder_State) {
 	state.storage_format = {}
 }
 
-// Release pictures that are neither referenced nor waiting for output. Output
-// handed to the caller is valid until the next decode_nal call, so this runs
-// at the start of every slice.
+// Release pictures that are neither referenced, waiting for output nor held
+// by the caller. Output not taken by the caller is dropped here, at the
+// start of every slice; output kept by hold_output stays until release_output.
 release_unused_pictures :: proc(state: ^Decoder_State) {
 	for i in 0 ..< state.output_count do state.output_queue[i].needed_for_output = false
 	state.output_count = 0
 	for &pic in state.pics {
-		if pic.in_use && &pic != state.curr && !pic.needed_for_output && !pic.is_short_ref && !pic.is_long_ref do pic.in_use = false
+		if pic.in_use && &pic != state.curr && !pic.needed_for_output && !pic.held && !pic.is_short_ref && !pic.is_long_ref do pic.in_use = false
 	}
+}
+
+// Keeps a picture next_output_frame handed out, samples included, past later
+// decode_nal calls (a picture size change refuses with Output_Held) until
+// release_output gives it back.
+hold_output :: proc(state: ^Decoder_State, pic: ^Picture) {
+	pic.held = true
+}
+
+// Gives back a picture hold_output kept: its slot is free once nothing
+// references it.
+release_output :: proc(state: ^Decoder_State, pic: ^Picture) {
+	pic.held = false
+	if pic.in_use && pic != state.curr && !pic.needed_for_output && !pic.is_short_ref && !pic.is_long_ref do pic.in_use = false
 }
 
 // Move the picture with the smallest POC that waits for output to the output queue.
@@ -481,7 +497,7 @@ finish_picture_marking :: proc(
 		}
 		if !curr.is_long_ref do curr.is_short_ref = true
 	}
-	curr.needed_for_output = true
+	curr.needed_for_output = !curr.discard
 	curr.frame_num_wrap = curr.frame_num
 
 	state.prev_ref_has_mmco5 = header.nal_ref_idc != 0 && header.mmco5

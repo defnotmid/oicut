@@ -207,6 +207,26 @@ State :: struct {
 	audio_sample_index: i64,
 	nal_scratch:        hevcd.Nal_Scratch,
 	pool:               ^work.Pool,
+	// Outputs waiting to be received, oldest first from `taken`. Their samples
+	// and bytes stay in the codecs' own memory until the next send, which
+	// media refuses while any waits.
+	pending:            [dynamic]Pending,
+	taken:              int,
+	aac_flushing:       bool, // after drain, each receive runs the AAC encoder's next flush step
+}
+
+@(private)
+Pending :: struct {
+	output:     media.Output,
+	video:      media.Video_Frame, // a picture's planes, to copy
+	samples:    []f32,
+	lanes:      [][]u8, // a packet in parts (H.264's slice lanes), else `packet`
+	packet:     []u8,
+	alpha:      []u8,
+	// Given back to the decoder once taken.
+	avc:        ^avcd.Picture,
+	hevc:       ^hevcd.Picture,
+	hevc_alpha: ^hevcd.Picture,
 }
 
 @(private)
@@ -214,11 +234,17 @@ open_native :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 	s := new(State)
 	if s == nil {session.error_detail = "native session allocation failed"; return .Codec_Error}
 	session.state = s
+	// Room for the outputs of a usual send, so warm sessions never allocate
+	// for them; a batch of more grows it.
+	reserve(&s.pending, 4)
 	session.close_impl = close_native
 	session.drain_impl = drain_native
 	session.decode_impl = decode_native
 	session.video_impl = encode_video_native
 	session.audio_impl = encode_audio_native
+	session.reset_impl = reset_native
+	session.next_impl = next_native
+	session.take_impl = take_native
 	options: Options
 	if user != nil do options = (^Options)(user)^
 	s.pool = options.pool
@@ -363,6 +389,8 @@ open_native :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 @(private)
 close_native :: proc(session: ^media.Session) {
 	s := (^State)(session.state)
+	drop_pending(s)
+	delete(s.pending)
 	when OICUT_NATIVE_H264 {
 		if s.avc_decoder != nil {avcd.destroy_decoder(s.avc_decoder); free(s.avc_decoder)}
 		if s.avc_encoder != nil {avce.destroy_encoder(s.avc_encoder); free(s.avc_encoder)}
@@ -398,13 +426,134 @@ close_native :: proc(session: ^media.Session) {
 }
 
 @(private)
+push_pending :: proc(s: ^State, p: Pending) {
+	append(&s.pending, p)
+}
+
+// A decoded picture waiting in the decoder's memory.
+@(private)
+push_video :: proc(s: ^State, frame: media.Video_Frame, pts: i64, avc: ^avcd.Picture = nil, hevc: ^hevcd.Picture = nil, hevc_alpha: ^hevcd.Picture = nil) {
+	layout := media.tight_layout(frame.format, frame.alpha.stride != 0)
+	layout.pts = pts
+	push_pending(s, {output = layout, video = frame, avc = avc, hevc = hevc, hevc_alpha = hevc_alpha})
+}
+
+@(private)
+push_packet :: proc(s: ^State, packet: media.Encoded_Packet, data: []u8, alpha: []u8 = nil, lanes: [][]u8 = nil) {
+	if len(data) == 0 && lanes == nil do return
+	p := packet
+	p.size = len(data)
+	if lanes != nil {
+		p.size = 0
+		for lane in lanes do p.size += len(lane)
+	}
+	p.alpha_size = len(alpha)
+	push_pending(s, {output = p, packet = data, alpha = alpha, lanes = lanes})
+}
+
+// Gives every waiting picture back to its decoder and forgets the outputs.
+@(private)
+drop_pending :: proc(s: ^State) {
+	for p in s.pending[s.taken:] do release_pending(s, p)
+	clear(&s.pending)
+	s.taken = 0
+}
+
+@(private)
+release_pending :: proc(s: ^State, p: Pending) {
+	when OICUT_NATIVE_H264 {
+		if p.avc != nil do avcd.release_output(s.avc_decoder, p.avc)
+	}
+	when OICUT_NATIVE_H265 {
+		if p.hevc != nil do hevcd.release_picture(s.hevc_decoder, p.hevc)
+		if p.hevc_alpha != nil do hevcd.release_picture(s.hevc_alpha, p.hevc_alpha)
+	}
+}
+
+@(private)
+next_native :: proc(session: ^media.Session) -> (media.Output, bool, media.Error) {
+	s := (^State)(session.state)
+	if s.taken == len(s.pending) && s.aac_flushing {
+		if s.audio_sample_index > max(i64) - i64(s.aac_encoder.frame_samples) do return nil, false, .Invalid_Input
+		packet, err := aace.flush_encoder_next_borrowed(s.aac_encoder)
+		if err != .None do return nil, false, map_aac_error(session, err)
+		if len(packet) == 0 {s.aac_flushing = false} else {push_aac_packet(session, s, packet)}
+	}
+	if s.taken == len(s.pending) do return nil, false, .None
+	return s.pending[s.taken].output, true, .None
+}
+
+@(private)
+take_native :: proc(session: ^media.Session, dst: []u8) -> media.Error {
+	s := (^State)(session.state)
+	p := s.pending[s.taken]
+	switch o in p.output {
+	case media.Decoded_Video:
+		media.copy_tight(p.video, o, dst)
+	case media.Decoded_Audio:
+		copy(dst, ([^]u8)(raw_data(p.samples))[:len(p.samples) * size_of(f32)])
+	case media.Encoded_Packet:
+		at := 0
+		if p.lanes != nil {
+			for lane in p.lanes do at += copy(dst[at:], lane)
+		} else {
+			at += copy(dst, p.packet)
+		}
+		copy(dst[at:], p.alpha)
+	}
+	release_pending(s, p)
+	s.taken += 1
+	if s.taken == len(s.pending) {
+		clear(&s.pending)
+		s.taken = 0
+	}
+	return .None
+}
+
+// Drops what waits and restarts each decoder for a seek, keeping parameter
+// sets and memory where the decoder can (H.264 and H.265); VP9, AV1 and
+// ProRes restart at their keyframes as they are.
+@(private)
+reset_native :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
+	drop_pending(s)
+	when OICUT_NATIVE_H264 {
+		if s.avc_decoder != nil do avcd.reset_decoder(s.avc_decoder)
+	}
+	when OICUT_NATIVE_H265 {
+		if s.hevc_decoder != nil {
+			for p in s.decoded do hevcd.release_picture(s.hevc_decoder, p)
+			clear(&s.decoded)
+			hevcd.reset_decoder(s.hevc_decoder)
+		}
+		if s.hevc_alpha != nil {
+			for p in s.alpha_pictures do hevcd.release_picture(s.hevc_alpha, p)
+			clear(&s.alpha_pictures)
+			hevcd.reset_decoder(s.hevc_alpha)
+		}
+	}
+	if s.audio_decoder != nil {
+		// The audio decoders carry overlap and prediction across packets.
+		c := session.config
+		audio.destroy_decoder(s.audio_decoder)
+		if e := audio.init_decoder(s.audio_decoder, AUDIO_CODECS[c.codec], c.sample_rate, c.channels, c.extradata, c.frame_samples); e != .None {
+			session.error_detail = s.audio_decoder.error_detail
+			return .Codec_Error
+		}
+	}
+	return .None
+}
+
+@(private)
 u16_bytes :: #force_inline proc(samples: []u16) -> []u8 {
 	return ([^]u8)(raw_data(samples))[:len(samples) * 2]
 }
 
 @(private)
-decode_prores :: proc(session: ^media.Session, s: ^State, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_prores :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
 	if packet.framing != .Frame do return .Invalid_Input
+	// Intra-only: a picture nothing shows needs no decoding.
+	if packet.discard do return .None
 	f, err := proresd.decode_frame(s.prores_decoder, packet.data)
 	switch err {
 	case .None:
@@ -419,7 +568,6 @@ decode_prores :: proc(session: ^media.Session, s: ^State, packet: media.Packet, 
 		session.error_detail = "malformed ProRes frame"
 		return .Codec_Error
 	}
-	if receiver.video == nil do return .None
 	h := f.header
 	frame := media.Video_Frame {
 		width        = f.width,
@@ -433,7 +581,7 @@ decode_prores :: proc(session: ^media.Session, s: ^State, packet: media.Packet, 
 	}
 	for i in 0 ..< 3 do frame.planes[i] = {u16_bytes(f.planes[i]), f.strides[i] * 2}
 	if f.alpha != nil do frame.alpha = {u16_bytes(f.alpha), f.alpha_stride * 2}
-	receiver.video(frame, receiver.user)
+	push_video(s, frame, packet.pts)
 	return .None
 }
 
@@ -459,7 +607,7 @@ vp9_color :: proc(p: vp9d.Picture) -> media.Color {
 }
 
 @(private)
-decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
 	if packet.framing != .Frame do return .Invalid_Input
 	map_error :: proc(session: ^media.Session, err: vp9d.Error) -> media.Error {
 		switch err {
@@ -492,7 +640,7 @@ decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, rec
 		has_alpha = alpha_shown && a.width == p.width && a.height == p.height && a.bit_depth == p.bit_depth
 		alpha = a
 	}
-	if !shown || receiver.video == nil do return .None
+	if !shown || packet.discard do return .None
 	frame := media.Video_Frame {
 		width        = p.width,
 		height       = p.height,
@@ -519,7 +667,7 @@ decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, rec
 	}
 	for i in 0 ..< 3 do frame.planes[i] = plane_bytes(p, i)
 	if has_alpha do frame.alpha = plane_bytes(alpha, 0)
-	receiver.video(frame, receiver.user)
+	push_video(s, frame, packet.pts)
 	return .None
 }
 
@@ -538,7 +686,7 @@ AUDIO_CODECS := #partial [media.Codec]audio.Codec {
 // implementation. Its position is the packet's when the caller times
 // packets (sample_rate set), else it follows on.
 @(private)
-decode_audio :: proc(session: ^media.Session, s: ^State, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_audio :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
 	framing: audio.Framing
 	#partial switch packet.framing {
 	case .Frame:
@@ -573,21 +721,23 @@ decode_audio :: proc(session: ^media.Session, s: ^State, packet: media.Packet, r
 	case .Stopped:
 		return .Stopped
 	}
-	if receiver.audio == nil do return .None
+	if packet.discard do return .None
 	ch := session.config.channels
 	// AAC is delivered a frame at a time, the others a packet at a time.
 	frames := len(pcm) / ch
 	step := session.config.codec == .AAC ? s.audio_decoder.aac.frame_samples : max(frames, 1)
 	for at := 0; at < frames; at += step {
 		n := min(step, frames - at)
-		receiver.audio({samples = pcm[at * ch:][:n * ch], sample_rate = session.config.sample_rate, channels = ch, samples_per_channel = n, sample_index = first + i64(at)}, receiver.user)
+		frame := media.Decoded_Audio{sample_rate = session.config.sample_rate, channels = ch, samples_per_channel = n, sample_index = first + i64(at), pts = packet.pts}
+		push_pending(s, {output = frame, samples = pcm[at * ch:][:n * ch]})
 	}
 	return .None
 }
 
 @(private)
-emit_avc :: proc(p: ^avcd.Picture, receiver: media.Receiver) {
-	if receiver.video == nil do return
+push_avc :: proc(s: ^State, p: ^avcd.Picture) {
+	// Its samples wait to be received, past the next picture's slices.
+	avcd.hold_output(s.avc_decoder, p)
 	b := p.buf
 	size := b.high_depth ? 2 : 1
 	sub_x := b.chroma_444 ? 1 : 2
@@ -606,14 +756,13 @@ emit_avc :: proc(p: ^avcd.Picture, receiver: media.Receiver) {
 		bit_depth = p.bit_depth,
 		storage_bits = 8 * size,
 		chroma = b.monochrome ? .Monochrome : (b.chroma_444 ? .YUV444 : (b.chroma_422 ? .YUV422 : .YUV420)),
-		poc = int(p.poc),
 	}
 	f.planes[0] = cropped(b.y, b.y_stride, b.crop_x, b.crop_y, b.width, b.height, size)
 	if !b.monochrome {
 		f.planes[1] = cropped(b.u, b.uv_stride, b.crop_x / sub_x, b.crop_y / sub_y, b.width / sub_x, b.height / sub_y, size)
 		f.planes[2] = cropped(b.v, b.uv_stride, b.crop_x / sub_x, b.crop_y / sub_y, b.width / sub_x, b.height / sub_y, size)
 	}
-	receiver.video(f, receiver.user)
+	push_video(s, f, p.pts, avc = p)
 }
 
 // Base-layer pictures in output order, each with the alpha picture of the
@@ -621,7 +770,7 @@ emit_avc :: proc(p: ^avcd.Picture, receiver: media.Receiver) {
 // its alpha picture until the stream drains; alpha pictures passed over
 // (their base picture was never output) are released.
 @(private)
-emit_hevc :: proc(s: ^State, receiver: media.Receiver, draining := false) {
+emit_hevc :: proc(s: ^State, draining := false) {
 	for len(s.decoded) > 0 {
 		p := s.decoded[0]
 		alpha: ^hevcd.Picture
@@ -635,34 +784,29 @@ emit_hevc :: proc(s: ^State, receiver: media.Receiver, draining := false) {
 				remove_range(&s.alpha_pictures, 0, match + 1)
 			}
 		}
-		if receiver.video != nil {
-			f := media.Video_Frame {
-				width        = p.crop_w,
-				height       = p.crop_h,
-				coded_width  = p.width,
-				coded_height = p.height,
-				crop_x       = p.crop_x,
-				crop_y       = p.crop_y,
-				bit_depth    = int(p.bit_depth_y),
-				storage_bits = 8 * p.sample_size,
-				poc          = p.poc,
-			}
-			f.chroma =
-				p.stride_c == 0 ? .Monochrome : (p.sub_w_c == 1 ? .YUV444 : (p.sub_h_c == 1 ? .YUV422 : .YUV420))
-			for i in 0 ..< 3 {
-				if i > 0 && p.stride_c == 0 do break
-				f.planes[i] = cropped_plane(p, i)
-			}
-			// The alpha picture's luma, when it matches the base picture's
-			// size, depth and storage.
-			if alpha != nil && alpha.crop_w == p.crop_w && alpha.crop_h == p.crop_h && alpha.bit_depth_y == p.bit_depth_y && alpha.sample_size == p.sample_size {
-				f.alpha = cropped_plane(alpha, 0)
-				f.alpha_premultiplied = s.alpha_premultiplied
-			}
-			receiver.video(f, receiver.user)
+		f := media.Video_Frame {
+			width        = p.crop_w,
+			height       = p.crop_h,
+			coded_width  = p.width,
+			coded_height = p.height,
+			crop_x       = p.crop_x,
+			crop_y       = p.crop_y,
+			bit_depth    = int(p.bit_depth_y),
+			storage_bits = 8 * p.sample_size,
 		}
-		hevcd.release_picture(s.hevc_decoder, p)
-		if alpha != nil do hevcd.release_picture(s.hevc_alpha, alpha)
+		f.chroma = p.stride_c == 0 ? .Monochrome : (p.sub_w_c == 1 ? .YUV444 : (p.sub_h_c == 1 ? .YUV422 : .YUV420))
+		for i in 0 ..< 3 {
+			if i > 0 && p.stride_c == 0 do break
+			f.planes[i] = cropped_plane(p, i)
+		}
+		// The alpha picture's luma, when it matches the base picture's size,
+		// depth and storage.
+		if alpha != nil && alpha.crop_w == p.crop_w && alpha.crop_h == p.crop_h && alpha.bit_depth_y == p.bit_depth_y && alpha.sample_size == p.sample_size {
+			f.alpha = cropped_plane(alpha, 0)
+			f.alpha_premultiplied = s.alpha_premultiplied
+		}
+		// Both pictures go back to their decoders once taken.
+		push_video(s, f, p.pts, hevc = p, hevc_alpha = alpha)
 		ordered_remove(&s.decoded, 0)
 	}
 	if draining {
@@ -687,7 +831,6 @@ decode_one_nal :: proc(
 	session: ^media.Session,
 	s: ^State,
 	data: []u8,
-	receiver: media.Receiver,
 ) -> media.Error {
 	when OICUT_NATIVE_H264 {
 		if s.avc_decoder != nil {
@@ -697,8 +840,8 @@ decode_one_nal :: proc(
 				session.error_detail = avcd.error_description(err)
 				return avcd.is_unsupported(err) ? .Unsupported : .Codec_Error
 			}
-			if ready do emit_avc(s.avc_decoder.output, receiver)
-			for {p := avcd.next_output_frame(s.avc_decoder); if p == nil do break; emit_avc(p, receiver)}
+			if ready do push_avc(s, s.avc_decoder.output)
+			for {p := avcd.next_output_frame(s.avc_decoder); if p == nil do break; push_avc(s, p)}
 			return .None
 		}
 	}
@@ -719,6 +862,7 @@ decode_one_nal :: proc(
 				s.hevc_alpha = new(hevcd.Decoder)
 				hevcd.init_decoder(s.hevc_alpha)
 				s.hevc_alpha.layer = v.alpha_layer_id
+				s.hevc_alpha.pts, s.hevc_alpha.discard = s.hevc_decoder.pts, s.hevc_decoder.discard
 				break
 			}
 		}
@@ -728,7 +872,7 @@ decode_one_nal :: proc(
 				return .Codec_Error
 			}
 		}
-		emit_hevc(s, receiver)
+		emit_hevc(s)
 		return .None
 	}
 	return .Unsupported
@@ -738,19 +882,26 @@ decode_one_nal :: proc(
 decode_native :: proc(
 	session: ^media.Session,
 	packet: media.Packet,
-	receiver: media.Receiver,
 ) -> media.Error {
 	s := (^State)(session.state)
 	switch session.config.codec {
 	case .AV1:
-		return decode_av1(session, s, packet, receiver)
+		return decode_av1(session, s, packet)
 	case .ProRes:
-		return decode_prores(session, s, packet, receiver)
+		return decode_prores(session, s, packet)
 	case .VP9:
-		return decode_vp9(session, s, packet, receiver)
+		return decode_vp9(session, s, packet)
 	case .FLAC, .MP3, .Opus, .ALAC, .Vorbis, .AAC:
-		return decode_audio(session, s, packet, receiver)
+		return decode_audio(session, s, packet)
 	case .H264, .H265:
+	}
+	// Pictures this access unit starts take its pts and discard.
+	when OICUT_NATIVE_H264 {
+		if s.avc_decoder != nil do s.avc_decoder.pts, s.avc_decoder.discard = packet.pts, packet.discard
+	}
+	when OICUT_NATIVE_H265 {
+		if s.hevc_decoder != nil do s.hevc_decoder.pts, s.hevc_decoder.discard = packet.pts, packet.discard
+		if s.hevc_alpha != nil do s.hevc_alpha.pts, s.hevc_alpha.discard = packet.pts, packet.discard
 	}
 	it := media.Nal_Iterator {
 		packet = packet,
@@ -759,26 +910,15 @@ decode_native :: proc(
 		nal, done, err := media.next_nal(&it)
 		if err != .None do return err
 		if done do return .None
-		if e := decode_one_nal(session, s, nal, receiver); e != .None do return e
+		if e := decode_one_nal(session, s, nal); e != .None do return e
 	}
 }
 
 @(private)
-emit_packet :: proc(s: ^State, framing: media.Framing, receiver: media.Receiver) {
-	if len(s.encoded) != 0 && receiver.packet != nil do receiver.packet({data = s.encoded[:], framing = framing}, receiver.user)
-	clear(&s.encoded)
-}
-
-@(private)
-emit_aac_packet :: proc(
-	session: ^media.Session,
-	s: ^State,
-	packet: []u8,
-	receiver: media.Receiver,
-) {
+push_aac_packet :: proc(session: ^media.Session, s: ^State, packet: []u8) {
 	if len(packet) == 0 do return
 	n := s.aac_encoder.frame_samples
-	if receiver.packet != nil do receiver.packet({data = packet, framing = aac_framing(session.config.audio_transport), sample_index = s.audio_sample_index, duration_samples = n, sample_rate = session.config.sample_rate}, receiver.user)
+	push_packet(s, {framing = aac_framing(session.config.audio_transport), sample_index = s.audio_sample_index, duration_samples = n, sample_rate = session.config.sample_rate}, packet)
 	s.audio_sample_index += i64(n)
 }
 
@@ -802,16 +942,12 @@ map_avc_encoder_error :: proc(session: ^media.Session, err: avce.Error) -> media
 }
 
 @(private)
-encode_video_native :: proc(
-	session: ^media.Session,
-	frame: media.Video_Frame,
-	receiver: media.Receiver,
-) -> media.Error {
+encode_video_native :: proc(session: ^media.Session, frame: media.Video_Frame) -> media.Error {
 	s := (^State)(session.state)
 	frame := frame
 	if frame.chroma_interleaved do split_chroma(s, &frame) or_return
-	if s.vp9_encoders[0] != nil do return encode_vp9(session, s, frame, receiver)
-	if s.av1_encoder != nil do return encode_av1(session, s, frame, receiver)
+	if s.vp9_encoders[0] != nil do return encode_vp9(session, s, frame)
+	if s.av1_encoder != nil do return encode_av1(session, s, frame)
 	when OICUT_NATIVE_H264 {
 		if s.avc_encoder != nil {
 			if frame.storage_bits != 8 || frame.planes[1].stride != frame.planes[2].stride do return .Unsupported
@@ -827,13 +963,13 @@ encode_video_native :: proc(
 				s.pool,
 			)
 			if err != .None do return map_avc_encoder_error(session, err)
-			if receiver.packet != nil {
-				for nal in lanes do receiver.packet({data = nal, framing = .Annex_B}, receiver.user)
-			}
+			// One access unit, its slice lanes in order.
+			push_packet(s, {framing = .Annex_B, pts = frame.pts}, nil, lanes = lanes)
 			return .None
 		}
 	}
 	when OICUT_NATIVE_H265 {
+		clear(&s.encoded) // the last packet was received before this send
 		// The alpha plane is checked and copied before either layer advances.
 		if e := load_alpha(s, frame); e != .None do return e
 		sw, sh := media.chroma_subsampling(frame.chroma)
@@ -870,7 +1006,7 @@ encode_video_native :: proc(
 				return .Stopped
 			}
 			if e := encode_alpha_layer(s, frame); e != .None do return e
-			emit_packet(s, .Annex_B, receiver)
+			push_packet(s, {framing = .Annex_B, pts = frame.pts}, s.encoded[:])
 			return .None
 		}
 		total := frame.width * frame.height + 2 * chroma_samples
@@ -907,7 +1043,7 @@ encode_video_native :: proc(
 			return .Stopped
 		}
 		if e := encode_alpha_layer(s, frame); e != .None do return e
-		emit_packet(s, .Annex_B, receiver)
+		push_packet(s, {framing = .Annex_B, pts = frame.pts}, s.encoded[:])
 		return .None
 	}
 	return .Unsupported
@@ -976,66 +1112,58 @@ encode_alpha_layer :: proc(s: ^State, frame: media.Video_Frame) -> media.Error {
 }
 
 @(private)
-encode_audio_native :: proc(
-	session: ^media.Session,
-	frame: media.Audio_Frame,
-	receiver: media.Receiver,
-) -> media.Error {
+encode_audio_native :: proc(session: ^media.Session, frame: media.Audio_Frame) -> media.Error {
 	s := (^State)(session.state)
-	if s.opus_encoder != nil do return encode_opus(session, s, frame.samples, receiver)
+	if s.opus_encoder != nil do return encode_opus(session, s, frame.samples)
 	if s.audio_sample_index > max(i64) - i64(s.aac_encoder.frame_samples) do return .Invalid_Input
 	packet, err := aace.encode_frame_borrowed(s.aac_encoder, frame.samples)
 	if err != .None do return map_aac_error(session, err)
-	emit_aac_packet(session, s, packet, receiver)
+	push_aac_packet(session, s, packet)
 	return .None
 }
 
 @(private)
-encode_opus :: proc(session: ^media.Session, s: ^State, samples: []f32, receiver: media.Receiver) -> media.Error {
+encode_opus :: proc(session: ^media.Session, s: ^State, samples: []f32) -> media.Error {
 	if len(samples) != 960 * session.config.channels || s.audio_sample_index > max(i64) - 960 do return .Invalid_Input
 	n, err := opus.encode_packet(s.opus_encoder, samples, s.opus_packet[:])
 	if err != .None {session.error_detail = "Opus encoding failed"; return .Codec_Error}
-	if receiver.packet != nil do receiver.packet({data = s.opus_packet[:n], framing = .Frame, sample_index = s.audio_sample_index, duration_samples = 960, sample_rate = 48000}, receiver.user)
+	push_packet(s, {framing = .Frame, sample_index = s.audio_sample_index, duration_samples = 960, sample_rate = 48000}, s.opus_packet[:n])
 	s.audio_sample_index += 960
 	return .None
 }
 
 @(private)
-drain_native :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
+drain_native :: proc(session: ^media.Session) -> media.Error {
 	s := (^State)(session.state)
 	if session.config.operation == .Encode {
 		when OICUT_NATIVE_H265 {
-			if s.hevc_encoder != nil && hevce.flush_encoder(s.hevc_encoder, &s.encoded) != .None do return .Stopped
+			if s.hevc_encoder != nil {
+				clear(&s.encoded)
+				if hevce.flush_encoder(s.hevc_encoder, &s.encoded) != .None do return .Stopped
+				push_packet(s, {framing = .Annex_B}, s.encoded[:])
+			}
 		}
 		if s.opus_encoder != nil {
 			// One frame of silence: the last input is in the MDCT overlap.
 			silence: [2 * 960]f32
-			return encode_opus(session, s, silence[:960 * session.config.channels], receiver)
+			return encode_opus(session, s, silence[:960 * session.config.channels])
 		}
-		if s.aac_encoder != nil {
-			for {
-				if s.audio_sample_index > max(i64) - i64(s.aac_encoder.frame_samples) do return .Invalid_Input
-				packet, err := aace.flush_encoder_next_borrowed(s.aac_encoder)
-				if err != .None do return map_aac_error(session, err)
-				if len(packet) == 0 do break
-				emit_aac_packet(session, s, packet, receiver)
-			}
-			return .None
+		// AAC's flush gives a packet per step, each in the encoder's one
+		// buffer: receives run the steps.
+		if s.aac_encoder != nil do s.aac_flushing = true
+		return .None
+	}
+	when OICUT_NATIVE_H264 {
+		if s.avc_decoder != nil {
+			if avcd.flush_decoder(s.avc_decoder) do push_avc(s, s.avc_decoder.output)
+			for {p := avcd.next_output_frame(s.avc_decoder); if p == nil do break; push_avc(s, p)}
 		}
-		emit_packet(s, .Annex_B, receiver)
-	} else {
-		when OICUT_NATIVE_H264 {
-			if s.avc_decoder != nil {
-				if avcd.flush_decoder(s.avc_decoder) do emit_avc(s.avc_decoder.output, receiver)
-				for {p := avcd.next_output_frame(s.avc_decoder); if p == nil do break; emit_avc(p, receiver)}
-			}
-		}
-		when OICUT_NATIVE_H265 {
-			if s.hevc_decoder != nil {
-				if !hevcd.flush_decoder(s.hevc_decoder, &s.decoded) do return .Codec_Error
-				if s.hevc_alpha != nil && !hevcd.flush_decoder(s.hevc_alpha, &s.alpha_pictures) do return .Codec_Error
-				emit_hevc(s, receiver, true)
-			}
+	}
+	when OICUT_NATIVE_H265 {
+		if s.hevc_decoder != nil {
+			if !hevcd.flush_decoder(s.hevc_decoder, &s.decoded) do return .Codec_Error
+			if s.hevc_alpha != nil && !hevcd.flush_decoder(s.hevc_alpha, &s.alpha_pictures) do return .Codec_Error
+			emit_hevc(s, true)
 		}
 	}
 	return .None
@@ -1130,7 +1258,7 @@ open_vp9_encoders :: proc(session: ^media.Session, s: ^State, config: media.Conf
 // Encodes the colour and, with alpha, the alpha stream; one packet carries
 // both frames (the alpha frame in Packet.alpha, for WebM BlockAdditional 1).
 @(private)
-encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
+encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame) -> media.Error {
 	if frame.storage_bits != 8 do return .Unsupported
 	// The alpha plane is checked and copied before either stream advances.
 	w, h := frame.width, frame.height
@@ -1142,25 +1270,21 @@ encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 	strides := [3]int{frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
 	packet, keyframe, err := vp9e.encode_frame(s.vp9_encoders[0], {frame.planes[0].data, frame.planes[1].data, frame.planes[2].data}, strides)
 	if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
-	out := media.Packet {
-		data     = packet,
-		framing  = .Frame,
-		keyframe = keyframe,
-	}
+	alpha: []u8
 	if s.vp9_encoders[1] != nil {
 		cw, ch := (w + 1) / 2, (h + 1) / 2
 		planes := s.vp9_alpha_planes
-		alpha, alpha_key, alpha_err := vp9e.encode_frame(s.vp9_encoders[1], {planes[:w * h], planes[w * h:][:cw * ch], planes[w * h + cw * ch:]}, {w, cw, cw})
+		alpha_packet, alpha_key, alpha_err := vp9e.encode_frame(s.vp9_encoders[1], {planes[:w * h], planes[w * h:][:cw * ch], planes[w * h + cw * ch:]}, {w, cw, cw})
 		if alpha_err != .None do return alpha_err == .Stopped ? .Stopped : alpha_err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 		if alpha_key != keyframe {session.error_detail = "VP9 colour and alpha keyframes disagree"; return .Codec_Error}
-		out.alpha = alpha
+		alpha = alpha_packet
 	}
-	if receiver.packet != nil do receiver.packet(out, receiver.user)
+	push_packet(s, {framing = .Frame, keyframe = keyframe, pts = frame.pts}, packet, alpha)
 	return .None
 }
 
 @(private)
-decode_av1 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_av1 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
 	if packet.framing != .Frame do return .Invalid_Input
 	p, shown, err := av1d.decode_packet(s.av1_decoder, packet.data)
 	switch err {
@@ -1174,7 +1298,7 @@ decode_av1 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, rec
 		session.error_detail = "malformed or incomplete AV1 frame"
 		return .Codec_Error
 	}
-	if !shown || receiver.video == nil do return .None
+	if !shown || packet.discard do return .None
 	color := media.Color{p.color_primaries, p.transfer_characteristics, p.matrix_coefficients, p.color_range}
 	if color.primaries == 2 && color.transfer == 2 && color.matrix_coeffs == 2 && !color.full_range {
 		color = {}
@@ -1206,7 +1330,7 @@ decode_av1 :: proc(session: ^media.Session, s: ^State, packet: media.Packet, rec
 			frame.planes[i] = {u16_bytes(p.planes16[i]), p.strides[i] * 2}
 		}
 	}
-	receiver.video(frame, receiver.user)
+	push_video(s, frame, packet.pts)
 	return .None
 }
 
@@ -1259,7 +1383,7 @@ open_av1_encoder :: proc(session: ^media.Session, s: ^State, config: media.Confi
 }
 
 @(private)
-encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
+encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame) -> media.Error {
 	num_planes := frame.chroma == .Monochrome ? 1 : 3
 	if frame.bit_depth == 8 && frame.storage_bits == 8 {
 		strides := [3]int{frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
@@ -1269,7 +1393,7 @@ encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 			strides,
 		)
 		if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
-		if receiver.packet != nil do receiver.packet({data = packet, framing = .Frame, keyframe = keyframe}, receiver.user)
+		push_packet(s, {framing = .Frame, keyframe = keyframe, pts = frame.pts}, packet)
 		return .None
 	}
 	if frame.storage_bits != 16 do return .Unsupported
@@ -1301,6 +1425,6 @@ encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame,
 	}
 	packet, keyframe, err := av1e.encode_frame16(s.av1_encoder, planes16, strides16)
 	if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
-	if receiver.packet != nil do receiver.packet({data = packet, framing = .Frame, keyframe = keyframe}, receiver.user)
+	push_packet(s, {framing = .Frame, keyframe = keyframe, pts = frame.pts}, packet)
 	return .None
 }

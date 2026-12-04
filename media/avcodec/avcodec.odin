@@ -83,6 +83,7 @@ API :: struct {
 	avcodec_receive_frame:       proc "c" (avctx: rawptr, frame: ^AVFrame) -> c.int,
 	avcodec_send_frame:          proc "c" (avctx: rawptr, frame: ^AVFrame) -> c.int,
 	avcodec_receive_packet:      proc "c" (avctx: rawptr, avpkt: ^AVPacket) -> c.int,
+	avcodec_flush_buffers:       proc "c" (avctx: rawptr),
 	av_packet_alloc:             proc "c" () -> ^AVPacket,
 	av_packet_free:              proc "c" (pkt: ^^AVPacket),
 	av_packet_unref:             proc "c" (pkt: ^AVPacket),
@@ -233,6 +234,7 @@ init_api :: proc() {
 	a.av_packet_alloc, ok = sym(c_lib, "av_packet_alloc", type_of(a.av_packet_alloc)); if !ok do return
 	a.av_packet_free, ok = sym(c_lib, "av_packet_free", type_of(a.av_packet_free)); if !ok do return
 	a.av_packet_unref, ok = sym(c_lib, "av_packet_unref", type_of(a.av_packet_unref)); if !ok do return
+	a.avcodec_flush_buffers, ok = sym(c_lib, "avcodec_flush_buffers", type_of(a.avcodec_flush_buffers)); if !ok do return
 
 	if a.av_log_set_level != nil do a.av_log_set_level(AV_LOG_ERROR)
 
@@ -443,15 +445,15 @@ Held_Frame :: struct {
 	id:     i64,
 }
 
+// A picture due for display, with the pts of the packet that started it.
 @(private)
-H264_Display :: struct {
-	pic_id: i32,
-	poc:    i32,
+Display :: struct {
+	id, pts: i64,
 }
 
 @(private)
 H265_Entry :: struct {
-	id:                i64,
+	id, pts:           i64,
 	poc:               i32,
 	reference, output: bool,
 	latency:           int,
@@ -468,13 +470,24 @@ State :: struct {
 	packet_buf:          [dynamic]u8,
 	held:                [dynamic]Held_Frame,
 	in_flight:           [dynamic]Held_Frame,
+	// Pictures due, in display order, each with its pts: receives take them.
+	ready:               [dynamic]Held_Frame,
+	// The access unit being sent: the picture it starts takes its pts and,
+	// with discard, is never shown.
+	pts:                 i64,
+	discard:             bool,
+	// encode: the caller's pts of each frame libavcodec still holds (by
+	// frame_index), and the packet received but not yet taken.
+	frame_pts:           [dynamic][2]i64,
+	packet_ready:        bool,
+	packet:              media.Encoded_Packet,
 	has_vcl:             bool,
 	seen_picture:        bool,
 	// H.264 syntax and DPB ordering
 	avc_syntax:          avcd.Decoder_State,
 	avc_sps_nal:         [32][dynamic]u8,
 	avc_pps_nal:         [256][dynamic]u8,
-	avc_display:         [dynamic]H264_Display,
+	avc_display:         [dynamic]Display,
 	// HEVC syntax and DPB ordering
 	hevc_syntax:         hevcd.Nal_Scratch,
 	hevc_vps:            [16]hevcd.VPS,
@@ -492,7 +505,9 @@ State :: struct {
 	has_hevc_pending:    bool,
 	hevc_poc:            hevcd.Poc_State,
 	hevc_dpb:            [dynamic]H265_Entry,
-	hevc_display:        [dynamic]i64,
+	hevc_display:        [dynamic]Display,
+	hevc_pending_pts:    i64,
+	hevc_pending_discard: bool,
 	hevc_next_id:        i64,
 	hevc_max_reorder:    int,
 	hevc_max_latency:    int,
@@ -534,8 +549,11 @@ open_avcodec :: proc(session: ^media.Session, config: media.Config, user: rawptr
 	session.state = s
 	session.close_impl = close_avcodec
 	session.drain_impl = drain_avcodec
+	session.next_impl = next_avcodec
+	session.take_impl = take_avcodec
 	if config.operation == .Decode {
 		session.decode_impl = decode_avcodec
+		session.reset_impl = reset_avcodec
 	} else {
 		session.video_impl = encode_avcodec
 	}
@@ -564,8 +582,11 @@ close_avcodec :: proc(session: ^media.Session) {
 	for nal in s.hevc_sps_nal do delete(nal)
 	for nal in s.hevc_pps_nal do delete(nal)
 	for &h in s.held do free_held(&h)
+	for &h in s.ready do free_held(&h)
 	delete(s.held)
+	delete(s.ready)
 	delete(s.in_flight)
+	delete(s.frame_pts)
 	delete(s.avc_display)
 	delete(s.hevc_dpb)
 	delete(s.hevc_display)
@@ -601,7 +622,7 @@ append_annex_b :: proc(buf: ^[dynamic]u8, nal: []u8) {
 }
 
 @(private)
-receive_decoded_frames :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
+receive_decoded_frames :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	api, _ := ensure_api()
 	for {
 		ret := api.avcodec_receive_frame(s.ctx, s.frame)
@@ -657,9 +678,9 @@ receive_decoded_frames :: proc(session: ^media.Session, s: ^State, receiver: med
 		append(&s.held, pending)
 	}
 	if session.config.codec == .H264 {
-		h264_emit(s, receiver)
+		h264_emit(s)
 	} else {
-		h265_emit(s, receiver)
+		h265_emit(s)
 	}
 	return .None
 }
@@ -669,31 +690,20 @@ h264_take_display :: proc(s: ^State) {
 	for {
 		pic := avcd.next_output_frame(&s.avc_syntax)
 		if pic == nil do return
-		append(&s.avc_display, H264_Display{pic.pic_id, pic.poc})
+		append(&s.avc_display, Display{i64(pic.pic_id), pic.pts})
 	}
 }
 
 @(private)
 h264_awaited :: proc(s: ^State, pic_id: i32) -> bool {
-	for e in s.avc_display do if e.pic_id == pic_id do return true
+	for e in s.avc_display do if e.id == i64(pic_id) do return true
 	for &pic in s.avc_syntax.pics do if pic.in_use && pic.pic_id == pic_id && pic.needed_for_output do return true
 	return false
 }
 
 @(private)
-h264_emit :: proc(s: ^State, receiver: media.Receiver) {
-	outer: for len(s.avc_display) > 0 {
-		for &h, i in s.held {
-			if h.id != i64(s.avc_display[0].pic_id) do continue
-			h.frame.poc = int(s.avc_display[0].poc)
-			ordered_remove(&s.avc_display, 0)
-			if receiver.video != nil do receiver.video(h.frame, receiver.user)
-			free_held(&h)
-			ordered_remove(&s.held, i)
-			continue outer
-		}
-		break
-	}
+h264_emit :: proc(s: ^State) {
+	move_due(s, &s.avc_display)
 	for i := 0; i < len(s.held); {
 		if h264_awaited(s, i32(s.held[i].id)) {
 			i += 1
@@ -705,7 +715,7 @@ h264_emit :: proc(s: ^State, receiver: media.Receiver) {
 }
 
 @(private)
-h264_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
+h264_finish_picture :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	state := &s.avc_syntax
 	if state.curr == nil do return .None
 	defer {
@@ -749,11 +759,11 @@ h264_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 		session.error_detail = "libavcodec rejected H.264 video packet"
 		return .Codec_Error
 	}
-	return receive_decoded_frames(session, s, receiver)
+	return receive_decoded_frames(session, s)
 }
 
 @(private)
-decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8, receiver: media.Receiver) -> media.Error {
+decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8) -> media.Error {
 	if len(nal) < 1 || nal[0] & 0x80 != 0 do return .Invalid_Input
 	nal_type := avc.Nal_Unit_Type(nal[0] & 0x1F)
 	nal_ref := (nal[0] >> 5) & 3
@@ -762,7 +772,7 @@ decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8, receiver:
 	reader := avc.init_bit_reader(rbsp)
 	#partial switch nal_type {
 	case .Sequence_Parameter_Set:
-		h264_finish_picture(session, s, receiver) or_return
+		h264_finish_picture(session, s) or_return
 		value, ok := avcd.parse_sequence_parameter_set(&reader)
 		if !ok do return .Invalid_Input
 		if err := avcd.sequence_parameter_set_error(&value, high_formats = true); err != .None {
@@ -774,7 +784,7 @@ decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8, receiver:
 		replace_nal(&s.avc_sps_nal[id], nal)
 		return .None
 	case .Picture_Parameter_Set:
-		h264_finish_picture(session, s, receiver) or_return
+		h264_finish_picture(session, s) or_return
 		value, ok := avcd.parse_picture_parameter_set(&reader, state)
 		if !ok do return .Invalid_Input
 		if err := avcd.picture_parameter_set_error(&value); err != .None {
@@ -786,10 +796,10 @@ decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8, receiver:
 		replace_nal(&s.avc_pps_nal[id], nal)
 		return .None
 	case .End_Of_Seq, .End_Of_Stream:
-		h264_finish_picture(session, s, receiver) or_return
+		h264_finish_picture(session, s) or_return
 		avcd.flush_output(&s.avc_syntax)
 		h264_take_display(s)
-		h264_emit(s, receiver)
+		h264_emit(s)
 		return .None
 	case .Slice_DPA, .Slice_DPB, .Slice_DPC:
 		return .Unsupported
@@ -804,7 +814,7 @@ decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8, receiver:
 	if avcd.sequence_parameter_set_error(sps, high_formats = true) != .None || avcd.picture_parameter_set_error(pps) != .None || header.slice_type == .SP || header.slice_type == .SI do return .Unsupported
 	if header.redundant_pic_cnt > 0 do return .None
 	if s.has_vcl && avcd.starts_new_picture(state, &header, sps) {
-		h264_finish_picture(session, s, receiver) or_return
+		h264_finish_picture(session, s) or_return
 	}
 	if !s.has_vcl {
 		if !s.seen_picture && !header.is_idr do return .Codec_Error
@@ -812,6 +822,7 @@ decode_h264_nal :: proc(session: ^media.Session, s: ^State, nal: []u8, receiver:
 		avcd.release_unused_pictures(state)
 		avcd.activate_sequence_parameter_set_metadata(state, sps)
 		if header.slice_type == .B && state.max_reorder == 0 && !state.no_reordering do state.max_reorder = state.dpb_size
+		state.pts, state.discard = s.pts, s.discard
 		if _, reason := avcd.start_picture_metadata(state, sps, &header); reason != .None do return .Codec_Error
 		state.current_sequence_parameter_set_id = state.active_sequence_parameter_set_id
 		state.current_picture_parameter_set_id = state.active_picture_parameter_set_id
@@ -835,7 +846,7 @@ h265_bump :: proc(s: ^State) -> bool {
 	for e, i in s.hevc_dpb do if e.output && (best < 0 || e.poc < s.hevc_dpb[best].poc) do best = i
 	if best < 0 do return false
 	s.hevc_dpb[best].output = false
-	append(&s.hevc_display, s.hevc_dpb[best].id)
+	append(&s.hevc_display, Display{s.hevc_dpb[best].id, s.hevc_dpb[best].pts})
 	h265_remove_unused(s)
 	return true
 }
@@ -864,24 +875,31 @@ h265_full :: proc(s: ^State, include_buffering: bool) -> bool {
 
 @(private)
 h265_awaited :: proc(s: ^State, id: i64) -> bool {
-	for e in s.hevc_display do if e == id do return true
+	for e in s.hevc_display do if e.id == id do return true
 	for e in s.hevc_dpb do if e.id == id && e.output do return true
 	return false
 }
 
+// Moves the held pictures now due, in display order, to the ready list.
 @(private)
-h265_emit :: proc(s: ^State, receiver: media.Receiver) {
-	outer: for len(s.hevc_display) > 0 {
-		for &h, i in s.held {
-			if h.id != s.hevc_display[0] do continue
-			ordered_remove(&s.hevc_display, 0)
-			if receiver.video != nil do receiver.video(h.frame, receiver.user)
-			free_held(&h)
+move_due :: proc(s: ^State, display: ^[dynamic]Display) {
+	outer: for len(display) > 0 {
+		for h, i in s.held {
+			if h.id != display[0].id do continue
+			due := h
+			due.frame.pts = display[0].pts
+			append(&s.ready, due)
+			ordered_remove(display, 0)
 			ordered_remove(&s.held, i)
 			continue outer
 		}
 		break
 	}
+}
+
+@(private)
+h265_emit :: proc(s: ^State) {
+	move_due(s, &s.hevc_display)
 	for i := 0; i < len(s.held); {
 		if h265_awaited(s, s.held[i].id) {
 			i += 1
@@ -893,7 +911,7 @@ h265_emit :: proc(s: ^State, receiver: media.Receiver) {
 }
 
 @(private)
-h265_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
+h265_finish_picture :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	if !s.has_hevc_pending do return .None
 	defer {
 		hevcd.destroy_slice_header(&s.hevc_pending)
@@ -916,7 +934,7 @@ h265_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 			for h265_bump(s) {}
 		}
 		clear(&s.hevc_dpb)
-		h265_emit(s, receiver)
+		h265_emit(s)
 	} else {
 		rps := hevcd.derive_ref_pic_set(poc, sps.log2_max_poc_lsb, &header.st_rps, &header.lt_rps, header.lt_rps.num_sps)
 		defer hevcd.destroy_ref_pic_set(&rps)
@@ -931,7 +949,7 @@ h265_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 		}
 		h265_remove_unused(s)
 		for h265_full(s, true) do if !h265_bump(s) do break
-		h265_emit(s, receiver)
+		h265_emit(s)
 	}
 
 	id := s.hevc_next_id
@@ -951,14 +969,13 @@ h265_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 			coded_height = int(sps.pic_height_in_luma_samples),
 			crop_x       = int(sps.conf_win_left) * sub_x,
 			crop_y       = int(sps.conf_win_top) * sub_y,
-			poc          = int(poc),
 			color        = color,
 		},
 	})
 
-	output := header.pic_output_flag
+	output := header.pic_output_flag && !s.hevc_pending_discard
 	if output do for &e in s.hevc_dpb do if e.output do e.latency += 1
-	append(&s.hevc_dpb, H265_Entry{id = id, poc = poc, reference = true, output = output})
+	append(&s.hevc_dpb, H265_Entry{id = id, pts = s.hevc_pending_pts, poc = poc, reference = true, output = output})
 	for h265_full(s, false) do if !h265_bump(s) do break
 
 	api, _ := ensure_api()
@@ -971,17 +988,17 @@ h265_finish_picture :: proc(session: ^media.Session, s: ^State, receiver: media.
 		session.error_detail = "libavcodec rejected HEVC video packet"
 		return .Codec_Error
 	}
-	return receive_decoded_frames(session, s, receiver)
+	return receive_decoded_frames(session, s)
 }
 
 @(private)
-decode_h265_nal :: proc(session: ^media.Session, s: ^State, nal_bytes: []u8, receiver: media.Receiver) -> media.Error {
+decode_h265_nal :: proc(session: ^media.Session, s: ^State, nal_bytes: []u8) -> media.Error {
 	nal, ok := hevcd.parse_nal_into(nal_bytes, &s.hevc_syntax)
 	if !ok do return .Invalid_Input
 	if nal.layer_id != 0 do return .None
 	#partial switch nal.type {
 	case .VPS_NUT, .SPS_NUT, .PPS_NUT:
-		h265_finish_picture(session, s, receiver) or_return
+		h265_finish_picture(session, s) or_return
 		#partial switch nal.type {
 		case .VPS_NUT:
 			value, good := hevcd.parse_vps(nal.rbsp)
@@ -1005,9 +1022,9 @@ decode_h265_nal :: proc(session: ^media.Session, s: ^State, nal_bytes: []u8, rec
 		}
 		return .None
 	case .AUD_NUT:
-		return h265_finish_picture(session, s, receiver)
+		return h265_finish_picture(session, s)
 	case .EOS_NUT, .EOB_NUT:
-		h265_finish_picture(session, s, receiver) or_return
+		h265_finish_picture(session, s) or_return
 		s.seen_picture = false
 		return .None
 	}
@@ -1022,7 +1039,7 @@ decode_h265_nal :: proc(session: ^media.Session, s: ^State, nal_bytes: []u8, rec
 	header, good_header := hevcd.parse_slice_header(nal.rbsp, nal.type, sps, p)
 	if !good_header do return .Codec_Error
 	if header.first_slice_segment_in_pic {
-		if err := h265_finish_picture(session, s, receiver); err != .None {
+		if err := h265_finish_picture(session, s); err != .None {
 			hevcd.destroy_slice_header(&header)
 			return err
 		}
@@ -1038,6 +1055,7 @@ decode_h265_nal :: proc(session: ^media.Session, s: ^State, nal_bytes: []u8, rec
 			return .None
 		}
 		s.hevc_pending, s.hevc_pending_type, s.hevc_pending_tid, s.has_hevc_pending = header, nal.type, nal.temporal_id, true
+		s.hevc_pending_pts, s.hevc_pending_discard = s.pts, s.discard
 		append_annex_b(&s.au, s.hevc_vps_nal[sps.vps_id][:])
 		append_annex_b(&s.au, s.hevc_sps_nal[sps.id][:])
 		for has, id in s.has_hevc_pps {
@@ -1061,27 +1079,30 @@ decode_h265_nal :: proc(session: ^media.Session, s: ^State, nal_bytes: []u8, rec
 }
 
 @(private)
-decode_avcodec :: proc(session: ^media.Session, packet: media.Packet, receiver: media.Receiver) -> media.Error {
+decode_avcodec :: proc(session: ^media.Session, packet: media.Packet) -> media.Error {
 	s := (^State)(session.state)
+	// The picture this access unit starts takes its pts and discard.
+	s.pts, s.discard = packet.pts, packet.discard
 	it := media.Nal_Iterator{packet = packet}
 	for {
 		nal, done, err := media.next_nal(&it)
 		if err != .None do return err
 		if done do return .None
 		if session.config.codec == .H264 {
-			decode_h264_nal(session, s, nal, receiver) or_return
+			decode_h264_nal(session, s, nal) or_return
 		} else {
-			decode_h265_nal(session, s, nal, receiver) or_return
+			decode_h265_nal(session, s, nal) or_return
 		}
 	}
 }
 
+// Takes libavcodec's next packet, if it has one, re-framed as Annex B in
+// packet_buf with its frame's pts.
 @(private)
-emit_encoded_packets :: proc(session: ^media.Session, s: ^State, receiver: media.Receiver) -> media.Error {
+receive_encoded_packet :: proc(session: ^media.Session, s: ^State) -> media.Error {
 	api, _ := ensure_api()
-	for {
-		ret := api.avcodec_receive_packet(s.ctx, s.pkt)
-		if ret < 0 do break
+	for !s.packet_ready {
+		if api.avcodec_receive_packet(s.ctx, s.pkt) < 0 do return .None
 		defer api.av_packet_unref(s.pkt)
 		if s.pkt.size <= 0 || s.pkt.data == nil do continue
 		raw := s.pkt.data[:s.pkt.size]
@@ -1100,15 +1121,21 @@ emit_encoded_packets :: proc(session: ^media.Session, s: ^State, receiver: media
 			}
 		}
 		if len(s.packet_buf) == 0 do return .Codec_Error
-		if receiver.packet != nil {
-			receiver.packet({data = s.packet_buf[:], framing = .Annex_B, keyframe = keyframe}, receiver.user)
+		// The packet's pts is its frame's index; the caller's pts goes back.
+		pts: i64
+		for e, i in s.frame_pts do if e[0] == s.pkt.pts {
+			pts = e[1]
+			unordered_remove(&s.frame_pts, i)
+			break
 		}
+		s.packet = {size = len(s.packet_buf), framing = .Annex_B, keyframe = keyframe, pts = pts}
+		s.packet_ready = true
 	}
 	return .None
 }
 
 @(private)
-encode_avcodec :: proc(session: ^media.Session, frame: media.Video_Frame, receiver: media.Receiver) -> media.Error {
+encode_avcodec :: proc(session: ^media.Session, frame: media.Video_Frame) -> media.Error {
 	s := (^State)(session.state)
 	expected_storage := frame.bit_depth > 8 ? 16 : 8
 	if frame.storage_bits != expected_storage do return .Unsupported
@@ -1168,30 +1195,92 @@ encode_avcodec :: proc(session: ^media.Session, frame: media.Video_Frame, receiv
 	}
 
 	set_frame_pts(api, s.frame, s.frame_index)
-	s.frame_index += 1
 	if api.avcodec_send_frame(s.ctx, s.frame) < 0 {
 		session.error_detail = "libavcodec failed to encode video frame"
 		return .Codec_Error
 	}
-	return emit_encoded_packets(session, s, receiver)
+	append(&s.frame_pts, [2]i64{s.frame_index, frame.pts})
+	s.frame_index += 1
+	return .None
 }
 
 @(private)
-drain_avcodec :: proc(session: ^media.Session, receiver: media.Receiver) -> media.Error {
+drain_avcodec :: proc(session: ^media.Session) -> media.Error {
 	s := (^State)(session.state)
 	api, _ := ensure_api()
 	if session.config.operation == .Decode {
 		if session.config.codec == .H264 {
-			h264_finish_picture(session, s, receiver) or_return
+			h264_finish_picture(session, s) or_return
 			avcd.flush_output(&s.avc_syntax)
 			h264_take_display(s)
 		} else {
-			h265_finish_picture(session, s, receiver) or_return
+			h265_finish_picture(session, s) or_return
 			for h265_bump(s) {}
 		}
 		_ = api.avcodec_send_packet(s.ctx, nil)
-		return receive_decoded_frames(session, s, receiver)
+		return receive_decoded_frames(session, s)
 	}
+	// Receives take what libavcodec still holds.
 	_ = api.avcodec_send_frame(s.ctx, nil)
-	return emit_encoded_packets(session, s, receiver)
+	return .None
+}
+
+@(private)
+next_avcodec :: proc(session: ^media.Session) -> (media.Output, bool, media.Error) {
+	s := (^State)(session.state)
+	if session.config.operation == .Encode {
+		if err := receive_encoded_packet(session, s); err != .None do return nil, false, err
+		if !s.packet_ready do return nil, false, .None
+		return s.packet, true, .None
+	}
+	if len(s.ready) == 0 do return nil, false, .None
+	f := s.ready[0].frame
+	layout := media.tight_layout(f.format, false)
+	layout.pts = f.pts
+	return layout, true, .None
+}
+
+@(private)
+take_avcodec :: proc(session: ^media.Session, dst: []u8) -> media.Error {
+	s := (^State)(session.state)
+	if session.config.operation == .Encode {
+		copy(dst, s.packet_buf[:])
+		s.packet_ready = false
+		return .None
+	}
+	h := &s.ready[0]
+	media.copy_tight(h.frame, media.tight_layout(h.frame.format, false), dst)
+	free_held(h)
+	ordered_remove(&s.ready, 0)
+	return .None
+}
+
+// Drops every picture not yet received and the stream's decoding state for a
+// seek; parameter sets stay, and decoding restarts at the next IDR or IRAP
+// picture.
+@(private)
+reset_avcodec :: proc(session: ^media.Session) -> media.Error {
+	s := (^State)(session.state)
+	api, _ := ensure_api()
+	api.avcodec_flush_buffers(s.ctx)
+	for &h in s.held do free_held(&h)
+	for &h in s.ready do free_held(&h)
+	clear(&s.held)
+	clear(&s.ready)
+	clear(&s.in_flight)
+	clear(&s.au)
+	s.has_vcl, s.seen_picture = false, false
+	s.pts, s.discard = 0, false
+	if session.config.codec == .H264 {
+		avcd.reset_decoder(&s.avc_syntax)
+		clear(&s.avc_display)
+	} else {
+		if s.has_hevc_pending do hevcd.destroy_slice_header(&s.hevc_pending)
+		s.has_hevc_pending = false
+		clear(&s.hevc_dpb)
+		clear(&s.hevc_display)
+		s.hevc_poc = {}
+		s.skip_rasl = false
+	}
+	return .None
 }
