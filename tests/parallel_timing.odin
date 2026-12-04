@@ -1,6 +1,5 @@
 package main
 
-import common "../common"
 import benchmark_support "support"
 import work "deps:oplat/work"
 import "core:fmt"
@@ -53,7 +52,7 @@ main :: proc() {
 	times: [7]f64
 	for &elapsed in times {
 		start := time.tick_now()
-		for _ in 0 ..< maps do common.lanes_run(workers, process_lane, &b)
+		for _ in 0 ..< maps do benchmark_support.on_lanes_alone(process_lane, &b)
 		elapsed = time.duration_milliseconds(time.tick_since(start))
 		for value, i in b.input do assert(b.output[i] == value_for(value))
 	}

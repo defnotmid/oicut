@@ -104,36 +104,44 @@ MAX_SB_ROWS :: 1024 // a frame is at most 65536 samples high (16-bit frame_heigh
 Filter_Wavefront :: struct($T: typeid) {
 	f:                ^Loop_Filter_Frame(T),
 	sb_rows, sb_cols: int,
+	lanes:            int, // the lanes that claim rows: more would only wait on the row above
 	next_row:         int, // atomic: the next unclaimed superblock row
 	done_col:         []i32, // atomic, per row: the last column filtered, -1 before the first
 }
 
-// Filters every superblock of the frame in one phase on the caller's lanes:
-// with one lane it runs in raster order, checking `work.stopped()` before each
+// Filters every superblock of the frame. Every lane of a lane program may
+// make the call: lane 0's arguments are the ones read, and with a nil `f` it
+// has no frame and the lanes only pass the sync point. With one lane the
+// superblocks filter in raster order, checking `work.stopped()` before each
 // row claim; with several, each lane claims superblock rows in
 // order and filters (r, c) once row r - 1 has finished column min(c + 1, sb_cols - 1),
 // spinning until it has. A claimed row always finishes before claiming stops,
 // and row 0 waits for nothing, so the lanes terminate, also when
-// one lane runs every row. stopped: a stop (oplat:work) skipped rows, and rows
-// may be unfiltered.
+// one lane runs every row. stopped, for lane 0: a stop (oplat:work) skipped
+// rows, and rows may be unfiltered.
 loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int) -> (stopped: bool) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if sb_rows <= 0 || sb_cols <= 0 do return work.stopped()
-	assert(sb_rows <= MAX_SB_ROWS)
+	lane, _ := work.lane_here()
 	done_col: [MAX_SB_ROWS]i32 = ---
-	for &d in done_col[:sb_rows] do d = -1
-	job := Filter_Wavefront(T) {
-		f        = f,
-		sb_rows  = sb_rows,
-		sb_cols  = sb_cols,
-		done_col = done_col[:sb_rows],
+	job: Filter_Wavefront(T)
+	w: ^Filter_Wavefront(T)
+	if lane == 0 && f != nil && sb_rows > 0 && sb_cols > 0 {
+		assert(sb_rows <= MAX_SB_ROWS)
+		for &d in done_col[:sb_rows] do d = -1
+		job = {
+			f        = f,
+			sb_rows  = sb_rows,
+			sb_cols  = sb_cols,
+			lanes    = min(sb_rows, (sb_cols + 1) / 2),
+			done_col = done_col[:sb_rows],
+		}
+		w = &job
 	}
-	run :: proc(data: rawptr) {
-		w := (^Filter_Wavefront(T))(data)
+	work.lane_broadcast(&w)
+	if w == nil do return work.stopped()
+	if lane < w.lanes {
 		for !work.stopped() {
 			r := intrinsics.atomic_add_explicit(&w.next_row, 1, .Relaxed)
-			if r >= w.sb_rows do return
+			if r >= w.sb_rows do break
 			for c in 0 ..< w.sb_cols {
 				if r > 0 {
 					need := i32(min(c + 1, w.sb_cols - 1))
@@ -144,7 +152,7 @@ loop_filter_frame :: proc(f: ^Loop_Filter_Frame($T), sb_rows, sb_cols: int) -> (
 			}
 		}
 	}
-	common.lanes_run(min(sb_rows, (sb_cols + 1) / 2), run, &job)
+	work.lane_sync()
 	return work.stopped()
 }
 

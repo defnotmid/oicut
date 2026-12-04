@@ -1,6 +1,6 @@
 package vp9_encoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import "core:testing"
 import "core:fmt"
 import "core:mem"
@@ -9,15 +9,11 @@ import decoder "../decoder"
 
 @(test)
 roundtrip :: proc(t: ^testing.T) {
-	// On four lanes, as a caller inside a lane program runs it.
-	common.run_on_lanes(4, proc(data: rawptr) {
-		t := (^testing.T)(data)
 	for size in ([][2]int{{1,1}, {7,5}, {8,8}, {17,19}, {64,64}, {65,67}, {257,73}, {513,65}}) {
 		for q in ([]int{0,1,4,32,100,200,255}) {
 			for block_log2 in 3 ..= 6 do if !roundtrip_case(t, size, q, block_log2) do return
 		}
 	}
-	}, t)
 }
 
 @(private = "file")
@@ -38,9 +34,10 @@ roundtrip_case :: proc(t: ^testing.T, size: [2]int, q, block_log2: int) -> bool 
 	defer for v in input do delete(v)
 	for f in 0 ..< 5 {
 		for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 17 + i / strides[p] * 23 + f * 19 + p * 31) & 255)
-		packet, key, err := encode_frame(&e, input, strides)
+		// On four lanes, as the lanes of a lane program make the calls.
+		packet, key, err := encode_on(4, &e, input, strides)
 		if !testing.expect_value(t, err, .None) || !testing.expect_value(t, key, f % 3 == 0) do return false
-		pic, shown, de := decoder.decode_packet(&d, packet)
+		pic, shown, de := decode_on(4, &d, packet)
 		if !testing.expect_value(t, de, .None) || !testing.expect(t, shown) do return false
 		rec, rs := reconstruction(&e)
 		for p in 0 ..< 3 {
@@ -437,7 +434,7 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 	// As a stopped job runs it: nothing inside claims a unit.
 	stopped :: proc(lanes: int, c: ^Call, call: proc(data: rawptr)) {
 		stop := true
-		common.run_on_lanes(lanes, call, c, &stop)
+		work.run_lanes(lanes, call, c, &stop)
 	}
 	input: [3][]u8
 	strides := [3]int{1031, 521, 521}
@@ -463,7 +460,8 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 			if f == 0 || f == 4 {
 				stopped(threads, &c, proc(data: rawptr) {
 					c := (^Call)(data)
-					_, _, c.err = encode_frame(c.e, c.input, c.strides)
+					_, _, err := encode_frame(c.e, c.input, c.strides)
+					if lane, _ := work.lane_here(); lane == 0 do c.err = err
 				})
 				testing.expect_value(t, c.err, Error.Stopped)
 			}
@@ -476,7 +474,8 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 				c.packet = want
 				stopped(threads, &c, proc(data: rawptr) {
 					c := (^Call)(data)
-					_, _, c.derr = decoder.decode_packet(c.d, c.packet)
+					_, _, derr := decoder.decode_packet(c.d, c.packet)
+					if lane, _ := work.lane_here(); lane == 0 do c.derr = derr
 				})
 				testing.expect_value(t, c.derr, decoder.Error.Stopped)
 			}
@@ -503,11 +502,90 @@ stop_drops_the_frame :: proc(t: ^testing.T) {
 			sc := Call{e = &s_enc, d = &s_dec, input = s_in, strides = s_strides, packet = pkt}
 			stopped(threads, &sc, proc(data: rawptr) {
 				c := (^Call)(data)
-				_, _, c.err = encode_frame(c.e, c.input, c.strides)
-				_, _, c.derr = decoder.decode_packet(c.d, c.packet)
+				_, _, err := encode_frame(c.e, c.input, c.strides)
+				_, _, derr := decoder.decode_packet(c.d, c.packet)
+				if lane, _ := work.lane_here(); lane == 0 do c.err, c.derr = err, derr
 			})
 			testing.expect_value(t, sc.err, Error.Stopped)
 			testing.expect_value(t, sc.derr, decoder.Error.Stopped)
 		}
+	}
+}
+
+// Makes the call on every lane of `lanes`, as a lane program does, and
+// returns lane 0's results.
+@(private = "file")
+encode_on :: proc(lanes: int, e: ^Encoder, planes: [3][]u8, strides: [3]int) -> (packet: []u8, keyframe: bool, err: Error) {
+	Call :: struct {
+		e:        ^Encoder,
+		planes:   [3][]u8,
+		strides:  [3]int,
+		packet:   []u8,
+		keyframe: bool,
+		err:      Error,
+	}
+	c := Call{e = e, planes = planes, strides = strides}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Call)(data)
+		packet, keyframe, err := encode_frame(c.e, c.planes, c.strides)
+		if lane, _ := work.lane_here(); lane == 0 do c.packet, c.keyframe, c.err = packet, keyframe, err
+	}, &c)
+	return c.packet, c.keyframe, c.err
+}
+
+@(private = "file")
+decode_on :: proc(lanes: int, d: ^decoder.Decoder, packet: []u8) -> (picture: decoder.Picture, shown: bool, err: decoder.Error) {
+	Call :: struct {
+		d:       ^decoder.Decoder,
+		packet:  []u8,
+		picture: decoder.Picture,
+		shown:   bool,
+		err:     decoder.Error,
+	}
+	c := Call{d = d, packet = packet}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Call)(data)
+		picture, shown, err := decoder.decode_packet(c.d, c.packet)
+		if lane, _ := work.lane_here(); lane == 0 do c.picture, c.shown, c.err = picture, shown, err
+	}, &c)
+	return c.picture, c.shown, c.err
+}
+
+// A refused call leaves no lane waiting, and the encoder and decoder go on
+// after it: planes too short, no planes, a truncated packet, and none.
+@(test)
+refused_calls_on_lanes :: proc(t: ^testing.T) {
+	for lanes in ([?]int{1, 2, 4, 8}) {
+		e: Encoder
+		if !testing.expect_value(t, init_encoder(&e, {width = 257, height = 73, base_q_idx = 100, keyframe_interval = 3, tile_cols_log2 = 2, block_log2 = 5}), Error.None) do return
+		defer destroy_encoder(&e)
+		d: decoder.Decoder
+		decoder.init_decoder(&d)
+		defer decoder.destroy_decoder(&d)
+		input: [3][]u8
+		strides := [3]int{257, 129, 129}
+		for p in 0 ..< 3 do input[p] = make([]u8, strides[p] * (p == 0 ? 73 : 37))
+		defer for v in input do delete(v)
+		for p in 0 ..< 3 do for &v, i in input[p] do v = u8((i * 13 + p) & 255)
+
+		_, _, err := encode_on(lanes, &e, {input[0][:100], input[1], input[2]}, strides)
+		testing.expect_value(t, err, Error.Invalid_Argument)
+		_, _, err = encode_on(lanes, &e, {}, {})
+		testing.expect_value(t, err, Error.Invalid_Argument)
+		_, _, err = encode_on(lanes, nil, input, strides)
+		testing.expect_value(t, err, Error.Closed)
+		packet, key, eerr := encode_on(lanes, &e, input, strides)
+		testing.expect(t, eerr == .None && key)
+
+		_, _, derr := decode_on(lanes, &d, nil)
+		testing.expect_value(t, derr, decoder.Error.Invalid_Data)
+		_, _, derr = decode_on(lanes, &d, packet[:len(packet) / 2])
+		testing.expect(t, derr != .None)
+		pic, shown, ok := decode_on(lanes, &d, packet)
+		testing.expect(t, ok == .None && shown)
+		rec, rs := reconstruction(&e)
+		same := true
+		for y in 0 ..< 73 do for x in 0 ..< 257 do same &&= rec[0][y * rs[0] + x] == pic.planes8[0][y * pic.strides[0] + x]
+		testing.expect(t, same, "the picture after refused calls differs from the encoder's")
 	}
 }

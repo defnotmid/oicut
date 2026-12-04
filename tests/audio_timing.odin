@@ -214,7 +214,7 @@ run_job_lane :: proc(data: rawptr) {
 
 run_jobs :: proc(jobs: []Job) {
 	batch := Job_Batch{jobs = jobs}
-	common.lanes_run(len(jobs), run_job_lane, &batch)
+	benchmark_support.on_lanes_alone(run_job_lane, &batch)
 }
 
 main :: proc() {

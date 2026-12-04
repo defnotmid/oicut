@@ -1,7 +1,6 @@
 package webp
 
 import work "deps:oplat/work"
-import common "../../common"
 import "base:intrinsics"
 import "base:runtime"
 import "core:math"
@@ -178,9 +177,23 @@ distance_code :: #force_inline proc(e: ^Lossless_Encoder, width, dist: int) -> i
 }
 
 // Appends the VP8L bitstream of an image to e.w.out. `rgba` holds rows of
-// `width` RGBA8 pixels `stride` bytes apart.
+// `width` RGBA8 pixels `stride` bytes apart. Every lane calls it; `prior` is
+// lane 0's error so far, with which it only passes the sync point.
 @(private)
-encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int) -> Error {
+encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prior
+	job: Predict_Job
+	if lane == 0 && err == .None do err = encode_vp8l_begin(e, rgba, stride, width, height, &job)
+	predict_block_rows(&job)
+	if lane != 0 || err != .None do return err
+	return encode_vp8l_end(e, &job)
+}
+
+// Lane 0's part before the predictor search: the header, and either the
+// whole palette image, or the green subtraction and the search's job.
+@(private)
+encode_vp8l_begin :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, job: ^Predict_Job) -> Error {
 	total := width * height
 	argb := sized(e, &e.argb, total)
 	coded := sized(e, &e.coded, total)
@@ -227,15 +240,23 @@ encode_vp8l :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int
 		blocks_x, blocks_y := subsample(width, PREDICTOR_BITS), subsample(height, PREDICTOR_BITS)
 		modes := sized(e, &e.modes, blocks_x * blocks_y)
 		if e.failed do return .Out_Of_Memory
-		job := Predict_Job{argb, coded, modes, &e.log2, width, height, blocks_x, blocks_y, 0}
-		common.lanes_run(blocks_y, predict_block_rows_lane, &job)
+		job^ = {argb, coded, modes, &e.log2, width, height, blocks_x, blocks_y, 0}
+	}
+	return .None
+}
+
+// Lane 0's part after it: the predictor image and the residuals.
+@(private)
+encode_vp8l_end :: proc(e: ^Lossless_Encoder, job: ^Predict_Job) -> Error {
+	w := &e.w
+	if job.modes != nil {
 		if work.stopped() do return .Stopped
 		put_bits(w, 1, 1)
 		put_bits(w, u32(Transform_Kind.Predictor), 2)
 		put_bits(w, PREDICTOR_BITS - 2, 3)
-		encode_image(e, modes, blocks_x, false)
+		encode_image(e, job.modes, job.blocks_x, false)
 		put_bits(w, 0, 1)
-		encode_image(e, coded, width, true)
+		encode_image(e, job.residual, job.width, true)
 	}
 	flush_bits(w)
 	return e.failed || w.failed ? .Out_Of_Memory : .None
@@ -342,9 +363,21 @@ Predict_Job :: struct {
 	next:               int,
 }
 
+// Every lane claims block rows of the job lane 0 has, which is none if its
+// `modes` is empty.
 @(private)
-predict_block_rows_lane :: proc(data: rawptr) {
-	j := (^Predict_Job)(data)
+predict_block_rows :: proc(job: ^Predict_Job) {
+	j := job.modes != nil ? job : nil // lane 0's; the other lanes take it below
+	work.lane_broadcast(&j)
+	if j == nil do return
+	claim_block_rows(j)
+	work.lane_sync()
+}
+
+// A lane's share of the block rows. Kept out of line: inlined into the
+// encoder it cost the lossless encode 1% more instructions.
+@(private)
+claim_block_rows :: #force_no_inline proc(j: ^Predict_Job) {
 	SIZE :: 1 << PREDICTOR_BITS
 	trial: [SIZE * SIZE]u32 = ---
 	counts: [4][256]u16

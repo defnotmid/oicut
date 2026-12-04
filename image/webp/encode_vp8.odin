@@ -316,10 +316,13 @@ take_lossy_output :: proc(e: ^Lossy_Encoder) -> (data: []u8, err: Error) {
 }
 
 // Appends a complete RIFF WEBP still (VP8 alone when opaque, VP8X + ALPH + VP8
-// when any pixel is not opaque) to `e.out`.
+// when any pixel is not opaque) to `e.out`. Every lane calls it; `prior` is
+// lane 0's error so far, with which it only passes the sync points.
 @(private)
-write_lossy_still :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int) -> Error {
-	prepare_lossy_frame(e, rgba, stride, width, height, quality) or_return
+write_lossy_still :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prepare_lossy_frame(e, rgba, stride, width, height, quality, prior)
+	if lane != 0 || err != .None do return err
 	out := &e.out
 	clear(out)
 	if e.has_alpha {
@@ -337,16 +340,63 @@ write_lossy_still :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, 
 	return .None
 }
 
-// Appends an ANMF frame's lossy payload ([ALPH] + VP8) to `dst`.
+// Appends an ANMF frame's lossy payload ([ALPH] + VP8) to `dst`. Every lane
+// calls it, with `prior` as write_lossy_still's.
 @(private)
-write_lossy_anmf :: proc(e: ^Lossy_Encoder, dst: ^[dynamic]u8, rgba: []u8, stride, width, height, quality: int) -> Error {
-	prepare_lossy_frame(e, rgba, stride, width, height, quality) or_return
+write_lossy_anmf :: proc(e: ^Lossy_Encoder, dst: ^[dynamic]u8, rgba: []u8, stride, width, height, quality: int, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prepare_lossy_frame(e, rgba, stride, width, height, quality, prior)
+	if lane != 0 || err != .None do return err
 	if e.has_alpha do write_alph_chunk(e, dst, width, height) or_return
 	return write_vp8_chunk(e, dst, width, height)
 }
 
+// The frame's planes, segments and coded partitions. Every lane calls it,
+// with `prior` as write_lossy_still's: lane 0 does the serial parts, and all
+// convert the pixel rows and analyse the macroblock rows.
 @(private)
-prepare_lossy_frame :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int) -> Error {
+prepare_lossy_frame :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height, quality: int, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prior
+	pixels: Yuva_Job
+	if lane == 0 && err == .None {
+		err = size_lossy_frame(e, width, height)
+		if err == .None do pixels = {e, rgba, stride, width, height, (height + 1) >> 1, 0}
+	}
+	rgba_to_yuva_rows(&pixels)
+	rows: Analysis_Job
+	if lane == 0 && err == .None {
+		if work.stopped() {
+			err = .Stopped
+		} else {
+			has_alpha := false
+			for f in e.row_has_alpha do has_alpha ||= f != 0
+			e.has_alpha = has_alpha
+			if e.has_alpha do cleanup_transparent_yuv(e, width, height)
+			pad_yuv_borders(e, width, height)
+			rows = {e = e}
+		}
+	}
+	analyze_rows(&rows)
+	if lane != 0 || err != .None do return err
+	if work.stopped() do return .Stopped
+	set_segments(e)
+	setup_segment_params(e, quality)
+	e.use_derr = quality <= 98
+	mb_w, mb_h := e.d.mb_w, e.d.mb_h
+	e.max_i4_bits = min(i64(256 * 16 * 16), (i64(256) * 500 * 8 * 1024) / i64(mb_w * mb_h))
+
+	for {
+		encode_vp8_pass(e) or_return
+		if len(e.part0.data) < 1 << 19 || e.max_i4_bits == 0 do break
+		e.max_i4_bits >>= 1
+	}
+	return len(e.part0.data) < 1 << 19 ? .None : .Invalid
+}
+
+// Sizes the frame's planes and scratch, and points the encoder at them.
+@(private)
+size_lossy_frame :: proc(e: ^Lossy_Encoder, width, height: int) -> Error {
 	mb_w, mb_h := (width + 15) >> 4, (height + 15) >> 4
 	ys, uvs := mb_w * 16, mb_w * 8
 	y_len := ys * mb_h * 16
@@ -398,22 +448,7 @@ prepare_lossy_frame :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height
 		nz_top    = nz_top,
 		nz_dc_top = nz_dc_top,
 	}
-
-	if rgba_to_yuva(e, rgba, stride, width, height) do return .Stopped
-	if e.has_alpha do cleanup_transparent_yuv(e, width, height)
-	pad_yuv_borders(e, width, height)
-
-	if analyze_segments(e) do return .Stopped
-	setup_segment_params(e, quality)
-	e.use_derr = quality <= 98
-	e.max_i4_bits = min(i64(256 * 16 * 16), (i64(256) * 500 * 8 * 1024) / i64(mb_w * mb_h))
-
-	for {
-		encode_vp8_pass(e) or_return
-		if len(e.part0.data) < 1 << 19 || e.max_i4_bits == 0 do break
-		e.max_i4_bits >>= 1
-	}
-	return len(e.part0.data) < 1 << 19 ? .None : .Invalid
+	return .None
 }
 
 @(private)
@@ -421,17 +456,20 @@ ashr4 :: #force_inline proc "contextless" (v: #simd[4]i32, $n: u32) -> #simd[4]i
 	return simd.shr_masked(v, (#simd[4]u32)(n))
 }
 
+// RGBA rows being converted to the encoder's Y, U, V and alpha planes.
 @(private)
-rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int) -> (stopped: bool) {
-	Job :: struct {
-		e:                       ^Lossy_Encoder,
-		rgba:                    []u8,
-		stride, w, h, pair_rows: int,
-		next:                    int,
-	}
-	pair_rows := (height + 1) >> 1
-	job := Job{e, rgba, stride, width, height, pair_rows, 0}
-	convert_pair_row :: proc(j: ^Job, py: int) #no_bounds_check {
+Yuva_Job :: struct {
+	e:                       ^Lossy_Encoder,
+	rgba:                    []u8,
+	stride, w, h, pair_rows: int,
+	next:                    int, // atomic: the next pair of rows to claim
+}
+
+// Every lane claims pairs of rows of the job lane 0 has, which is none if
+// its `e` is nil.
+@(private)
+rgba_to_yuva_rows :: proc(job: ^Yuva_Job) {
+	convert_pair_row :: proc(j: ^Yuva_Job, py: int) #no_bounds_check {
 		e := j.e
 		w, h, stride := j.w, j.h, j.stride
 		ys, uvs := e.d.y_stride, e.d.uv_stride
@@ -514,21 +552,15 @@ rgba_to_yuva :: proc(e: ^Lossy_Encoder, rgba: []u8, stride, width, height: int) 
 			vrow[cx] = u8(clamp((28800 * r4 - 24116 * g4 - 4684 * b4 + (1 << 17) + (128 << 18)) >> 18, 0, 255))
 		}
 	}
-	rows :: proc(data: rawptr) {
-		j := (^Job)(data)
-		for !work.stopped() {
-			py := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
-			if py >= j.pair_rows do return
-			convert_pair_row(j, py)
-		}
+	j := job.e != nil ? job : nil // lane 0's; the other lanes take it below
+	work.lane_broadcast(&j)
+	if j == nil do return
+	for !work.stopped() {
+		py := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+		if py >= j.pair_rows do break
+		convert_pair_row(j, py)
 	}
-	common.lanes_run(pair_rows, rows, &job)
-	if work.stopped() do return true
-
-	has_alpha := false
-	for f in e.row_has_alpha do has_alpha ||= f != 0
-	e.has_alpha = has_alpha
-	return false
+	work.lane_sync()
 }
 
 @(private)
@@ -1026,12 +1058,17 @@ dct_alpha_blocks :: proc "contextless" (src, pred: []Block4) -> int #no_bounds_c
 	return max_val > 1 ? 510 * last_nz / max_val : 0
 }
 
+// Macroblock rows being analysed for the segments.
 @(private)
-analyze_segments :: proc(e: ^Lossy_Encoder) -> (stopped: bool) {
-	Job :: struct {
-		e:    ^Lossy_Encoder,
-		next: int,
-	}
+Analysis_Job :: struct {
+	e:    ^Lossy_Encoder,
+	next: int, // atomic: the next macroblock row to claim
+}
+
+// Every lane claims macroblock rows of the job lane 0 has, which is none if
+// its `e` is nil: each macroblock's susceptibility, and each row's totals.
+@(private)
+analyze_rows :: proc(job: ^Analysis_Job) {
 	analyze_row :: proc(e: ^Lossy_Encoder, src_d: ^Vp8, ws: ^[WORKSPACE]u8, src_y4: ^[16]Block4, src_uv4: ^[8]Block4, preds_y: ^[4][16]Block4, preds_uv: ^[4][8]Block4, mb_y: int) #no_bounds_check {
 		rstat := &e.row_stats[mb_y]
 		rstat^ = {}
@@ -1062,25 +1099,28 @@ analyze_segments :: proc(e: ^Lossy_Encoder) -> (stopped: bool) {
 			mb_h = e.d.mb_h,
 		}
 	}
-	rows :: proc(data: rawptr) {
-		j := (^Job)(data)
-		e := j.e
-		src_d := init_src(e)
-		ws: [WORKSPACE]u8
-		src_y4: [16]Block4
-		src_uv4: [8]Block4
-		preds_y: [4][16]Block4
-		preds_uv: [4][8]Block4
-		for !work.stopped() {
-			mb_y := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
-			if mb_y >= e.d.mb_h do return
-			analyze_row(e, &src_d, &ws, &src_y4, &src_uv4, &preds_y, &preds_uv, mb_y)
-		}
+	j := job.e != nil ? job : nil // lane 0's; the other lanes take it below
+	work.lane_broadcast(&j)
+	if j == nil do return
+	e := j.e
+	src_d := init_src(e)
+	ws: [WORKSPACE]u8
+	src_y4: [16]Block4
+	src_uv4: [8]Block4
+	preds_y: [4][16]Block4
+	preds_uv: [4][8]Block4
+	for !work.stopped() {
+		mb_y := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+		if mb_y >= e.d.mb_h do break
+		analyze_row(e, &src_d, &ws, &src_y4, &src_uv4, &preds_y, &preds_uv, mb_y)
 	}
-	job := Job{e = e}
-	common.lanes_run(e.d.mb_h, rows, &job)
-	if work.stopped() do return true
+	work.lane_sync()
+}
 
+// The four segments from the rows' totals: their quantizer offsets, and each
+// macroblock's segment.
+@(private)
+set_segments :: proc(e: ^Lossy_Encoder) {
 	alphas: [256]int
 	uv_sum := i64(0)
 	for &r in e.row_stats {
@@ -1139,7 +1179,6 @@ analyze_segments :: proc(e: ^Lossy_Encoder) -> (stopped: bool) {
 			beta  = clamp(255 * (centers[s] - cmin) / span, 0, 255),
 		}
 	}
-	return false
 }
 
 @(private)

@@ -1,6 +1,6 @@
 package media
 
-import common "../common"
+import work "deps:oplat/work"
 import "core:mem"
 
 // Providers are explicit imports. Applications using only hardware need not
@@ -304,6 +304,10 @@ Session :: struct {
 	take_impl:           proc(session: ^Session, dst: []u8) -> Error,
 	close_impl:          proc(session: ^Session),
 	busy, ended, failed: bool,
+	// The provider's decode_impl, video_impl and drain_impl have sync points
+	// (oplat:work): every lane calls them, and with `skip` set by lane 0 they
+	// take nothing and only pass those points.
+	lanes, skip:         bool,
 }
 
 default_config :: proc(codec: Codec, operation: Operation) -> Config {
@@ -453,15 +457,43 @@ keeps_session :: proc(err: Error) -> bool {
 	return err == .None || err == .Busy || err == .Output_Pending || err == .Output_Too_Small || err == .Out_Of_Memory
 }
 
+// decode, encode_video and drain may be made by every lane of a lane program
+// (oplat:work), each on the same session: lane 0's call is the send, and its
+// result the one that counts. A provider whose sends have sync points sets
+// session.lanes, and then every lane is in its decode_impl, video_impl or
+// drain_impl. When lane 0 has nothing to send (a refused call), it still
+// makes the provider's call, with session.skip set, so that the lanes pass
+// those points together.
+
+@(private)
+skip_send :: proc(session: ^Session, impl: $P, input: $T) {
+	if session == nil || !session.lanes || impl == nil do return
+	session.skip = true
+	impl(session, input)
+	session.skip = false
+}
+
 decode :: proc(session: ^Session, packet: Packet) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if err := begin_call(session, .Decode); err != .None do return err
+	checks :: proc(session: ^Session, packet: Packet) -> Error {
+		if session.decode_impl == nil do return .Unsupported
+		if len(packet.data) == 0 do return .Invalid_Input
+		return refuse_pending(session)
+	}
+	lane, _ := work.lane_here()
+	if lane != 0 {
+		if session != nil && session.lanes && session.decode_impl != nil do session.decode_impl(session, packet)
+		return .None
+	}
+	if err := begin_call(session, .Decode); err != .None {
+		skip_send(session, session == nil ? nil : session.decode_impl, packet)
+		return err
+	}
 	defer session.busy = false
 	context.allocator = session.allocator
-	if session.decode_impl == nil do return .Unsupported
-	if len(packet.data) == 0 do return .Invalid_Input
-	if err := refuse_pending(session); err != .None do return err
+	if err := checks(session, packet); err != .None {
+		skip_send(session, session.decode_impl, packet)
+		return err
+	}
 	err := session.decode_impl(session, packet)
 	// A rejected codec call may have advanced references or completed
 	// outputs. Recovery starts a new session at a random-access point, never
@@ -471,15 +503,27 @@ decode :: proc(session: ^Session, packet: Packet) -> Error {
 }
 
 encode_video :: proc(session: ^Session, frame: Video_Frame) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if err := begin_call(session, .Encode); err != .None do return err
+	checks :: proc(session: ^Session, frame: Video_Frame) -> Error {
+		if is_audio(session.config.codec) || session.video_impl == nil do return .Wrong_Operation
+		if frame.width != session.config.width || frame.height != session.config.height || frame.chroma != session.config.chroma || frame.bit_depth != (session.config.bit_depth == 0 ? 8 : session.config.bit_depth) do return .Invalid_Input
+		validate_frame(frame) or_return
+		return refuse_pending(session)
+	}
+	lane, _ := work.lane_here()
+	if lane != 0 {
+		if session != nil && session.lanes && session.video_impl != nil do session.video_impl(session, frame)
+		return .None
+	}
+	if err := begin_call(session, .Encode); err != .None {
+		skip_send(session, session == nil ? nil : session.video_impl, frame)
+		return err
+	}
 	defer session.busy = false
 	context.allocator = session.allocator
-	if is_audio(session.config.codec) || session.video_impl == nil do return .Wrong_Operation
-	if frame.width != session.config.width || frame.height != session.config.height || frame.chroma != session.config.chroma || frame.bit_depth != (session.config.bit_depth == 0 ? 8 : session.config.bit_depth) do return .Invalid_Input
-	if err := validate_frame(frame); err != .None do return err
-	if err := refuse_pending(session); err != .None do return err
+	if err := checks(session, frame); err != .None {
+		skip_send(session, session.video_impl, frame)
+		return err
+	}
 	err := session.video_impl(session, frame)
 	if err == .Codec_Error || err == .Driver_Error do session.failed = true
 	return err
@@ -501,17 +545,35 @@ encode_audio :: proc(session: ^Session, frame: Audio_Frame) -> Error {
 
 // Ends the input. Receives then give every remaining output, then none.
 drain :: proc(session: ^Session) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if session == nil || session.state == nil do return .Closed
-	if session.busy do return .Busy
-	if session.failed do return .Failed
-	if session.ended do return .None
+	checks :: proc(session: ^Session) -> (err: Error, ended: bool) {
+		if session == nil || session.state == nil do return .Closed, false
+		if session.busy do return .Busy, false
+		if session.failed do return .Failed, false
+		return .None, session.ended
+	}
+	skip :: proc(session: ^Session) {
+		if session == nil || !session.lanes || session.drain_impl == nil do return
+		session.skip = true
+		session.drain_impl(session)
+		session.skip = false
+	}
+	lane, _ := work.lane_here()
+	if lane != 0 {
+		if session != nil && session.lanes && session.drain_impl != nil do session.drain_impl(session)
+		return .None
+	}
+	if err, ended := checks(session); err != .None || ended {
+		skip(session)
+		return err
+	}
 	session.busy = true
 	defer session.busy = false
 	session.error_detail = ""
 	context.allocator = session.allocator
-	if err := refuse_pending(session); err != .None do return err
+	if err := refuse_pending(session); err != .None {
+		skip(session)
+		return err
+	}
 	err := session.drain_impl(session)
 	if err == .None do session.ended = true
 	if !keeps_session(err) do session.failed = true

@@ -52,9 +52,21 @@ main :: proc() {
 	best := max(f64)
 	for _ in 0 ..< max(repeat, 1) {
 		if img.pixels != nil do webp.destroy_image(&img)
-		start := time.now()
-		img, err = webp.decode(data)
-		best = min(best, time.duration_milliseconds(time.since(start)))
+		// Every lane decodes; lane 0 has the image and times it.
+		Decode :: struct {
+			data: []u8,
+			img:  webp.Image,
+			err:  webp.Error,
+			ms:   f64,
+		}
+		d := Decode{data = data}
+		benchmark_support.every_lane(&d, proc(d: ^Decode) {
+			start := time.now()
+			img, err := webp.decode(d.data)
+			if benchmark_support.lane0() do d.img, d.err, d.ms = img, err, time.duration_milliseconds(time.since(start))
+		})
+		img, err = d.img, d.err
+		best = min(best, d.ms)
 		if err != .None do fail("decode:", err)
 	}
 	fmt.printf("%dx%d %s%s%s, %.3f ms%s", img.width, img.height, ft.lossless ? "lossless" : "lossy", ft.has_alpha ? " alpha" : "", ft.animated ? " animated" : "", best, threads > 1 ? fmt.tprintf(" (%d threads)", threads) : "")

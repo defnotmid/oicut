@@ -281,9 +281,9 @@ main :: proc() {
 			for i in 0 ..< frame_size do pixels[i] = h265.Sample(src[i])
 		}
 		if mono {
-			h265.encode_frame(&enc, &pixels[0], nil, nil, width, 0, &out)
+			encode(&enc, &pixels[0], nil, nil, width, 0, &out)
 		} else {
-			h265.encode_frame(
+			encode(
 				&enc,
 				&pixels[0],
 				&pixels[width * height],
@@ -312,7 +312,7 @@ main :: proc() {
 			}
 		}
 	}
-	h265.flush_encoder(&enc, &out)
+	encode(&enc, nil, nil, nil, 0, 0, &out, flush = true)
 
 	if os.write_entire_file(os.args[5], out[:]) != nil {
 		fmt.eprintln("cannot write output")
@@ -325,4 +325,23 @@ main :: proc() {
 		}
 	}
 	fmt.printfln("%d frames, %d bytes", frames, len(out))
+}
+
+// encode_frame, or flush_encoder, on every lane (on_lanes).
+encode :: proc(enc: ^h265.Encoder, y, u, v: [^]h265.Sample, y_stride, c_stride: int, out: ^[dynamic]u8, flush := false) {
+	Call :: struct {
+		enc:                ^h265.Encoder,
+		y, u, v:            [^]h265.Sample,
+		y_stride, c_stride: int,
+		out:                ^[dynamic]u8,
+		flush:              bool,
+	}
+	c := Call{enc, y, u, v, y_stride, c_stride, out, flush}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		if c.flush {
+			h265.flush_encoder(c.enc, c.out)
+		} else {
+			h265.encode_frame(c.enc, c.y, c.u, c.v, c.y_stride, c.c_stride, c.out)
+		}
+	})
 }

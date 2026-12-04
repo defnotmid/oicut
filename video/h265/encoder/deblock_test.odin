@@ -1,6 +1,6 @@
 package h265_encoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import "core:testing"
 
 // Preserve the original CTU raster/band schedule independently of the new
@@ -274,9 +274,14 @@ test_deblock_on_lanes_matches_raster :: proc(t: ^testing.T) {
 			frame: ^Frame,
 		}
 		on := On{enc, &got}
-		common.run_on_lanes(3, proc(data: rawptr) {
+		work.run_lanes(3, proc(data: rawptr) {
 			on := (^On)(data)
+			if lane, _ := work.lane_here(); lane != 0 {
+				follow_sections()
+				return
+			}
 			deblock_frame_on(on.enc, on.frame)
+			end_sections()
 		}, &on)
 		for plane, component in storage.actual do for value, index in plane {
 			if value != storage.expected[component][index] {
@@ -319,9 +324,10 @@ test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
 		before_len := len(out)
 		stop := true
 		c := Call{enc = enc, y = raw_data(y), u = raw_data(u), v = raw_data(v), y_stride = W, c_stride = W / 2, out = &out}
-		common.run_on_lanes(threads, proc(data: rawptr) {
+		work.run_lanes(threads, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.err = encode_frame(c.enc, c.y, c.u, c.v, c.y_stride, c.c_stride, c.out)
+				err := encode_frame(c.enc, c.y, c.u, c.v, c.y_stride, c.c_stride, c.out)
+				if lane, _ := work.lane_here(); lane == 0 do c.err = err
 			}, &c, &stop)
 		testing.expect_value(t, c.err, Error.Stopped)
 		testing.expect_value(t, len(out), before_len)
@@ -331,11 +337,75 @@ test_stop_marks_encoder_stopped :: proc(t: ^testing.T) {
 
 		if threads == 1 {
 			dc := Call{enc = enc}
-			common.run_on_lanes(threads, proc(data: rawptr) {
+			work.run_lanes(threads, proc(data: rawptr) {
 					c := (^Call)(data)
 					if deblock_frame_on(c.enc, &c.enc.rec) do c.err = .Stopped
 				}, &dc, &stop)
 			testing.expect_value(t, dc.err, Error.Stopped)
+		}
+	}
+}
+
+// A hierarchical group codes several pictures in one call, or none, and a
+// flush the rest: the lanes follow each, and the stream is the one-lane one.
+// Lane 0 with no encoder or no luma leaves no lane waiting.
+@(test)
+test_hierarchical_on_lanes :: proc(t: ^testing.T) {
+	Call :: struct {
+		enc:     ^Encoder,
+		y, u, v: [^]Sample,
+		out:     ^[dynamic]u8,
+		flush:   bool,
+		err:     Error,
+	}
+	W, H :: 128, 128
+	on :: proc(lanes: int, c: ^Call) -> Error {
+		work.run_lanes(lanes, proc(data: rawptr) {
+			c := (^Call)(data)
+			err: Error
+			if c.flush {
+				err = flush_encoder(c.enc, c.out)
+			} else {
+				err = encode_frame(c.enc, c.y, c.u, c.v, W, W / 2, c.out)
+			}
+			if lane, _ := work.lane_here(); lane == 0 do c.err = err
+		}, c)
+		return c.err
+	}
+	y := make([]Sample, W * H)
+	u := make([]Sample, (W / 2) * (H / 2))
+	v := make([]Sample, (W / 2) * (H / 2))
+	defer {delete(y); delete(u); delete(v)}
+	want: [dynamic]u8
+	defer delete(want)
+	enc := new(Encoder)
+	defer free(enc)
+	for lanes in ([?]int{1, 2, 4, 8}) {
+		enc^ = {}
+		init_encoder(enc, Config{width = W, height = H, bit_depth = 8, qp = 26, deblock = true, sao = true, tiles_cols = 2, tiles_rows = 2, hierarchical = true})
+		defer destroy_encoder(enc)
+		out: [dynamic]u8
+		defer delete(out)
+		c := Call{enc = enc, y = raw_data(y), u = raw_data(u), v = raw_data(v), out = &out}
+		for f in 0 ..< 7 {
+			for &p, i in y do p = Sample((i * 7 + i / W * 3 + f * 11) & 255)
+			for &p, i in u do p = Sample((i * 5 + f * 3 + 120) & 255)
+			for &p, i in v do p = Sample((i * 3 + f * 5 + 130) & 255)
+			testing.expect_value(t, on(lanes, &c), Error.None)
+			if f == 2 {
+				refused := Call{out = &out}
+				testing.expect_value(t, on(lanes, &refused), Error.None)
+				refused = {enc = enc, out = &out}
+				testing.expect_value(t, on(lanes, &refused), Error.None)
+			}
+		}
+		c.flush = true
+		testing.expect_value(t, on(lanes, &c), Error.None)
+		testing.expect(t, len(out) > 0)
+		if lanes == 1 {
+			append(&want, ..out[:])
+		} else {
+			testing.expect(t, string(out[:]) == string(want[:]), "the stream differs from the one-lane stream")
 		}
 	}
 }

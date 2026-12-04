@@ -7,7 +7,6 @@ package av1_decoder
 // `video/av1/encoder`.
 
 import work "deps:oplat/work"
-import common "../../../common"
 import av1 "../"
 import "base:intrinsics"
 import "core:mem"
@@ -389,50 +388,138 @@ make_picture :: proc(
 // Decodes one packet (an AV1 temporal unit or sequence of OBUs). Returns the
 // last shown frame in the packet, or `shown == false` if the packet contains
 // only hidden reference frames or header OBUs.
+//
+// Every lane of a lane program may make the call, on the same decoder: lane
+// 0 parses and returns the picture, and all decode the tiles. What the other
+// lanes pass as `data` is not read, and they get no picture. Lane 0 with no
+// data only passes the sync point.
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (pic: Picture, shown: bool, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if len(data) == 0 do return {}, false, .Invalid_Data
-	saved_parser := d.parser
-	saved_mask: u8
-	defer if err != .None {
-		d.parser = saved_parser
-		rollback_ref_slots(d, saved_mask)
-		pic, shown = {}, false
-	} else if saved_mask != 0 {
-		commit_ref_slots(d, saved_mask)
-	}
-	av1.parse_temporal_unit(&d.parser, data, &d.parsed_frames, &d.parsed_tiles) or_return
-
-	for &fr, fi in d.parsed_frames {
-		h := &fr.header
-		save_mask := fi + 1 < len(d.parsed_frames) ? &saved_mask : nil
-		if h.show_existing_frame {
+	// Lane 0: the shown existing frames from parsed frame `fi` up to the
+	// next coded frame, or the end.
+	show_existing :: proc(d: ^Decoder, fi: ^int, saved_mask: ^u8, pic: ^Picture, shown: ^bool) -> Error {
+		for fi^ < len(d.parsed_frames) {
+			h := &d.parsed_frames[fi^].header
+			if !h.show_existing_frame do break
 			idx := h.frame_to_show_map_idx
 			slot := &d.ref_slots[idx]
-			if slot.buf == nil do return {}, false, .Invalid_Data
-			pic = make_picture(d, slot.buf, h.render_width, h.render_height, &h.film_grain)
-			shown = true
+			if slot.buf == nil do return .Invalid_Data
+			pic^ = make_picture(d, slot.buf, h.render_width, h.render_height, &h.film_grain)
+			shown^ = true
 			if h.frame_type == .Key {
 				// Section 7.21 + 7.20: refresh all 8 reference slots from `idx`.
 				av1.load_cdfs(&d.cdfs, &slot.cdfs)
-				update_ref_slots_from_existing(d, int(idx), save_mask)
+				update_ref_slots_from_existing(d, int(idx), fi^ + 1 < len(d.parsed_frames) ? saved_mask : nil)
 			}
-			continue
+			fi^ += 1
 		}
-
-		defer if d.cur != nil {
-			release_buffer(d, d.cur)
-			d.cur = nil
-		}
-		decode_frame(d, h, data, fr.tiles) or_return
-		if h.show_frame {
-			pic = make_picture(d, d.cur, h.render_width, h.render_height, &h.film_grain)
-			shown = true
-		}
-		update_ref_slots(d, h, save_mask)
+		return .None
 	}
+	lane, _ := work.lane_here()
+	saved_parser: av1.Parser = ---
+	saved_mask: u8
+	parsed := false
+	fi := 0
+	if lane == 0 {
+		if len(data) == 0 {
+			err = .Invalid_Data
+		} else {
+			saved_parser = d.parser
+			parsed = true
+			err = av1.parse_temporal_unit(&d.parser, data, &d.parsed_frames, &d.parsed_tiles)
+		}
+	}
+	// Each coded frame in turn: lane 0 hands the lanes its tiles, or none
+	// when there is no further frame, and says with a frame whether it is
+	// the last.
+	for {
+		batch: Tile_Batch
+		plan: Frame_Plan
+		if lane == 0 && err == .None {
+			err = show_existing(d, &fi, &saved_mask, &pic, &shown)
+			if err == .None && fi < len(d.parsed_frames) {
+				fr := &d.parsed_frames[fi]
+				err = begin_frame(d, &fr.header, data, fr.tiles, &batch)
+				if err == .None {
+					plan = {tiles = &batch, last = true}
+					for later in d.parsed_frames[fi + 1:] do if !later.header.show_existing_frame do plan.last = false
+				} else {
+					release_current(d)
+				}
+			}
+		}
+		work.lane_broadcast(&plan)
+		b := plan.tiles
+		if b == nil do break
+		for !work.stopped() {
+			tile_num := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+			if tile_num >= len(b.tiles) do break
+			tile := b.tiles[tile_num]
+			t_end := int(tile.offset) + int(tile.size)
+			if t_end > len(b.data) {
+				sync.atomic_store(&b.err, Error.Invalid_Data)
+				break
+			}
+			cdfs := b.shared || tile_num == b.ctx_tile ? &b.d.cdfs : &b.d.tile_cdfs[tile_num]
+			t_err := decode_tile(b.d, b.h, tile_num, b.data[tile.offset:t_end], cdfs)
+			if t_err != .None {
+				sync.atomic_store(&b.err, t_err)
+			}
+		}
+		work.lane_sync()
+		if lane == 0 {
+			h := &d.parsed_frames[fi].header
+			err = end_frame(d, h, &batch)
+			if err == .None {
+				if h.show_frame {
+					pic = make_picture(d, d.cur, h.render_width, h.render_height, &h.film_grain)
+					shown = true
+				}
+				update_ref_slots(d, h, fi + 1 < len(d.parsed_frames) ? &saved_mask : nil)
+			}
+			release_current(d)
+			fi += 1
+		}
+		if plan.last do break
+	}
+	if lane != 0 do return {}, false, .None
+	// The frames shown after the last coded one.
+	if err == .None do err = show_existing(d, &fi, &saved_mask, &pic, &shown)
+	if err != .None {
+		if parsed {
+			d.parser = saved_parser
+			rollback_ref_slots(d, saved_mask)
+		}
+		return {}, false, err
+	}
+	if saved_mask != 0 do commit_ref_slots(d, saved_mask)
 	return pic, shown, .None
+}
+
+// What lane 0 has for the lanes: a coded frame's tiles, or none.
+@(private)
+Frame_Plan :: struct {
+	tiles: ^Tile_Batch,
+	last:  bool, // the packet's last coded frame
+}
+
+// A frame's tiles, which the lanes claim.
+@(private)
+Tile_Batch :: struct {
+	d:        ^Decoder,
+	h:        ^av1.Frame_Header,
+	data:     []u8,
+	tiles:    []av1.Tile,
+	shared:   bool,
+	ctx_tile: int,
+	next:     int, // atomic: the next tile to claim
+	err:      Error, // atomic
+}
+
+@(private)
+release_current :: proc(d: ^Decoder) {
+	if d.cur == nil do return
+	release_buffer(d, d.cur)
+	d.cur = nil
 }
 
 @(private)
@@ -602,8 +689,10 @@ get_qindex :: #force_inline proc "contextless" (
 	return clamp(seg_qindex, 0, 255)
 }
 
+// Lane 0's part of a coded frame before its tiles: the frame's state, its
+// buffer, and the tiles' batch.
 @(private)
-decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1.Tile) -> Error {
+begin_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1.Tile, b: ^Tile_Batch) -> Error {
 	s := &d.parser.sequence
 	c := &s.color
 
@@ -747,36 +836,13 @@ decode_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, data: []u8, tiles: []av1
 			}
 		}
 	}
+	b^ = {d = d, h = h, data = data, tiles = tiles, shared = shared, ctx_tile = ctx_tile}
+	return .None
+}
 
-	Batch :: struct {
-		d:        ^Decoder,
-		h:        ^av1.Frame_Header,
-		data:     []u8,
-		tiles:    []av1.Tile,
-		shared:   bool,
-		ctx_tile: int,
-		next:     int,
-		err:      Error,
-	}
-	b := Batch{d = d, h = h, data = data, tiles = tiles, shared = shared, ctx_tile = ctx_tile}
-	common.lanes_run(num_tiles, proc(ctx: rawptr) {
-		b := (^Batch)(ctx)
-		for !work.stopped() {
-			tile_num := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
-			if tile_num >= len(b.tiles) do return
-			tile := b.tiles[tile_num]
-			t_end := int(tile.offset) + int(tile.size)
-			if t_end > len(b.data) {
-				sync.atomic_store(&b.err, Error.Invalid_Data)
-				return
-			}
-			cdfs := b.shared || tile_num == b.ctx_tile ? &b.d.cdfs : &b.d.tile_cdfs[tile_num]
-			t_err := decode_tile(b.d, b.h, tile_num, b.data[tile.offset:t_end], cdfs)
-			if t_err != .None {
-				sync.atomic_store(&b.err, t_err)
-			}
-		}
-	}, &b)
+// Lane 0's part of a frame after its tiles.
+@(private)
+end_frame :: proc(d: ^Decoder, h: ^av1.Frame_Header, b: ^Tile_Batch) -> Error {
 	if b.err != .None do return b.err
 	// As on an error, the references stay as they were.
 	if work.stopped() do return .Stopped

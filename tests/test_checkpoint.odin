@@ -37,7 +37,7 @@ main :: proc() {
 		points: [2]avc_enc.Encoder_Checkpoint_Handle
 		for f in 0 ..< 270 {
 			fill(&src, f)
-			assert(avc_enc.encode_frame(&st, src.y, src.u, src.v, src.y_stride, src.uv_stride, f % gop == 0, &out) == .None)
+			assert(encode(&st, src.y, src.u, src.v, src.y_stride, src.uv_stride, f % gop == 0, &out) == .None)
 			if f == 9 || f == 260 {
 				point, err := avc_enc.capture_encoder_checkpoint(&st)
 				assert(err == .None)
@@ -55,7 +55,7 @@ main :: proc() {
 			// An interrupted IDR must not discard references or append SPS/PPS.
 			fill(&src, 99)
 			assert(avc_enc.begin_encode_frame(&st, src.y, src.u, src.v, src.y_stride, src.uv_stride, true) == .None)
-			_, err := avc_enc.advance_encode_frame(&st, 1)
+			_, err := advance(&st, 1)
 			assert(err == .None)
 			assert(avc_enc.commit_encode_frame(&st, &out) != .None)
 			avc_enc.cancel_encode_frame(&st)
@@ -64,7 +64,7 @@ main :: proc() {
 				fill(&src, f)
 				assert(avc_enc.begin_encode_frame(&st, src.y, src.u, src.v, src.y_stride, src.uv_stride, f % gop == 0) == .None)
 				for {
-					ready, step_err := avc_enc.advance_encode_frame(&st, 1 + f % 3)
+					ready, step_err := advance(&st, 1 + f % 3)
 					assert(step_err == .None)
 					if ready do break
 				}
@@ -98,7 +98,7 @@ main :: proc() {
 	for frame in 0 ..< 22 {
 		fill(&src, frame)
 		assert(
-			avc_enc.encode_frame(
+			encode(
 				&a,
 				src.y,
 				src.u,
@@ -117,7 +117,7 @@ main :: proc() {
 		}
 		if frame >= 10 do fill(&src, frame + 31)
 		assert(
-			avc_enc.encode_frame(
+			encode(
 				&b,
 				src.y,
 				src.u,
@@ -138,7 +138,7 @@ main :: proc() {
 	for frame in 10 ..< 22 {
 		fill(&src, frame + 31)
 		assert(
-			avc_enc.encode_frame(
+			encode(
 				&a,
 				src.y,
 				src.u,
@@ -155,4 +155,38 @@ main :: proc() {
 	fmt.println(
 		"[SUCCESS] changed-source replay equals uninterrupted encode, capacity/config/owner validation",
 	)
+}
+
+// encode_frame on every lane (on_lanes); lane 0's result.
+encode :: proc(st: ^avc_enc.Encoder_State, y, u, v: [^]u8, y_stride, uv_stride: int, idr: bool, out: ^[dynamic]u8) -> avc_enc.Error {
+	Call :: struct {
+		st:                  ^avc_enc.Encoder_State,
+		y, u, v:             [^]u8,
+		y_stride, uv_stride: int,
+		idr:                 bool,
+		out:                 ^[dynamic]u8,
+		err:                 avc_enc.Error,
+	}
+	c := Call{st, y, u, v, y_stride, uv_stride, idr, out, .None}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		err := avc_enc.encode_frame(c.st, c.y, c.u, c.v, c.y_stride, c.uv_stride, c.idr, c.out)
+		if benchmark_support.lane0() do c.err = err
+	})
+	return c.err
+}
+
+// advance_encode_frame on every lane; lane 0's result.
+advance :: proc(st: ^avc_enc.Encoder_State, macroblocks: int) -> (bool, avc_enc.Error) {
+	Call :: struct {
+		st:          ^avc_enc.Encoder_State,
+		macroblocks: int,
+		ready:       bool,
+		err:         avc_enc.Error,
+	}
+	c := Call{st, macroblocks, false, .None}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		ready, err := avc_enc.advance_encode_frame(c.st, c.macroblocks)
+		if benchmark_support.lane0() do c.ready, c.err = ready, err
+	})
+	return c.ready, c.err
 }

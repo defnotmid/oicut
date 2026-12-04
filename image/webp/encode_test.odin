@@ -1,6 +1,6 @@
 package webp
 
-import common "../../common"
+import work "deps:oplat/work"
 import "core:slice"
 import "core:testing"
 
@@ -43,15 +43,19 @@ On_Lanes :: struct {
 	err:   Error,
 }
 
-// Encodes on that many lanes, as a caller inside a lane program would.
+// Encodes on that many lanes, every lane making the call as in a lane
+// program; lane 0's result is the one kept.
 encode_on_lanes :: proc(lanes: int, c: ^On_Lanes) {
-	common.run_on_lanes(lanes, proc(p: rawptr) {
+	work.run_lanes(lanes, proc(p: rawptr) {
 		c := (^On_Lanes)(p)
+		data: []u8
+		err: Error
 		if c.lossy {
-			c.data, c.err = encode_lossy(c.px, c.w, c.h, 75)
+			data, err = encode_lossy(c.px, c.w, c.h, 75)
 		} else {
-			c.data, c.err = encode(c.px, c.w, c.h)
+			data, err = encode(c.px, c.w, c.h)
 		}
+		if lane, _ := work.lane_here(); lane == 0 do c.data, c.err = data, err
 	}, c)
 }
 
@@ -460,7 +464,7 @@ vp8_simd_kernels_match_scalar :: proc(t: ^testing.T) {
 }
 
 @(test)
-stop_on_one_lane :: proc(t: ^testing.T) {
+stop_on_lanes :: proc(t: ^testing.T) {
 	Call :: struct {
 		px:        []u8,
 		encoded:   []u8,
@@ -472,7 +476,7 @@ stop_on_one_lane :: proc(t: ^testing.T) {
 	run_stopped :: proc(c: ^Call, call: proc(data: rawptr)) {
 		// One lane, and several: a stop must not leave a lane waiting.
 		stop := true
-		for lanes in ([?]int{1, 2, 4, 8}) do common.run_on_lanes(lanes, call, c, &stop)
+		for lanes in ([?]int{1, 2, 4, 8}) do work.run_lanes(lanes, call, c, &stop)
 	}
 
 	// Lossy encode (mb_h == 1 and mb_h > 1) and decode (height < 64 and height >= 64).
@@ -488,10 +492,9 @@ stop_on_one_lane :: proc(t: ^testing.T) {
 			c := (^Call)(data)
 			out, e := encode_lossy(c.px, c.w, c.h, 75)
 			delete(out)
-			c.enc_err = e
 			img, de := decode(c.encoded)
 			destroy_image(&img)
-			c.dec_err = de
+			if lane, _ := work.lane_here(); lane == 0 do c.enc_err, c.dec_err = e, de
 		})
 		testing.expect_value(t, c.enc_err, Error.Stopped)
 		testing.expect_value(t, c.dec_err, Error.Stopped)
@@ -506,8 +509,47 @@ stop_on_one_lane :: proc(t: ^testing.T) {
 			c := (^Call)(data)
 			out, e := encode(c.px, c.w, c.h)
 			delete(out)
-			c.enc_err = e
+			if lane, _ := work.lane_here(); lane == 0 do c.enc_err = e
 		})
 		testing.expect_value(t, c.enc_err, Error.Stopped)
+	}
+}
+
+// An error on lane 0 leaves no lane waiting: every lane makes the call, and
+// all return.
+@(test)
+errors_on_lanes :: proc(t: ^testing.T) {
+	Call :: struct {
+		px:      []u8,
+		bad:     []u8,
+		errs:    [6]Error,
+	}
+	px := picture(0, 80, 80)
+	defer delete(px)
+	good, gerr := encode_lossy(px, 80, 80, 75)
+	testing.expect_value(t, gerr, Error.None)
+	defer delete(good)
+	c := Call{px = px, bad = good[:len(good) / 2]}
+	for lanes in ([?]int{1, 2, 4, 8}) {
+		c.errs = {}
+		work.run_lanes(lanes, proc(data: rawptr) {
+			c := (^Call)(data)
+			errs: [6]Error
+			out: []u8
+			img: Image
+			img, errs[0] = decode(c.bad) // truncated
+			destroy_image(&img)
+			img, errs[1] = decode(nil)
+			destroy_image(&img)
+			errs[2] = decode_into(c.bad, nil)
+			out, errs[3] = encode(c.px, 0, 80)
+			delete(out)
+			out, errs[4] = encode_lossy(c.px, 80, 80, 101)
+			delete(out)
+			out, errs[5] = encode_lossy(c.px, 80, 81, 75) // too few pixels
+			delete(out)
+			if lane, _ := work.lane_here(); lane == 0 do c.errs = errs
+		}, &c)
+		for e in c.errs do testing.expect(t, e != .None)
 	}
 }

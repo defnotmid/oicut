@@ -1,7 +1,7 @@
 package video
 
+import "base:intrinsics"
 import work "deps:oplat/work"
-import common "../common"
 import media "../media"
 
 // A frame's decoded planar samples in the caller's destination buffer, with
@@ -33,31 +33,34 @@ Planar :: struct {
 // bands on the caller's lanes. `dst` must not overlap `src`. stopped: a stop (oplat:work)
 // left `dst` part converted.
 planar_to_rgba :: proc(p: Planar, src: []u8, #no_alias dst: []u8, premultiplied := false) -> (stopped: bool) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	job := Convert_Job {
-		frame = {
-			width        = p.width,
-			height       = p.height,
-			bit_depth    = p.bit_depth,
-			storage_bits = p.storage_bits,
-			chroma       = p.chroma,
-		},
-		dst = dst,
-	}
-	for i in 0 ..< (p.chroma == .Monochrome ? 1 : 3) {
-		job.frame.planes[i] = {src[p.offsets[i]:], p.strides[i]}
-	}
-	alpha := Alpha_Plane {
-		data        = p.alpha_stride != 0 ? src[p.alpha_offset:] : nil,
-		stride      = p.alpha_stride,
-		premultiply = premultiplied,
-	}
-	set_alpha(&job, alpha, p.alpha_premultiplied)
+	lane, _ := work.lane_here()
+	job: Convert_Job
 	cache: Conversion_Cache
-	defer free(cache.tone)
-	prepare_conversion(&cache, &job, p.color)
-	return run_bands(&job)
+	if lane == 0 {
+		job = {
+			frame = {
+				width        = p.width,
+				height       = p.height,
+				bit_depth    = p.bit_depth,
+				storage_bits = p.storage_bits,
+				chroma       = p.chroma,
+			},
+			dst = dst,
+		}
+		for i in 0 ..< (p.chroma == .Monochrome ? 1 : 3) {
+			job.frame.planes[i] = {src[p.offsets[i]:], p.strides[i]}
+		}
+		alpha := Alpha_Plane {
+			data        = p.alpha_stride != 0 ? src[p.alpha_offset:] : nil,
+			stride      = p.alpha_stride,
+			premultiply = premultiplied,
+		}
+		set_alpha(&job, alpha, p.alpha_premultiplied)
+		prepare_conversion(&cache, &job, p.color)
+	}
+	stopped = run_bands(lane == 0 ? &job : nil)
+	if lane == 0 do free(cache.tone)
+	return
 }
 
 // Coefficients or a tone map, rebuilt when the colour or depth changes.
@@ -109,10 +112,22 @@ prepare_conversion :: proc(c: ^Conversion_Cache, job: ^Convert_Job, color: media
 	job.coefficients = &c.coefficients
 }
 
+// Every lane claims bands of the job lane 0 has, which is none if it passes
+// nil; what the other lanes pass is not read. stopped is for lane 0.
 @(private)
 run_bands :: proc(job: ^Convert_Job) -> (stopped: bool) {
-	bands := (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
-	job.bands, job.next = bands, 0
-	common.lanes_run(bands, convert_bands, job)
+	job := job
+	if job != nil {
+		job.bands = (job.frame.height + CONVERT_BAND - 1) / CONVERT_BAND
+		job.next = 0
+	}
+	work.lane_broadcast(&job)
+	if job == nil do return false
+	for !work.stopped() {
+		band := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
+		if band >= job.bands do break
+		convert_band(job, band)
+	}
+	work.lane_sync()
 	return work.stopped()
 }

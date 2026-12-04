@@ -1,6 +1,6 @@
 package webp
 
-import common "../../common"
+import work "deps:oplat/work"
 import "base:intrinsics"
 import "core:os"
 
@@ -28,42 +28,47 @@ import "core:os"
 MAX_ENCODE_SIZE :: 16384
 
 encode :: proc(pixels: []u8, width, height: int, allocator := context.allocator) -> (data: []u8, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if !encodable(pixels, width, height) do return nil, .Invalid
+	lane, _ := work.lane_here()
 	e: Lossless_Encoder
-	defer destroy_lossless_encoder(&e)
-	init_lossless_encoder(&e, allocator) or_return
-	out := &e.w.out
-	if _, oom := append(out, "RIFF\x00\x00\x00\x00WEBP"); oom != nil do return nil, .Out_Of_Memory
-	write_vp8l_chunk(&e, pixels, width * 4, width, height) or_return
-	put_u32(out[4:], u32(len(out) - 8))
+	defer if lane == 0 do destroy_lossless_encoder(&e)
+	if lane == 0 {
+		if !encodable(pixels, width, height) do err = .Invalid
+		if err == .None do err = init_lossless_encoder(&e, allocator)
+		if err == .None {
+			if _, oom := append(&e.w.out, "RIFF\x00\x00\x00\x00WEBP"); oom != nil do err = .Out_Of_Memory
+		}
+	}
+	err = write_vp8l_chunk(&e, pixels, width * 4, width, height, err)
+	if lane != 0 || err != .None do return nil, err
+	put_u32(e.w.out[4:], u32(len(e.w.out) - 8))
 	return take_output(&e)
 }
 
 write_file :: proc(path: string, pixels: []u8, width, height: int) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
+	lane, _ := work.lane_here()
 	data := encode(pixels, width, height) or_return
+	if lane != 0 do return .None
 	defer delete(data)
 	return os.write_entire_file(path, data) == nil ? .None : .Invalid
 }
 
 encode_lossy :: proc(pixels: []u8, width, height: int, quality := 75, allocator := context.allocator) -> (data: []u8, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if !lossy_encodable(pixels, width, height, quality) do return nil, .Invalid
+	lane, _ := work.lane_here()
 	e: Lossy_Encoder
-	defer destroy_lossy_encoder(&e)
-	init_lossy_encoder(&e, allocator) or_return
-	write_lossy_still(&e, pixels, width * 4, width, height, quality) or_return
+	defer if lane == 0 do destroy_lossy_encoder(&e)
+	if lane == 0 {
+		if !lossy_encodable(pixels, width, height, quality) do err = .Invalid
+		if err == .None do err = init_lossy_encoder(&e, allocator)
+	}
+	err = write_lossy_still(&e, pixels, width * 4, width, height, quality, err)
+	if lane != 0 || err != .None do return nil, err
 	return take_lossy_output(&e)
 }
 
 write_lossy_file :: proc(path: string, pixels: []u8, width, height: int, quality := 75) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
+	lane, _ := work.lane_here()
 	data := encode_lossy(pixels, width, height, quality) or_return
+	if lane != 0 do return .None
 	defer delete(data)
 	return os.write_entire_file(path, data) == nil ? .None : .Invalid
 }
@@ -112,28 +117,33 @@ destroy_animation_writer :: proc(w: ^Animation_Writer) {
 // Adds the canvas's next state, shown for `duration` milliseconds. Stored is
 // the rectangle that differs from the frame before, overwriting it.
 write_frame :: proc(w: ^Animation_Writer, pixels: []u8, duration: int) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if !encodable(pixels, w.width, w.height) || duration < 0 || duration > 0xffffff do return .Invalid
-	x0, y0, x1, y1 := 0, 0, w.width, w.height
-	if w.frames > 0 && !w.prev_lossy {
-		x0, y0, x1, y1 = changed_rectangle(pixels, w.previous, w.width, w.height)
-		x0 &~= 1 // frame offsets are stored halved
-		y0 &~= 1
+	// Lane 0's part before the chunk: the changed rectangle and its header.
+	begin :: proc(w: ^Animation_Writer, pixels: []u8, duration: int) -> (x0, y0, x1, y1, start: int, err: Error) {
+		if !encodable(pixels, w.width, w.height) || duration < 0 || duration > 0xffffff do return 0, 0, 0, 0, 0, .Invalid
+		x0, y0, x1, y1 = 0, 0, w.width, w.height
+		if w.frames > 0 && !w.prev_lossy {
+			x0, y0, x1, y1 = changed_rectangle(pixels, w.previous, w.width, w.height)
+			x0 &~= 1 // frame offsets are stored halved
+			y0 &~= 1
+		}
+		out := &w.encoder.w.out
+		start = len(out)
+		header := anmf_header(x0, y0, x1 - x0, y1 - y0, duration)
+		if _, e := append(out, ..header[:]); e != nil do return x0, y0, x1, y1, start, .Out_Of_Memory
+		return
 	}
-	out := &w.encoder.w.out
-	header := [24]u8{}
-	copy(header[:], "ANMF")
-	put_u24(header[8:], u32(x0 / 2))
-	put_u24(header[11:], u32(y0 / 2))
-	put_u24(header[14:], u32(x1 - x0 - 1))
-	put_u24(header[17:], u32(y1 - y0 - 1))
-	put_u24(header[20:], u32(duration))
-	header[23] = 0x02 // do not blend, do not dispose
-	start := len(out)
-	if _, e := append(out, ..header[:]); e != nil do return .Out_Of_Memory
+	lane, _ := work.lane_here()
+	x0, y0, x1, y1, start: int
+	err: Error
 	stride := w.width * 4
-	write_vp8l_chunk(&w.encoder, pixels[y0 * stride + x0 * 4:], stride, x1 - x0, y1 - y0) or_return
+	rect: []u8
+	if lane == 0 {
+		x0, y0, x1, y1, start, err = begin(w, pixels, duration)
+		if err == .None do rect = pixels[y0 * stride + x0 * 4:]
+	}
+	err = write_vp8l_chunk(&w.encoder, rect, stride, x1 - x0, y1 - y0, err)
+	if lane != 0 || err != .None do return err
+	out := &w.encoder.w.out
 	put_u32(out[start + 4:], u32(len(out) - start - 8))
 	for y in y0 ..< y1 do copy(w.previous[y * stride + x0 * 4:][:(x1 - x0) * 4], pixels[y * stride + x0 * 4:])
 	w.has_alpha ||= w.encoder.has_alpha
@@ -142,36 +152,57 @@ write_frame :: proc(w: ^Animation_Writer, pixels: []u8, duration: int) -> Error 
 	return .None
 }
 
+// An ANMF chunk's header, its size left for the end: the frame's rectangle
+// (offsets stored halved) and duration, not blended and not disposed.
+@(private)
+anmf_header :: proc(x, y, width, height, duration: int) -> (header: [24]u8) {
+	copy(header[:], "ANMF")
+	put_u24(header[8:], u32(x / 2))
+	put_u24(header[11:], u32(y / 2))
+	put_u24(header[14:], u32(width - 1))
+	put_u24(header[17:], u32(height - 1))
+	put_u24(header[20:], u32(duration))
+	header[23] = 0x02
+	return
+}
+
 // Adds a lossy VP8 (+ ALPH when non-opaque) frame for `duration` milliseconds.
 write_lossy_frame :: proc(w: ^Animation_Writer, pixels: []u8, duration: int, quality := 75) -> Error {
-	if !encodable(pixels, w.width, w.height) || duration < 0 || duration > 0xffffff || quality < 0 || quality > 100 do return .Invalid
-	x0, y0, x1, y1 := 0, 0, w.width, w.height
-	if w.frames > 0 {
-		x0, y0, x1, y1 = changed_rectangle(pixels, w.previous, w.width, w.height)
-		x0 &~= 1
-		y0 &~= 1
-		x1 = min((x1 + 1) &~ 1, w.width)
-		y1 = min((y1 + 1) &~ 1, w.height)
+	// Lane 0's part before the frame: the changed rectangle and its header.
+	begin :: proc(w: ^Animation_Writer, pixels: []u8, duration, quality: int) -> (x0, y0, x1, y1, start: int, err: Error) {
+		if !encodable(pixels, w.width, w.height) || duration < 0 || duration > 0xffffff || quality < 0 || quality > 100 do return 0, 0, 0, 0, 0, .Invalid
+		x0, y0, x1, y1 = 0, 0, w.width, w.height
+		if w.frames > 0 {
+			x0, y0, x1, y1 = changed_rectangle(pixels, w.previous, w.width, w.height)
+			x0 &~= 1
+			y0 &~= 1
+			x1 = min((x1 + 1) &~ 1, w.width)
+			y1 = min((y1 + 1) &~ 1, w.height)
+		}
+		if x1 - x0 > MAX_LOSSY_SIZE || y1 - y0 > MAX_LOSSY_SIZE do return x0, y0, x1, y1, 0, .Invalid
+		if !w.lossy_ready {
+			if e := init_lossy_encoder(&w.lossy, w.encoder.w.out.allocator); e != .None do return x0, y0, x1, y1, 0, e
+			w.lossy_ready = true
+		}
+		out := &w.encoder.w.out
+		start = len(out)
+		header := anmf_header(x0, y0, x1 - x0, y1 - y0, duration)
+		if _, e := append(out, ..header[:]); e != nil do return x0, y0, x1, y1, start, .Out_Of_Memory
+		return
+	}
+	lane, _ := work.lane_here()
+	x0, y0, x1, y1, start: int
+	err: Error
+	stride := w.width * 4
+	rect: []u8
+	if lane == 0 {
+		x0, y0, x1, y1, start, err = begin(w, pixels, duration, quality)
+		if err == .None do rect = pixels[y0 * stride + x0 * 4:]
 	}
 	fw, fh := x1 - x0, y1 - y0
-	if fw > MAX_LOSSY_SIZE || fh > MAX_LOSSY_SIZE do return .Invalid
-	if !w.lossy_ready {
-		init_lossy_encoder(&w.lossy, w.encoder.w.out.allocator) or_return
-		w.lossy_ready = true
-	}
 	out := &w.encoder.w.out
-	header := [24]u8{}
-	copy(header[:], "ANMF")
-	put_u24(header[8:], u32(x0 / 2))
-	put_u24(header[11:], u32(y0 / 2))
-	put_u24(header[14:], u32(fw - 1))
-	put_u24(header[17:], u32(fh - 1))
-	put_u24(header[20:], u32(duration))
-	header[23] = 0x02 // do not blend, do not dispose
-	start := len(out)
-	if _, e := append(out, ..header[:]); e != nil do return .Out_Of_Memory
-	stride := w.width * 4
-	write_lossy_anmf(&w.lossy, out, pixels[y0 * stride + x0 * 4:], stride, fw, fh, quality) or_return
+	err = write_lossy_anmf(&w.lossy, out, rect, stride, fw, fh, quality, err)
+	if lane != 0 || err != .None do return err
 	put_u32(out[start + 4:], u32(len(out) - start - 8))
 	for y in y0 ..< y1 do copy(w.previous[y * stride + x0 * 4:][:(fw * 4)], pixels[y * stride + x0 * 4:])
 	w.has_alpha ||= w.lossy.has_alpha
@@ -223,13 +254,20 @@ changed_rectangle :: proc(a, b: []u8, width, height: int) -> (x0, y0, x1, y1: in
 	return
 }
 
-// Appends a VP8L chunk, padded to an even size.
+// Appends a VP8L chunk, padded to an even size. Every lane calls it; `prior`
+// is lane 0's error so far, with which it only passes the sync point.
 @(private)
-write_vp8l_chunk :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int) -> Error {
+write_vp8l_chunk :: proc(e: ^Lossless_Encoder, rgba: []u8, stride, width, height: int, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prior
+	start: int
+	if lane == 0 && err == .None {
+		if _, oom := append(&e.w.out, "VP8L\x00\x00\x00\x00"); oom != nil do err = .Out_Of_Memory
+		start = len(e.w.out)
+	}
+	err = encode_vp8l(e, rgba, stride, width, height, err)
+	if lane != 0 || err != .None do return err
 	out := &e.w.out
-	if _, oom := append(out, "VP8L\x00\x00\x00\x00"); oom != nil do return .Out_Of_Memory
-	start := len(out)
-	encode_vp8l(e, rgba, stride, width, height) or_return
 	size := len(out) - start
 	put_u32(out[start - 4:], u32(size))
 	if size & 1 == 1 {

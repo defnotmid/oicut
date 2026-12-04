@@ -1,6 +1,6 @@
 package av1_decoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import av1 "../"
 import "core:encoding/endian"
 import "core:fmt"
@@ -393,11 +393,18 @@ stop_in_multiframe_tu_second_frame :: proc(t: ^testing.T) {
 
 				stop := false
 				c := Call{d = cut, hook = &hook, tu = tu, start_all = len(cut.all_buffers), stop = &stop}
-				common.run_on_lanes(max(threads, 1), proc(ctx: rawptr) {
+				work.run_lanes(max(threads, 1), proc(ctx: rawptr) {
 						c := (^Call)(ctx)
-						c.hook^ = {backing = context.allocator, d = c.d, start_all = c.start_all, stop = c.stop}
-						context.allocator = mem.Allocator{procedure = hook_proc, data = c.hook}
-						_, c.shown, c.err = decode_packet(c.d, c.tu)
+						lane, _ := work.lane_here()
+						// Lane 0 allocates the frames' buffers, through the hook.
+						allocator := context.allocator
+						if lane == 0 {
+							c.hook^ = {backing = allocator, d = c.d, start_all = c.start_all, stop = c.stop}
+							allocator = mem.Allocator{procedure = hook_proc, data = c.hook}
+						}
+						context.allocator = allocator
+						_, shown, err := decode_packet(c.d, c.tu)
+						if lane == 0 do c.shown, c.err = shown, err
 					}, &c, &stop)
 
 				if len(saved_free) > 0 do append(&cut.free_buffers, ..saved_free[:])

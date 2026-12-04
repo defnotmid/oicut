@@ -62,28 +62,28 @@ check_video :: proc(r: ^video.Reader, threads: int) {
 	start := time.tick_now()
 	timed := 0
 	for {
-		_, e := video.read_rgba(r, &rgba)
+		_, e := read_rgba(r, &rgba)
 		if e == .End_Of_Stream do break
 		if e != .None do fail("read_rgba", timed, e, r.error_detail)
 		timed += 1
 	}
 	elapsed := time.duration_seconds(time.tick_since(start))
 	fmt.printfln("  sequential: %d frames, %.1f fps through RGBA (threads %d)", timed, f64(timed) / elapsed, threads)
-	video.read_rgba_at(r, 0, &rgba) // back to the start
+	read_rgba_at(r, 0, &rgba) // back to the start
 
 	// Sequential decode for checking.
 	hashes := make([dynamic]u64)
 	alphas := make([dynamic][]u8) // alpha channel of each frame
 	append(&hashes, 0)
 	{
-		f, _ := video.read_rgba_at(r, 0, &rgba)
+		f, _ := read_rgba_at(r, 0, &rgba)
 		hashes[0] = hash(rgba[:])
 		a := make([]u8, f.width * f.height)
 		for i in 0 ..< len(a) do a[i] = rgba[i * 4 + 3]
 		append(&alphas, a)
 	}
 	for {
-		f, e := video.read_rgba(r, &rgba)
+		f, e := read_rgba(r, &rgba)
 		if e == .End_Of_Stream do break
 		if e != .None do fail("read_rgba", len(hashes), e, r.error_detail)
 		if f.index != len(hashes) do fail("frame index", f.index, "expected", len(hashes))
@@ -133,7 +133,7 @@ check_video :: proc(r: ^video.Reader, threads: int) {
 			if k == 0 do index = v.frame_count - 1
 			t := (f64(index) + 0.5) * f64(v.fps_den) / f64(v.fps_num)
 			seek_start := time.tick_now()
-			f, e := video.read_rgba_at(r, t, &rgba)
+			f, e := read_rgba_at(r, t, &rgba)
 			append(&latencies, time.duration_milliseconds(time.tick_since(seek_start)))
 			if e != .None do fail("read_rgba_at", t, e, r.error_detail)
 			if f.index != index || hash(rgba[:]) != hashes[index] do mismatches += 1
@@ -172,4 +172,38 @@ check_audio :: proc(r: ^video.Reader) {
 		for i in 0 ..< 1024 * ch do seek_worst = max(seek_worst, abs(window[i] - want[at * ch + i]))
 	}
 	fmt.printfln("  pcm seeks: 30 random seeks, max difference %g", seek_worst)
+}
+
+// A read on every lane (on_lanes); lane 0's result.
+Read :: struct {
+	r:       ^video.Reader,
+	into:    ^[dynamic]u8,
+	seconds: f64,
+	seek:    bool,
+	frame:   video.Frame,
+	err:     video.Error,
+}
+
+read_on_lanes :: proc(c: ^Read) -> (video.Frame, video.Error) {
+	benchmark_support.every_lane(c, proc(c: ^Read) {
+		frame: video.Frame
+		err: video.Error
+		if c.seek {
+			frame, err = video.read_rgba_at(c.r, c.seconds, c.into)
+		} else {
+			frame, err = video.read_rgba(c.r, c.into)
+		}
+		if benchmark_support.lane0() do c.frame, c.err = frame, err
+	})
+	return c.frame, c.err
+}
+
+read_rgba :: proc(r: ^video.Reader, into: ^[dynamic]u8) -> (video.Frame, video.Error) {
+	c := Read{r = r, into = into}
+	return read_on_lanes(&c)
+}
+
+read_rgba_at :: proc(r: ^video.Reader, seconds: f64, into: ^[dynamic]u8) -> (video.Frame, video.Error) {
+	c := Read{r = r, into = into, seconds = seconds, seek = true}
+	return read_on_lanes(&c)
 }

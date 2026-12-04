@@ -3,6 +3,7 @@ package video
 import aac "../audio/aac"
 import audio "../audio"
 import "../common"
+import work "deps:oplat/work"
 import "core:io"
 import "core:math"
 import mp4 "../container/mp4"
@@ -380,22 +381,35 @@ open_frames :: proc(w: ^Writer) {
 // blocks' resolution, and must be at least one such step after the frame
 // before. Otherwise the call returns .Invalid_Input, writes nothing and
 // leaves the writer usable.
+//
+// Every lane of a lane program may make the call, on the same writer: lane 0
+// converts and writes, and all encode the frame. What the other lanes pass
+// besides the writer is not read, and they return .None.
 write_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64) = nil) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if w == nil || !w.open do return .Closed
-	if !w.has_video do return .Invalid_Config
-	if w.err != .None do return w.err
+	if w == nil do return .Closed
+	frame: media.Video_Frame
+	ticks: i64
+	err: Error
+	if lane, _ := work.lane_here(); lane == 0 do frame, ticks, err = rgba_frame(w, rgba, stride, seconds)
+	return encode_planes(w, frame, ticks, err)
+}
+
+// Lane 0 converts the frame into the writer's planes.
+@(private)
+rgba_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64)) -> (frame: media.Video_Frame, ticks: i64, err: Error) {
+	if !w.open do return {}, 0, .Closed
+	if !w.has_video do return {}, 0, .Invalid_Config
+	if w.err != .None do return {}, 0, w.err
 	c := &w.config
-	if stride < c.width * 4 || len(rgba) < (c.height - 1) * stride + c.width * 4 do return .Invalid_Input
-	ticks := frame_ticks(w, seconds) or_return
+	if stride < c.width * 4 || len(rgba) < (c.height - 1) * stride + c.width * 4 do return {}, 0, .Invalid_Input
+	ticks = frame_ticks(w, seconds) or_return
 	strides := [3]int{c.width, c.width / 2, c.width / 2}
 	if c.transparency != .None {
 		rgba_to_i420a(rgba, stride, c.width, c.height, w.planes, strides, w.alpha_plane, c.width, &w.coefficients, c.alpha, c.transparency, &w.alpha_scratch)
 	} else {
 		rgba_to_i420(rgba, stride, c.width, c.height, w.planes, strides, &w.coefficients, c.alpha, c.background)
 	}
-	frame := media.Video_Frame {
+	frame = {
 		width        = c.width,
 		height       = c.height,
 		bit_depth    = 8,
@@ -404,7 +418,7 @@ write_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64) = n
 		planes       = {{w.planes[0], strides[0]}, {w.planes[1], strides[1]}, {w.planes[2], strides[2]}},
 		alpha        = {w.alpha_plane, c.width},
 	}
-	return encode_planes(w, frame, ticks)
+	return frame, ticks, .None
 }
 
 // Encodes one frame already in 8-bit 4:2:0 BT.709 limited range, for callers
@@ -412,26 +426,29 @@ write_frame :: proc(w: ^Writer, rgba: []u8, stride: int, seconds: Maybe(f64) = n
 // interleaved UV, Vulkan Video's own layout, which uploads row by row). A
 // transparent video also takes its full-range alpha plane, with colour
 // stored as `transparency` says (rgba_to_i420a is the reference). `seconds`
-// is as write_frame's.
+// is as write_frame's. Every lane may make the call, as write_frame.
 write_i420 :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, alpha: []u8 = nil, alpha_stride := 0, seconds: Maybe(f64) = nil) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
 	return write_converted(w, planes, strides, false, alpha, alpha_stride, seconds)
 }
 
 write_nv12 :: proc(w: ^Writer, planes: [2][]u8, strides: [2]int, alpha: []u8 = nil, alpha_stride := 0, seconds: Maybe(f64) = nil) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
 	return write_converted(w, {planes[0], planes[1], nil}, {strides[0], strides[1], 0}, true, alpha, alpha_stride, seconds)
 }
 
 @(private)
 write_converted :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, interleaved: bool, alpha: []u8, alpha_stride: int, seconds: Maybe(f64)) -> Error {
-	if w == nil || !w.open do return .Closed
-	if !w.has_video do return .Invalid_Config
-	if w.err != .None do return w.err
-	if (w.config.transparency != .None) != (len(alpha) > 0) do return .Invalid_Input
-	ticks := frame_ticks(w, seconds) or_return
+	if w == nil do return .Closed
+	// Lane 0 checks the frame.
+	checked :: proc(w: ^Writer, alpha: []u8, seconds: Maybe(f64)) -> (ticks: i64, err: Error) {
+		if !w.open do return 0, .Closed
+		if !w.has_video do return 0, .Invalid_Config
+		if w.err != .None do return 0, w.err
+		if (w.config.transparency != .None) != (len(alpha) > 0) do return 0, .Invalid_Input
+		return frame_ticks(w, seconds)
+	}
+	ticks: i64
+	err: Error
+	if lane, _ := work.lane_here(); lane == 0 do ticks, err = checked(w, alpha, seconds)
 	frame := media.Video_Frame {
 		width              = w.config.width,
 		height             = w.config.height,
@@ -442,7 +459,7 @@ write_converted :: proc(w: ^Writer, planes: [3][]u8, strides: [3]int, interleave
 		chroma_interleaved = interleaved,
 		alpha              = {alpha, alpha_stride},
 	}
-	return encode_planes(w, frame, ticks)
+	return encode_planes(w, frame, ticks, err)
 }
 
 // When the next frame shows, in ticks (write_frame says how).
@@ -464,10 +481,19 @@ frame_ticks :: proc(w: ^Writer, seconds: Maybe(f64)) -> (ticks: i64, err: Error)
 	return ticks, .None
 }
 
+// Encodes the frame, every lane. `prior` is lane 0's error so far: it then
+// sends no frame, which the encoder refuses while the lanes pass its sync
+// points.
 @(private)
-encode_planes :: proc(w: ^Writer, frame: media.Video_Frame, ticks: i64) -> Error {
-	if _, e := append(&w.times, ticks); e != nil do return .Out_Of_Memory
-	if e := media.encode_video(&w.video, frame); e != .None {
+encode_planes :: proc(w: ^Writer, frame: media.Video_Frame, ticks: i64, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prior
+	if lane == 0 && err == .None {
+		if _, e := append(&w.times, ticks); e != nil do err = .Out_Of_Memory
+	}
+	e := media.encode_video(&w.video, lane == 0 && err == .None ? frame : {})
+	if lane != 0 || err != .None do return err
+	if e != .None {
 		w.error_detail = w.video.error_detail
 		w.err = media_error(e)
 		return w.err
@@ -685,12 +711,13 @@ encode_pcm :: proc(w: ^Writer) -> Error {
 
 // Drains the encoders, trims the AAC padding through the edit list, writes
 // the sample tables and closes the file. Call destroy afterwards.
+// Every lane may make the call, as write_frame.
 finish :: proc(w: ^Writer) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if w == nil || !w.open do return .Closed
-	if w.err != .None do return w.err
-	if w.has_audio {
+	// Lane 0's part before the video encoder drains: the audio's end.
+	finish_audio :: proc(w: ^Writer) -> Error {
+		if !w.open do return .Closed
+		if w.err != .None do return w.err
+		if !w.has_audio do return .None
 		if w.pcm_fill > 0 {
 			for &v in w.pcm[w.pcm_fill * w.config.channels:] do v = 0
 			encode_pcm(w) or_return
@@ -705,9 +732,22 @@ finish :: proc(w: ^Writer) -> Error {
 			receive_audio_packets(w) or_return
 			if e := mp4.set_track_end(&w.mux, w.audio_track, w.pcm_total); e != .None do return mp4_error(e)
 		}
+		return .None
 	}
+	if w == nil do return .Closed
+	lane, _ := work.lane_here()
+	err: Error
+	drain := false // lane 0's; the other lanes take it below
+	if lane == 0 {
+		err = finish_audio(w)
+		drain = err == .None && w.has_video
+	}
+	work.lane_broadcast(&drain)
+	drained: media.Error
+	if drain do drained = media.drain(&w.video)
+	if lane != 0 || err != .None do return err
 	if w.has_video {
-		if e := media.drain(&w.video); e != .None {
+		if e := drained; e != .None {
 			w.error_detail = w.video.error_detail
 			w.err = media_error(e)
 			return w.err

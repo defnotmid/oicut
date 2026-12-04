@@ -1,6 +1,6 @@
 package vp9
 
-import common "../../common"
+import work "deps:oplat/work"
 import "core:slice"
 import "core:testing"
 
@@ -89,7 +89,7 @@ loop_filter_frame_matches_raster_order :: proc(t: ^testing.T) {
 			for p, i in source do results[k][i] = slice.clone(p)
 			f := Loop_Filter_Frame(T){planes = results[k], strides = strides, cells = cells, mi_rows = mi_rows, mi_cols = mi_cols, ss_x = 1, ss_y = 1, bit_depth = bit_depth, limits = filter_limits(0)}
 			on := On{&f, sb_rows, sb_cols}
-			common.run_on_lanes(n, proc(data: rawptr) {
+			work.run_lanes(n, proc(data: rawptr) {
 				on := (^On)(data)
 				loop_filter_frame(on.f, on.sb_rows, on.sb_cols)
 			}, &on)
@@ -131,9 +131,10 @@ loop_filter_stop_on_lanes :: proc(t: ^testing.T) {
 		c := Call{f = &f, rows = sb_rows, cols = sb_cols}
 		for lanes in ([?]int{1, 2, 4, 8}) {
 			c.stopped = false
-			common.run_on_lanes(lanes, proc(data: rawptr) {
+			work.run_lanes(lanes, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.stopped = loop_filter_frame(c.f, c.rows, c.cols)
+				stopped := loop_filter_frame(c.f, c.rows, c.cols)
+				if lane, _ := work.lane_here(); lane == 0 do c.stopped = stopped
 			}, &c, &stop)
 			testing.expect(t, c.stopped)
 		}

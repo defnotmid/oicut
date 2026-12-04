@@ -56,7 +56,8 @@ Picture :: struct {
 	alpha_bits: int,
 	rows:       int, // lines of this picture inside the frame
 	output:     Output,
-	next:       int,
+	last:       bool, // the frame's last picture
+	next:       int, // atomic: the next slice to claim
 }
 
 // Sample reconstruction: round(idct * scale) + bias, clipped to [min, max].
@@ -79,105 +80,152 @@ destroy_decoder :: proc(d: ^Decoder) {
 	d^ = {}
 }
 
+// A frame being decoded, as lane 0 keeps it between its pictures.
+@(private)
+Frame_Decode :: struct {
+	h:                   prores.Frame_Header,
+	mb_width, mb_height: int,
+	fields, field:       int,
+	luma_w, chroma_w:    int,
+	plane_sizes:         [4]int,
+	planes:              [4][^]u16,
+	output:              Output,
+	pictures:            []u8, // the pictures not yet parsed
+}
+
+// Every lane of a lane program may make the call, on the same decoder: lane
+// 0 parses and returns the frame, and all decode the slices. What the other
+// lanes pass as `data` is not read, and they get no frame. Lane 0 with no
+// data only passes the sync point.
 decode_frame :: proc(d: ^Decoder, data: []u8) -> (f: Frame, err: prores.Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
+	lane, _ := work.lane_here()
+	fd: Frame_Decode
+	if lane == 0 do err = begin_frame(d, data, &fd)
+	// A picture, or two fields: lane 0 hands each to the other lanes, or
+	// tells them there is none.
+	for {
+		picture: Picture
+		job: ^Picture
+		if lane == 0 && err == .None {
+			err = begin_picture(d, &fd, &picture)
+			if err == .None do job = &picture
+		}
+		work.lane_broadcast(&job)
+		if job == nil do break
+		last := job.last // read before the sync point: lane 0 reuses the picture after it
+		for !work.stopped() {
+			i := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
+			if i >= len(job.slices) do break
+			job.slices[i].err = decode_slice(job, &job.slices[i])
+		}
+		work.lane_sync()
+		if lane == 0 {
+			if work.stopped() do err = .Stopped
+			for s in picture.slices do if err == .None do err = s.err
+		}
+		if last do break
+	}
+	if lane != 0 || err != .None do return {}, err
+	h := &fd.h
+	f = {
+		width        = h.width,
+		height       = h.height,
+		bit_depth    = int(fd.output.depth),
+		chroma       = h.chroma,
+		header       = h^,
+		strides      = {fd.luma_w, fd.chroma_w, fd.chroma_w},
+		alpha_stride = fd.luma_w,
+	}
+	for i in 0 ..< 3 do f.planes[i] = fd.planes[i][:fd.plane_sizes[i]]
+	if h.alpha_bits != 0 do f.alpha = fd.planes[3][:fd.plane_sizes[3]]
+	return f, .None
+}
+
+// Lane 0's part before the pictures: the header and the planes.
+@(private)
+begin_frame :: proc(d: ^Decoder, data: []u8, fd: ^Frame_Decode) -> prores.Error {
 	h := prores.parse_frame_header(data) or_return
+	fd.h = h
 	mb_width, mb_height := prores.picture_mbs(h)
+	fd.mb_width, fd.mb_height = mb_width, mb_height
 	fields := h.interlace == .Progressive ? 1 : 2
+	fd.fields = fields
 	luma_w, coded_rows := mb_width * 16, mb_height * 16 * fields
 	chroma_w := h.chroma == .YUV444 ? luma_w : luma_w / 2
-	plane_sizes := [4]int{luma_w * coded_rows, chroma_w * coded_rows, chroma_w * coded_rows, h.alpha_bits != 0 ? luma_w * coded_rows : 0}
-	total := plane_sizes[0] + plane_sizes[1] + plane_sizes[2] + plane_sizes[3]
+	fd.luma_w, fd.chroma_w = luma_w, chroma_w
+	fd.plane_sizes = {luma_w * coded_rows, chroma_w * coded_rows, chroma_w * coded_rows, h.alpha_bits != 0 ? luma_w * coded_rows : 0}
+	total := fd.plane_sizes[0] + fd.plane_sizes[1] + fd.plane_sizes[2] + fd.plane_sizes[3]
 	if len(d.samples) < total {
-		if resize(&d.samples, total) != nil do return f, .Out_Of_Memory
+		if resize(&d.samples, total) != nil do return .Out_Of_Memory
 	}
-	planes: [4][^]u16
 	offset := 0
-	for size, i in plane_sizes {
-		planes[i] = raw_data(d.samples[offset:])
+	for size, i in fd.plane_sizes {
+		fd.planes[i] = raw_data(d.samples[offset:])
 		offset += size
 	}
 	depth: uint = h.chroma == .YUV444 ? 12 : 10
 	// Coefficients are in 12-bit sample units around mid-grey. Samples keep
 	// clear of the four codes at each end, which SDI reserves.
-	output := Output {
+	fd.output = {
 		scale = 1.0 / f32(u32(1) << (12 - depth)),
 		bias  = f32(u32(1) << (depth - 1)),
 		min   = 4,
 		max   = f32(u32(1) << depth - 5),
 		depth = depth,
 	}
-	per_row := prores.slices_per_row(mb_width, 0)
-	pictures := h.pictures
-	for field in 0 ..< fields {
-		// Slice layout depends on the picture header's slice width, so parse
-		// the header with a provisional count, then the actual table.
-		if len(pictures) < 8 do return f, .Invalid_Data
-		log2_width := uint(pictures[7] >> 4)
-		if log2_width > 3 do return f, .Unsupported
-		per_row = prores.slices_per_row(mb_width, log2_width)
-		count := per_row * mb_height
-		p, rest := prores.parse_picture_header(pictures, count) or_return
-		pictures = rest
-		clear(&d.slices)
-		if reserve(&d.slices, count) != nil do return f, .Out_Of_Memory
-		at := 0
-		for mb_y in 0 ..< mb_height {
-			mb_x := 0
-			for mb_x < mb_width {
-				n := prores.slice_mb_count(mb_width, mb_x, log2_width)
-				size := int(prores.be16(p.slice_sizes[len(d.slices) * 2:]))
-				if size > len(p.slices) - at do return f, .Invalid_Data
-				append(&d.slices, Slice{data = p.slices[at:][:size], mb_x = i32(mb_x), mb_y = i32(mb_y), mb_count = i32(n)})
-				at += size
-				mb_x += n
-			}
-		}
-		// A field starts on its parity row and steps over the other field.
-		parity := fields == 1 ? 0 : field ~ (h.interlace == .Bottom_First ? 1 : 0)
-		rows := fields == 1 ? h.height : (h.height + 1 - parity) / 2
-		picture := Picture {
-			slices      = d.slices[:],
-			scan        = fields == 1 ? &prores.PROGRESSIVE_SCAN : &prores.INTERLACED_SCAN,
-			luma_qmat   = &h.luma_qmat,
-			chroma_qmat = &h.chroma_qmat,
-			chroma444   = h.chroma == .YUV444,
-			alpha_bits  = h.alpha_bits,
-			rows        = rows,
-			output      = output,
-		}
-		widths := [4]int{luma_w, chroma_w, chroma_w, luma_w}
-		for i in 0 ..< 4 {
-			picture.strides[i] = widths[i] * fields
-			picture.planes[i] = planes[i][parity * widths[i]:]
-		}
-		common.lanes_run(len(picture.slices), decode_slices, &picture)
-		if work.stopped() do return f, .Stopped
-		for s in picture.slices do if s.err != .None do return f, s.err
-	}
-	f = {
-		width        = h.width,
-		height       = h.height,
-		bit_depth    = int(depth),
-		chroma       = h.chroma,
-		header       = h,
-		strides      = {luma_w, chroma_w, chroma_w},
-		alpha_stride = luma_w,
-	}
-	for i in 0 ..< 3 do f.planes[i] = planes[i][:plane_sizes[i]]
-	if h.alpha_bits != 0 do f.alpha = planes[3][:plane_sizes[3]]
-	return f, .None
+	fd.pictures = fd.h.pictures
+	return .None
 }
 
+// Lane 0's part before a picture's slices: its header and slice table.
 @(private)
-decode_slices :: proc(data: rawptr) {
-	p := (^Picture)(data)
-	for !work.stopped() {
-		i := intrinsics.atomic_add_explicit(&p.next, 1, .Relaxed)
-		if i >= len(p.slices) do return
-		p.slices[i].err = decode_slice(p, &p.slices[i])
+begin_picture :: proc(d: ^Decoder, fd: ^Frame_Decode, picture: ^Picture) -> prores.Error {
+	h := &fd.h
+	mb_width, mb_height, fields, field := fd.mb_width, fd.mb_height, fd.fields, fd.field
+	// Slice layout depends on the picture header's slice width, so parse
+	// the header with a provisional count, then the actual table.
+	if len(fd.pictures) < 8 do return .Invalid_Data
+	log2_width := uint(fd.pictures[7] >> 4)
+	if log2_width > 3 do return .Unsupported
+	per_row := prores.slices_per_row(mb_width, log2_width)
+	count := per_row * mb_height
+	p, rest := prores.parse_picture_header(fd.pictures, count) or_return
+	fd.pictures = rest
+	clear(&d.slices)
+	if reserve(&d.slices, count) != nil do return .Out_Of_Memory
+	at := 0
+	for mb_y in 0 ..< mb_height {
+		mb_x := 0
+		for mb_x < mb_width {
+			n := prores.slice_mb_count(mb_width, mb_x, log2_width)
+			size := int(prores.be16(p.slice_sizes[len(d.slices) * 2:]))
+			if size > len(p.slices) - at do return .Invalid_Data
+			append(&d.slices, Slice{data = p.slices[at:][:size], mb_x = i32(mb_x), mb_y = i32(mb_y), mb_count = i32(n)})
+			at += size
+			mb_x += n
+		}
 	}
+	// A field starts on its parity row and steps over the other field.
+	parity := fields == 1 ? 0 : field ~ (h.interlace == .Bottom_First ? 1 : 0)
+	rows := fields == 1 ? h.height : (h.height + 1 - parity) / 2
+	picture^ = {
+		slices      = d.slices[:],
+		scan        = fields == 1 ? &prores.PROGRESSIVE_SCAN : &prores.INTERLACED_SCAN,
+		luma_qmat   = &h.luma_qmat,
+		chroma_qmat = &h.chroma_qmat,
+		chroma444   = h.chroma == .YUV444,
+		alpha_bits  = h.alpha_bits,
+		rows        = rows,
+		output      = fd.output,
+		last        = field == fields - 1,
+	}
+	widths := [4]int{fd.luma_w, fd.chroma_w, fd.chroma_w, fd.luma_w}
+	for i in 0 ..< 4 {
+		picture.strides[i] = widths[i] * fields
+		picture.planes[i] = fd.planes[i][parity * widths[i]:]
+	}
+	fd.field += 1
+	return .None
 }
 
 @(private)

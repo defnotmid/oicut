@@ -1,8 +1,9 @@
 package h264_encoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import h264 ".."
 import decoder "../decoder"
+import "core:mem"
 import "core:slice"
 import "core:testing"
 
@@ -44,8 +45,8 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 	// Uneven row bands and periodic IDR exercise both ordered parameter lanes
 	// and references. Worker count changes scheduling, never bitstream layout.
 	// On one lane and on several: the lane count changes scheduling, never the output.
-	for workers in ([2]int{0, 3}) do common.run_on_lanes(workers + 1, proc(data: rawptr) {
-		t := (^testing.T)(data)
+	for workers in ([2]int{0, 3}) {
+		lanes := workers + 1
 		config := Encoder_Config {
 			width          = 48,
 			height         = 80,
@@ -74,7 +75,7 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 			idr := frame % 3 == 0
 			testing.expect_value(
 				t,
-				encode_frame(
+				encode_frame_on(lanes, 
 					&stream_encoder,
 					source.y,
 					source.u,
@@ -86,7 +87,7 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 				),
 				Error.None,
 			)
-			lanes, err := encode_frame_lanes(
+			lanes, err := encode_frame_lanes_on(lanes, 
 				&lane_encoder,
 				source.y,
 				source.u,
@@ -143,7 +144,7 @@ test_borrowed_lanes_match_contiguous_stream_and_decode :: proc(t: ^testing.T) {
 				testing.expect(t, decoder.next_output_frame(&decoded) == nil)
 			}
 		}
-	}, t)
+	}
 }
 
 @(test)
@@ -199,7 +200,7 @@ test_lane_cancellation_and_output_ownership_refusals :: proc(t: ^testing.T) {
 		),
 		Error.None,
 	)
-	testing.expect_value(t, complete_encode_frame_work(&state), Error.None)
+	testing.expect_value(t, complete_encode_frame_work(&state, .None), Error.None)
 	lanes, commit_error := commit_frame_lanes(&state)
 	testing.expect_value(t, commit_error, Error.None)
 	for lane in lanes do append(&gathered, ..lane)
@@ -277,7 +278,7 @@ test_lane_cancellation_and_output_ownership_refusals :: proc(t: ^testing.T) {
 		),
 		Error.None,
 	)
-	testing.expect_value(t, complete_encode_frame_work(&retained), Error.None)
+	testing.expect_value(t, complete_encode_frame_work(&retained, .None), Error.None)
 	_, lane_error = commit_frame_lanes(&retained)
 	testing.expect_value(t, lane_error, Error.Borrowed_Output_Checkpoints)
 	testing.expect_value(t, retained.frame.phase, Encoder_Phase.Ready)
@@ -333,9 +334,10 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 	stopped_advance :: proc(lanes: int, state: ^Encoder_State) -> (bool, Error) {
 		stop := true
 		c := Call{state = state}
-		common.run_on_lanes(lanes, proc(data: rawptr) {
+		work.run_lanes(lanes, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.ready, c.err = advance_encode_frame(c.state, 2)
+				ready, err := advance_encode_frame(c.state, 2)
+				if lane, _ := work.lane_here(); lane == 0 do c.ready, c.err = ready, err
 			}, &c, &stop)
 		return c.ready, c.err
 	}
@@ -384,5 +386,67 @@ test_stop_resumes_advance_encode_frame :: proc(t: ^testing.T) {
 		testing.expect(t, rd && ed == .None)
 		testing.expect_value(t, commit_encode_frame(&cut_enc, &cut_stream), Error.None)
 		testing.expect(t, slice.equal(cut_stream[:], ref_stream[:]))
+	}
+}
+
+// Makes the call on every lane of `lanes`, as a lane program does, and
+// returns lane 0's result.
+encode_frame_on :: proc(lanes: int, state: ^Encoder_State, src_y, src_u, src_v: [^]u8, y_stride, uv_stride: int, is_idr: bool, out: ^[dynamic]u8) -> Error {
+	Call :: struct {
+		state:               ^Encoder_State,
+		y, u, v:             [^]u8,
+		y_stride, uv_stride: int,
+		is_idr:              bool,
+		out:                 ^[dynamic]u8,
+		allocator:           mem.Allocator,
+		err:                 Error,
+	}
+	c := Call{state, src_y, src_u, src_v, y_stride, uv_stride, is_idr, out, context.allocator, .None}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Call)(data)
+		context.allocator = c.allocator
+		err := encode_frame(c.state, c.y, c.u, c.v, c.y_stride, c.uv_stride, c.is_idr, c.out)
+		if lane, _ := work.lane_here(); lane == 0 do c.err = err
+	}, &c)
+	return c.err
+}
+
+encode_frame_lanes_on :: proc(lanes: int, state: ^Encoder_State, src_y, src_u, src_v: [^]u8, y_stride, uv_stride: int, is_idr: bool) -> ([][]u8, Error) {
+	Call :: struct {
+		state:               ^Encoder_State,
+		y, u, v:             [^]u8,
+		y_stride, uv_stride: int,
+		is_idr:              bool,
+		allocator:           mem.Allocator,
+		lanes:               [][]u8,
+		err:                 Error,
+	}
+	c := Call{state, src_y, src_u, src_v, y_stride, uv_stride, is_idr, context.allocator, nil, .None}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Call)(data)
+		context.allocator = c.allocator
+		lanes, err := encode_frame_lanes(c.state, c.y, c.u, c.v, c.y_stride, c.uv_stride, c.is_idr)
+		if lane, _ := work.lane_here(); lane == 0 do c.lanes, c.err = lanes, err
+	}, &c)
+	return c.lanes, c.err
+}
+
+// A refused frame leaves no lane waiting, and the encoder takes the next.
+@(test)
+test_refused_frames_on_lanes :: proc(t: ^testing.T) {
+	source := h264.alloc_yuv_buffer(64, 64)
+	defer h264.free_yuv_buffer(&source)
+	lane_test_fill(&source, 1)
+	for lanes in ([?]int{1, 2, 4, 8}) {
+		state: Encoder_State
+		testing.expect_value(t, init_encoder(&state, {width = 64, height = 64, qp = 26, slice_count = 4}), Error.None)
+		defer destroy_encoder(&state)
+		stream: [dynamic]u8
+		defer delete(stream)
+		testing.expect_value(t, encode_frame_on(lanes, &state, nil, nil, nil, 64, 32, true, &stream), Error.Invalid_Input)
+		testing.expect_value(t, encode_frame_on(lanes, &state, source.y, source.u, source.v, source.y_stride, source.uv_stride, false, &stream), Error.First_Frame_Must_Be_IDR)
+		testing.expect_value(t, encode_frame_on(lanes, &state, source.y, source.u, source.v, source.y_stride, source.uv_stride, true, nil), Error.Output_Required)
+		testing.expect_value(t, encode_frame_on(lanes, &state, source.y, source.u, source.v, source.y_stride, source.uv_stride, true, &stream), Error.None)
+		testing.expect(t, len(stream) > 0)
 	}
 }

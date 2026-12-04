@@ -71,22 +71,27 @@ main :: proc() {
 		initializations[rep] = time.duration_milliseconds(time.tick_since(t))
 		clear(&out)
 		t = time.tick_now()
-		for frame in 0 ..< frames {
-			src := data[frame * frame_bytes:]
-			start := time.tick_now()
-			err := avc_enc.encode_frame(
-				&st,
-				raw_data(src),
-				&src[w * h],
-				&src[w * h * 5 / 4],
-				w,
-				w / 2,
-				frame % 15 == 0,
-				&out,
-			)
-			frame_times[rep * frames + frame] = time.duration_milliseconds(time.tick_since(start))
-			if err != .None {fmt.eprintln(err); os.exit(1)}
+		// Every lane encodes each frame; lane 0 has the stream and the times.
+		Rep :: struct {
+			st:                    ^avc_enc.Encoder_State,
+			data:                  []u8,
+			out:                   ^[dynamic]u8,
+			times:                 []f64,
+			frames, frame_bytes, w, h: int,
 		}
+		rep_on_lanes := Rep{&st, data, &out, frame_times[rep * frames:][:frames], frames, frame_bytes, w, h}
+		benchmark_support.every_lane(&rep_on_lanes, proc(c: ^Rep) {
+			lane0 := benchmark_support.lane0()
+			w, h := c.w, c.h
+			for frame in 0 ..< c.frames {
+				src := c.data[frame * c.frame_bytes:]
+				start := time.tick_now()
+				err := avc_enc.encode_frame(c.st, raw_data(src), &src[w * h], &src[w * h * 5 / 4], w, w / 2, frame % 15 == 0, c.out)
+				if !lane0 do continue
+				c.times[frame] = time.duration_milliseconds(time.tick_since(start))
+				if err != .None {fmt.eprintln(err); os.exit(1)}
+			}
+		})
 		totals[rep] = time.duration_milliseconds(time.tick_since(t))
 		first_frames[rep] = frame_times[rep * frames]
 		steady[rep] = totals[rep] - first_frames[rep]

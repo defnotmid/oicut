@@ -5,14 +5,13 @@
 //   odin build viewer -collection:deps=.. -o:speed && ./viewer.bin [--native] [--fps N] FILE
 //
 // It runs on oplat (window/, gpu/ and audio/), from the directory beside
-// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.23.
+// oicut that -collection:deps names: github.com/defnotmid/oplat, v0.1.24.
 //
 // Space pause, Left/Right seek 5 s (step a frame when paused), Home restart,
 // Up/Down volume, M mute, V visualizer, I info, F fullscreen, Q/Esc quit. The
 // letters are the keyboard layout's, wherever they sit.
 package viewer
 
-import common "../common"
 import media "../media"
 import native "../media/native"
 import "core:fmt"
@@ -22,6 +21,7 @@ import "core:strings"
 import "core:time"
 import "deps:oplat/audio"
 import win "deps:oplat/window"
+import "deps:oplat/work"
 
 SEEK_SECONDS :: 5
 
@@ -55,13 +55,26 @@ Player :: struct {
 	decode_ms:  f64,
 }
 
-// The player runs on lane 0 of 8: the others run the decoders' parallel
-// phases and wait between them.
+// The viewer is a lane program of 8: the player is lane 0, and the others
+// wait for its movie reads (movie_read), which every lane makes.
 main :: proc() {
-	common.run_on_lanes(8, run, nil)
+	work.run_lanes(8, proc(_: rawptr) {
+		if lane, _ := work.lane_here(); lane == 0 {
+			run()
+			over := Movie_Read{over = true}
+			work.lane_broadcast(&over)
+			return
+		}
+		for {
+			read: Movie_Read
+			work.lane_broadcast(&read)
+			if read.over do return
+			movie_frame(read)
+		}
+	}, nil)
 }
 
-run :: proc(_: rawptr) {
+run :: proc() {
 	path: string
 	preference := media.Preference.Automatic
 	raw_fps := 30.0

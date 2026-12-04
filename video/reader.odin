@@ -1,6 +1,5 @@
 package video
 
-import common "../common"
 import audio "../audio"
 import mp4 "../container/mp4"
 import webm "../container/webm"
@@ -87,6 +86,7 @@ Reader :: struct {
 	first_rank:     int,
 	last_rank:      int,
 	keyframes:      [dynamic]f64, // keyframe_times, built on the first call
+	params_next:    int, // next of parameter_sets to give the decoder; all given after an open's first read
 	next_feed:      int, // next decode-order sample
 	skip_before:    i64, // leading pictures of the starting keyframe are not fed
 	decoded:        [dynamic]u8, // a picture received to convert to RGBA, or to drop
@@ -572,7 +572,7 @@ reset_video :: proc(r: ^Reader, k: int) -> Error {
 	return .None
 }
 
-// Opens the video decoder and gives it the track's parameter sets.
+// Opens the video decoder.
 @(private)
 open_video :: proc(r: ^Reader) -> Error {
 	if r.session_open {media.close(&r.session); r.session_open = false}
@@ -622,35 +622,54 @@ open_video :: proc(r: ^Reader) -> Error {
 	case .Vulkan:
 		r.preference = .Require_Hardware
 	}
-	for nal in r.parameter_sets {
-		// AV1's configuration OBUs go in as a packet without frames.
-		framing: media.Framing = codec == .AV1 ? .Frame : .NAL
-		if e := media.decode(&r.session, {data = nal, framing = framing}); e != .None {
-			r.error_detail = r.session.error_detail
-			return media_error(e)
-		}
-	}
+	// The first read's sends give the decoder the track's parameter sets.
+	r.params_next = 0
 	return .None
 }
 
-// Peeks the next picture the decoder has ready, feeding samples (or draining)
-// until one at or after want_from arrives. Earlier pictures are dropped
-// without conversion; the ready picture stays unconsumed in the session.
+// What lane 0 has for the lanes next in a read: a packet for the decoder,
+// its drain, or neither.
 @(private)
-next_ready_picture :: proc(r: ^Reader) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
+Feed :: enum u8 {
+	Done,
+	Decode,
+	Drain,
+}
+
+// Lane 0's next step towards the picture a read wants: the picture, ready
+// and unconsumed in the session (Done), or what the decoder is sent first.
+// It gives the track's parameter sets after an open, then samples in decode
+// order (one presented before want_from is decoded for reference only), then
+// the drain. Pictures before want_from are dropped without conversion.
+@(private)
+next_feed :: proc(r: ^Reader) -> (feed: Feed, packet: media.Packet, f: media.Decoded_Video, color: media.Color, err: Error) {
+	if r.params_next < len(r.parameter_sets) {
+		// AV1's configuration OBUs go in as a packet without frames.
+		packet = {data = r.parameter_sets[r.params_next], framing = r.video.codec == .AV1 ? .Frame : .NAL}
+		r.params_next += 1
+		return .Decode, packet, {}, {}, .None
+	}
 	for {
 		// An empty destination asks for the next picture's layout.
 		ready: bool
 		e: media.Error
 		f, ready, e = media.receive_video(&r.session, []u8{})
 		if e == .None && !ready {
-			if r.drained do return {}, {}, .End_Of_Stream
-			feed_video(r) or_return
-			continue
+			if r.drained do return .Done, {}, {}, {}, .End_Of_Stream
+			if r.next_feed >= len(r.index.pts) do return .Drain, {}, {}, {}, .None
+			i := r.next_feed
+			r.next_feed += 1
+			pts := r.index.pts[i]
+			if pts < r.skip_before do continue
+			data, alpha, read_err := read_video_sample(r, i)
+			if read_err != .None do return .Done, {}, {}, {}, read_err
+			packet = {data = data, framing = .Frame, pts = pts, discard = pts < r.want_from, alpha = alpha}
+			if r.video.codec == .H264 || r.video.codec == .H265 do packet.framing, packet.nal_length_size = .Length_Prefixed, r.nal_length_size
+			return .Decode, packet, {}, {}, .None
 		}
 		if e != .Output_Too_Small {
 			r.error_detail = r.session.error_detail
-			return {}, {}, media_error(e)
+			return .Done, {}, {}, {}, media_error(e)
 		}
 		if r.video.bit_depth == 0 || r.video.codec == .VP9 {
 			r.video.bit_depth = f.bit_depth
@@ -667,14 +686,61 @@ next_ready_picture :: proc(r: ^Reader) -> (f: media.Decoded_Video, color: media.
 			r.last_output = max(r.last_output, f.pts)
 			if _, _, re := media.receive_video(&r.session, &r.decoded); re != .None {
 				r.error_detail = r.session.error_detail
-				return {}, {}, media_error(re)
+				return .Done, {}, {}, {}, media_error(re)
 			}
 			continue
 		}
 		color = r.video.color
 		// Matrix 0, H.273's identity, marks G, B, R planes (VP9 sRGB).
 		if f.color.primaries != 0 && f.color.matrix_coeffs == 0 do color.matrix_coeffs = 0
-		return f, color, .None
+		return .Done, {}, f, color, .None
+	}
+}
+
+// The picture a read wants, every lane: lane 0 restarts the decoder where
+// the read needs it (a seek, or the first read), and all make the decoder's
+// sends, which have its sync points, until lane 0 has the picture or an
+// error. `prior` is lane 0's error so far, with which the lanes only pass
+// the sync point. The session is opened and reset only before the first
+// send, when no lane is in one.
+@(private)
+read_picture :: proc(r: ^Reader, seek: bool, pts: i64, prior: Error) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
+	lane, _ := work.lane_here()
+	err = prior
+	if lane == 0 && err == .None do err = seek ? prepare_seek(r, pts) : prepare_next(r)
+	fed := false
+	for {
+		feed := Feed.Done
+		packet: media.Packet
+		if lane == 0 && err == .None {
+			feed, packet, f, color, err = next_feed(r)
+			fed = true
+		}
+		work.lane_broadcast(&feed)
+		sent: media.Error
+		switch feed {
+		case .Done:
+			if lane != 0 do return {}, {}, .None
+			if !fed || err != .None {
+				// The stream ended before the frame a seek asked for.
+				if fed && seek && err == .End_Of_Stream do err = .Invalid_Data
+				return {}, {}, err
+			}
+			if !seek && f.pts >= r.video_end {
+				r.last_output = max(r.last_output, f.pts)
+				return {}, {}, .End_Of_Stream
+			}
+			return
+		case .Decode:
+			sent = media.decode(&r.session, packet)
+		case .Drain:
+			sent = media.drain(&r.session)
+			if lane == 0 && sent == .None do r.drained = true
+		}
+		if lane == 0 && sent != .None {
+			r.error_detail = r.session.error_detail
+			err = media_error(sent)
+		}
 	}
 }
 
@@ -745,16 +811,6 @@ convert_band :: proc(job: ^Convert_Job, band: int) {
 	if job.unpremultiply do unpremultiply_rgba(dst[:rows * f.width * 4])
 }
 
-@(private)
-convert_bands :: proc(data: rawptr) {
-	job := (^Convert_Job)(data)
-	for !work.stopped() {
-		band := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
-		if band >= job.bands do return
-		convert_band(job, band)
-	}
-}
-
 
 // Reads one decode-order video sample: its coded data and, for VP9 in
 // WebM, the alpha stream's frame.
@@ -768,38 +824,6 @@ read_video_sample :: proc(r: ^Reader, i: int) -> (data, alpha: []u8, err: Error)
 	p, e := mp4.read_sample(&r.audio.demux, r.video_index, i)
 	if e != .None do return nil, nil, mp4_error(e)
 	return p.data, nil, .None
-}
-
-// Feeds one decode-order sample, or drains after the last. A sample
-// presented before want_from is decoded for reference only.
-@(private)
-feed_video :: proc(r: ^Reader) -> Error {
-	if r.next_feed >= len(r.index.pts) {
-		if e := media.drain(&r.session); e != .None {
-			r.error_detail = r.session.error_detail
-			return media_error(e)
-		}
-		r.drained = true
-		return .None
-	}
-	i := r.next_feed
-	r.next_feed += 1
-	pts := r.index.pts[i]
-	if pts < r.skip_before do return .None
-	data, alpha := read_video_sample(r, i) or_return
-	packet := media.Packet {
-		data    = data,
-		framing = .Frame,
-		pts     = pts,
-		discard = pts < r.want_from,
-		alpha   = alpha,
-	}
-	if r.video.codec == .H264 || r.video.codec == .H265 do packet.framing, packet.nal_length_size = .Length_Prefixed, r.nal_length_size
-	if e := media.decode(&r.session, packet); e != .None {
-		r.error_detail = r.session.error_detail
-		return media_error(e)
-	}
-	return .None
 }
 
 // Number of samples presented before pts (its rank in the pts order).
@@ -877,28 +901,21 @@ planar_descriptor :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color
 }
 
 @(private)
-prepare_next :: proc(r: ^Reader) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
-	if r == nil do return {}, {}, .Closed
-	if r.video_index < 0 do return {}, {}, .Unsupported // no decodable video track
-	if r.video.frame_count == 0 do return {}, {}, .End_Of_Stream
+prepare_next :: proc(r: ^Reader) -> Error {
+	if r.video_index < 0 do return .Unsupported // no decodable video track
+	if r.video.frame_count == 0 do return .End_Of_Stream
 	if !r.session_open {
 		target := r.index.pts[r.index.presentation[r.first_rank]]
 		reset_video(r, keyframe_at(&r.index, target)) or_return
 		r.want_from = target
 	}
-	f, color = next_ready_picture(r) or_return
-	if f.pts >= r.video_end {
-		r.last_output = max(r.last_output, f.pts)
-		return {}, {}, .End_Of_Stream
-	}
-	return f, color, .None
+	return .None
 }
 
 @(private)
-prepare_seek :: proc(r: ^Reader, pts: i64) -> (f: media.Decoded_Video, color: media.Color, err: Error) {
-	if r == nil do return {}, {}, .Closed
-	if r.video_index < 0 do return {}, {}, .Unsupported // no decodable video track
-	if r.video.frame_count == 0 do return {}, {}, .End_Of_Stream
+prepare_seek :: proc(r: ^Reader, pts: i64) -> Error {
+	if r.video_index < 0 do return .Unsupported // no decodable video track
+	if r.video.frame_count == 0 do return .End_Of_Stream
 	ix := &r.index
 	rank := r.first_rank
 	if s := sample_at(ix, pts); s >= 0 do rank = clamp(rank_of(ix, ix.pts[s]), r.first_rank, r.last_rank)
@@ -915,9 +932,7 @@ prepare_seek :: proc(r: ^Reader, pts: i64) -> (f: media.Decoded_Video, color: me
 		reset_video(r, k) or_return
 	}
 	r.want_from = target
-	f, color, err = next_ready_picture(r)
-	if err == .End_Of_Stream do return {}, {}, .Invalid_Data
-	return
+	return .None
 }
 
 @(private)
@@ -928,8 +943,9 @@ seconds_to_pts :: proc(r: ^Reader, seconds: f64) -> i64 {
 	return i64(ticks + (ticks >= 0 ? 0.5 : -0.5))
 }
 
+// Lane 0 takes the ready picture and sets up its conversion into dst.
 @(private)
-take_rgba :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, dst: []u8) -> (frame: Frame, err: Error) {
+take_rgba :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, dst: []u8, job: ^Convert_Job) -> (frame: Frame, err: Error) {
 	frame = rgba_descriptor(r, f)
 	if len(dst) < frame.size do return frame, .Output_Too_Small
 	if _, _, re := media.receive_video(&r.session, &r.decoded); re != .None {
@@ -939,18 +955,69 @@ take_rgba :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, dst: [
 	r.last_output = max(r.last_output, f.pts)
 	fv := frame_view(f, r.decoded[:])
 	if !r.video.has_alpha do fv.alpha = {}
-	job := Convert_Job {
+	job^ = {
 		frame = fv,
 		dst   = dst[:frame.size],
 	}
-	set_alpha(&job, {fv.alpha.data, fv.alpha.stride, r.config.premultiplied_alpha}, fv.alpha_premultiplied)
-	prepare_conversion(&r.conversion, &job, color)
-	// Bands of rows convert independently on the caller's lanes.
-	if run_bands(&job) {
-		r.err = .Stopped
-		return {}, .Stopped
-	}
+	set_alpha(job, {fv.alpha.data, fv.alpha.stride, r.config.premultiplied_alpha}, fv.alpha_premultiplied)
+	prepare_conversion(&r.conversion, job, color)
 	return frame, .None
+}
+
+// A read as RGBA8, every lane of the caller's lane program, on the same
+// reader: lane 0 reads, and all decode the picture and convert its bands.
+// Into `into` when given (written up to its capacity, grown only when that
+// is short, resized to the frame, left as it was on an error), else `dst`.
+@(private)
+read_rgba_frame :: proc(r: ^Reader, seek: bool, pts: i64, dst: []u8, into: ^[dynamic]u8, prior: Error) -> (frame: Frame, err: Error) {
+	if r == nil do return {}, prior != .None ? prior : .Closed
+	lane, _ := work.lane_here()
+	f: media.Decoded_Video
+	color: media.Color
+	f, color, err = read_picture(r, seek, pts, prior)
+	job: Convert_Job
+	converting, grown := false, false
+	used := 0
+	if lane == 0 && err == .None {
+		dst := dst
+		if into != nil {
+			dst, used, err = room_for(into, f.width * f.height * 4)
+			grown = err == .None
+		}
+		if err == .None {
+			frame, err = take_rgba(r, f, color, dst, &job)
+			converting = err == .None
+		}
+	}
+	// Bands of rows convert independently on the lanes.
+	stopped := run_bands(converting ? &job : nil)
+	if lane != 0 do return {}, .None
+	if converting && stopped {
+		r.err = .Stopped
+		frame, err = {}, .Stopped
+	}
+	if grown do non_zero_resize(into, err == .None ? frame.size : used)
+	return
+}
+
+// A read as planar samples, every lane, as read_rgba_frame: all decode the
+// picture, and lane 0 takes it.
+@(private)
+read_planar_frame :: proc(r: ^Reader, seek: bool, pts: i64, dst: []u8, into: ^[dynamic]u8, prior: Error) -> (frame: Planar, err: Error) {
+	if r == nil do return {}, prior != .None ? prior : .Closed
+	lane, _ := work.lane_here()
+	f: media.Decoded_Video
+	color: media.Color
+	f, color, err = read_picture(r, seek, pts, prior)
+	if lane != 0 || err != .None do return {}, err
+	if into != nil do return take_planar_into(r, f, color, into)
+	return take_planar(r, f, color, dst)
+}
+
+// The reader's ticks at `seconds`; lane 0's count.
+@(private)
+pts_at :: proc(r: ^Reader, seconds: f64) -> i64 {
+	return r == nil ? 0 : seconds_to_pts(r, seconds)
 }
 
 @(private)
@@ -979,15 +1046,6 @@ room_for :: proc(into: ^[dynamic]u8, need: int) -> (dst: []u8, used: int, err: E
 }
 
 @(private)
-take_rgba_into :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
-	need := f.width * f.height * 4
-	dst, used := room_for(into, need) or_return
-	frame, err = take_rgba(r, f, color, dst)
-	non_zero_resize(into, err == .None ? need : used)
-	return
-}
-
-@(private)
 take_planar_into :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
 	dst, used := room_for(into, f.size) or_return
 	frame, err = take_planar(r, f, color, dst)
@@ -1001,21 +1059,14 @@ take_planar_into :: proc(r: ^Reader, f: media.Decoded_Video, color: media.Color,
 // read_rgba_at / read_planar_at. A `dst` shorter than frame.size returns
 // Output_Too_Small with the frame's layout and takes nothing.
 read_rgba_span :: proc(r: ^Reader, dst: []u8) -> (frame: Frame, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	f, color := prepare_next(r) or_return
-	return take_rgba(r, f, color, dst)
+	return read_rgba_frame(r, false, 0, dst, nil, .None)
 }
 
 // As read_rgba_span, into a buffer the caller owns: written up to its
 // capacity, grown only when that is short (never shrinking), and resized
 // to the frame; left as it was on an error.
 read_rgba_into :: proc(r: ^Reader, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if into == nil do return {}, .Invalid_Input
-	f, color := prepare_next(r) or_return
-	return take_rgba_into(r, f, color, into)
+	return read_rgba_frame(r, false, 0, nil, into, into == nil ? .Invalid_Input : .None)
 }
 
 read_rgba :: proc {
@@ -1030,21 +1081,12 @@ read_rgba :: proc {
 // the frame itself). A `dst` shorter than frame.size returns
 // Output_Too_Small with the frame's layout and takes nothing.
 read_rgba_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Frame, Error) {
-	if common.lanes_enter() do return {}, .None
-	defer common.lanes_leave()
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	return read_rgba_at_pts_span(r, seconds_to_pts(r, seconds), dst)
+	return read_rgba_frame(r, true, pts_at(r, seconds), dst, nil, .None)
 }
 
 // As read_rgba_at_span, into a buffer the caller owns.
 read_rgba_at_into :: proc(r: ^Reader, seconds: f64, into: ^[dynamic]u8) -> (Frame, Error) {
-	if common.lanes_enter() do return {}, .None
-	defer common.lanes_leave()
-	if into == nil do return {}, .Invalid_Input
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	return read_rgba_at_pts_into(r, seconds_to_pts(r, seconds), into)
+	return read_rgba_frame(r, true, pts_at(r, seconds), nil, into, into == nil ? .Invalid_Input : .None)
 }
 
 read_rgba_at :: proc {
@@ -1053,18 +1095,11 @@ read_rgba_at :: proc {
 }
 
 read_rgba_at_pts_span :: proc(r: ^Reader, pts: i64, dst: []u8) -> (frame: Frame, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	f, color := prepare_seek(r, pts) or_return
-	return take_rgba(r, f, color, dst)
+	return read_rgba_frame(r, true, pts, dst, nil, .None)
 }
 
 read_rgba_at_pts_into :: proc(r: ^Reader, pts: i64, into: ^[dynamic]u8) -> (frame: Frame, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if into == nil do return {}, .Invalid_Input
-	f, color := prepare_seek(r, pts) or_return
-	return take_rgba_into(r, f, color, into)
+	return read_rgba_frame(r, true, pts, nil, into, into == nil ? .Invalid_Input : .None)
 }
 
 read_rgba_at_pts :: proc {
@@ -1077,21 +1112,14 @@ read_rgba_at_pts :: proc {
 // shorter than frame.size returns Output_Too_Small with the frame's layout
 // and takes nothing.
 read_planar_span :: proc(r: ^Reader, dst: []u8) -> (frame: Planar, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	f, color := prepare_next(r) or_return
-	return take_planar(r, f, color, dst)
+	return read_planar_frame(r, false, 0, dst, nil, .None)
 }
 
 // As read_planar_span, into a buffer the caller owns: written up to its
 // capacity, grown only when that is short (never shrinking), and resized
 // to the frame; left as it was on an error.
 read_planar_into :: proc(r: ^Reader, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if into == nil do return {}, .Invalid_Input
-	f, color := prepare_next(r) or_return
-	return take_planar_into(r, f, color, into)
+	return read_planar_frame(r, false, 0, nil, into, into == nil ? .Invalid_Input : .None)
 }
 
 read_planar :: proc {
@@ -1103,21 +1131,12 @@ read_planar :: proc {
 // A `dst` shorter than frame.size returns Output_Too_Small with the
 // frame's layout and takes nothing.
 read_planar_at_span :: proc(r: ^Reader, seconds: f64, dst: []u8) -> (Planar, Error) {
-	if common.lanes_enter() do return {}, .None
-	defer common.lanes_leave()
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	return read_planar_at_pts_span(r, seconds_to_pts(r, seconds), dst)
+	return read_planar_frame(r, true, pts_at(r, seconds), dst, nil, .None)
 }
 
 // As read_planar_at_span, into a buffer the caller owns.
 read_planar_at_into :: proc(r: ^Reader, seconds: f64, into: ^[dynamic]u8) -> (Planar, Error) {
-	if common.lanes_enter() do return {}, .None
-	defer common.lanes_leave()
-	if into == nil do return {}, .Invalid_Input
-	if r == nil do return {}, .Closed
-	if r.video_index < 0 do return {}, .Unsupported // no decodable video track
-	return read_planar_at_pts_into(r, seconds_to_pts(r, seconds), into)
+	return read_planar_frame(r, true, pts_at(r, seconds), nil, into, into == nil ? .Invalid_Input : .None)
 }
 
 read_planar_at :: proc {
@@ -1126,18 +1145,11 @@ read_planar_at :: proc {
 }
 
 read_planar_at_pts_span :: proc(r: ^Reader, pts: i64, dst: []u8) -> (frame: Planar, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	f, color := prepare_seek(r, pts) or_return
-	return take_planar(r, f, color, dst)
+	return read_planar_frame(r, true, pts, dst, nil, .None)
 }
 
 read_planar_at_pts_into :: proc(r: ^Reader, pts: i64, into: ^[dynamic]u8) -> (frame: Planar, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if into == nil do return {}, .Invalid_Input
-	f, color := prepare_seek(r, pts) or_return
-	return take_planar_into(r, f, color, into)
+	return read_planar_frame(r, true, pts, nil, into, into == nil ? .Invalid_Input : .None)
 }
 
 read_planar_at_pts :: proc {

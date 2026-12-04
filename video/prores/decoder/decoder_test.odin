@@ -2,6 +2,7 @@ package prores_decoder
 
 import prores ".."
 import common "../../../common"
+import work "deps:oplat/work"
 import "core:testing"
 
 // A 16x16 frame of one slice, written field by field. Every block has only
@@ -159,9 +160,10 @@ stop_on_lanes :: proc(t: ^testing.T) {
 	c := Call{d = &d, frame = frame[:]}
 	for lanes in ([?]int{1, 2, 4, 8}) {
 		c.err = .None
-		common.run_on_lanes(lanes, proc(data: rawptr) {
+		work.run_lanes(lanes, proc(data: rawptr) {
 			c := (^Call)(data)
-			_, c.err = decode_frame(c.d, c.frame)
+			_, err := decode_frame(c.d, c.frame)
+			if lane, _ := work.lane_here(); lane == 0 do c.err = err
 		}, &c, &stop)
 		testing.expect_value(t, c.err, prores.Error.Stopped)
 	}
@@ -169,4 +171,41 @@ stop_on_lanes :: proc(t: ^testing.T) {
 	f, err := decode_frame(&d, frame[:])
 	testing.expect_value(t, err, prores.Error.None)
 	testing.expect_value(t, f.width, 16)
+}
+
+// Every lane makes the call. A frame decodes the same on any number of
+// lanes, and a refused one (truncated, or none) leaves no lane waiting.
+@(test)
+frames_on_lanes :: proc(t: ^testing.T) {
+	Call :: struct {
+		d:     ^Decoder,
+		frame: []u8,
+		luma:  u16,
+		errs:  [3]prores.Error,
+	}
+	frame := build_frame(true, 8)
+	defer delete(frame)
+	d: Decoder
+	init_decoder(&d)
+	defer destroy_decoder(&d)
+	c := Call{d = &d, frame = frame[:]}
+	for lanes in ([?]int{1, 2, 4, 8}) {
+		c.luma, c.errs = 0, {}
+		work.run_lanes(lanes, proc(data: rawptr) {
+			c := (^Call)(data)
+			errs: [3]prores.Error
+			_, errs[0] = decode_frame(c.d, c.frame[:len(c.frame) - 3])
+			_, errs[1] = decode_frame(c.d, nil)
+			f: Frame
+			f, errs[2] = decode_frame(c.d, c.frame)
+			if lane, _ := work.lane_here(); lane == 0 {
+				c.errs = errs
+				if errs[2] == .None do c.luma = f.planes[0][0]
+			}
+		}, &c)
+		testing.expect(t, c.errs[0] != .None)
+		testing.expect(t, c.errs[1] != .None)
+		testing.expect_value(t, c.errs[2], prores.Error.None)
+		testing.expect_value(t, c.luma, 2048 + 8)
+	}
 }

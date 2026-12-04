@@ -1,6 +1,5 @@
 package main
 
-import common "../common"
 import work "deps:oplat/work"
 import benchmark_support "support"
 import media "../media"
@@ -171,7 +170,7 @@ main :: proc() {
 		if round < 7 do init_times[round] = time.duration_milliseconds(time.tick_since(t))
 		t = time.tick_now()
 		batch := Job_Batch{jobs = jobs}
-		common.lanes_run(workers, run_lane, &batch)
+		benchmark_support.on_lanes_alone(run_lane, &batch)
 		if round < 7 do times[round] = time.duration_milliseconds(time.tick_since(t))
 		for &j in jobs {
 			if j.err != .None ||

@@ -1,7 +1,6 @@
 package vp9_encoder
 
 import work "deps:oplat/work"
-import common "../../../common"
 import vp9 ".."
 import "base:intrinsics"
 import "core:mem"
@@ -202,35 +201,50 @@ init_encoder :: proc(e: ^Encoder, config: Encoder_Config) -> Error {
 
 // Packet and reconstructed planes are borrowed until the next call/destroy.
 // Input is planar 8-bit, with ceil(width >> ss_x), ceil(height >> ss_y) chroma.
+//
+// Every lane of a lane program may make an encode call, on the same encoder:
+// lane 0 gets the packet, and all code and flush the tiles and filter. What
+// the other lanes pass as planes is not read. Lane 0 with no planes only
+// passes the sync points.
 encode_frame :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int) -> (packet: []u8, keyframe: bool, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if e != nil && e.initialized && e.bit_depth != 8 do return nil, false, .Invalid_Argument
-	return encode_frame_internal(e, planes, strides, false)
+	prior: Error
+	if lane, _ := work.lane_here(); lane == 0 && e != nil && e.initialized && e.bit_depth != 8 do prior = .Invalid_Argument
+	return encode_frame_internal(e, planes, strides, false, prior)
 }
 
 // Input is planar 10-bit or 12-bit in u16 samples; strides count samples.
 encode_frame16 :: proc(e: ^Encoder, planes: [3][]u16, strides: [3]int) -> (packet: []u8, keyframe: bool, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if e == nil || !e.initialized do return nil, false, .Closed
-	if e.bit_depth <= 8 do return nil, false, .Invalid_Argument
+	prior: Error
+	if lane, _ := work.lane_here(); lane == 0 {
+		if e == nil || !e.initialized {
+			prior = .Closed
+		} else if e.bit_depth <= 8 {
+			prior = .Invalid_Argument
+		}
+	}
 	bytes := [3][]u8{slice.to_bytes(planes[0]), slice.to_bytes(planes[1]), slice.to_bytes(planes[2])}
-	return encode_frame_internal(e, bytes, strides, false)
+	return encode_frame_internal(e, bytes, strides, false, prior)
 }
 
 // Encodes an unshown alternate reference frame (show_frame = 0) into slot 2 (ALTREF_FRAME).
 encode_altref_frame :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int) -> (packet: []u8, err: Error) {
-	if e != nil && e.initialized && (e.frames == 0 || e.bit_depth != 8) do return nil, .Invalid_Argument
-	pkt, _, er := encode_frame_internal(e, planes, strides, true)
+	prior: Error
+	if lane, _ := work.lane_here(); lane == 0 && e != nil && e.initialized && (e.frames == 0 || e.bit_depth != 8) do prior = .Invalid_Argument
+	pkt, _, er := encode_frame_internal(e, planes, strides, true, prior)
 	return pkt, er
 }
 
 encode_altref_frame16 :: proc(e: ^Encoder, planes: [3][]u16, strides: [3]int) -> (packet: []u8, err: Error) {
-	if e == nil || !e.initialized do return nil, .Closed
-	if e.frames == 0 || e.bit_depth <= 8 do return nil, .Invalid_Argument
+	prior: Error
+	if lane, _ := work.lane_here(); lane == 0 {
+		if e == nil || !e.initialized {
+			prior = .Closed
+		} else if e.frames == 0 || e.bit_depth <= 8 {
+			prior = .Invalid_Argument
+		}
+	}
 	bytes := [3][]u8{slice.to_bytes(planes[0]), slice.to_bytes(planes[1]), slice.to_bytes(planes[2])}
-	pkt, _, er := encode_frame_internal(e, bytes, strides, true)
+	pkt, _, er := encode_frame_internal(e, bytes, strides, true, prior)
 	return pkt, er
 }
 
@@ -251,14 +265,56 @@ encode_existing_frame :: proc(e: ^Encoder, slot: int = 2) -> (packet: []u8, err:
 	return e.packet[:], .None
 }
 
+// A frame, every lane: lane 0 does the serial parts, and all code the tiles,
+// filter and flush the tiles. `prior` is lane 0's error so far, with which
+// the lanes only pass the sync points.
 @(private)
-encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_altref: bool) -> (packet: []u8, keyframe: bool, err: Error) {
-	if e == nil || !e.initialized do return nil, false, .Closed
+encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_altref: bool, prior: Error) -> (packet: []u8, keyframe: bool, err: Error) {
+	lane, _ := work.lane_here()
+	err = prior
+	batch: Tile_Batch
+	if lane == 0 && err == .None {
+		err = begin_frame(e, planes, strides, is_altref)
+		if err == .None do batch = {tiles = e.tiles, high = e.bit_depth > 8}
+	}
+	// A stop, as a failed append below, leaves the references and frame
+	// counter untouched.
+	high := claim_tiles(&batch)
+	filter := false
+	if lane == 0 && err == .None {
+		if work.stopped() {
+			err = .Stopped
+		} else {
+			filter = !e.lossless && !e.config.disable_loop_filter
+		}
+	}
+	stopped := high ? filter_frame(e, u16, filter) : filter_frame(e, u8, filter)
+	saved: vp9.Probabilities = ---
+	batch = {}
+	if lane == 0 && err == .None {
+		if stopped {
+			err = .Stopped
+		} else {
+			saved = e.probs
+			count_and_write_header(e)
+			batch = {tiles = e.tiles, flush = true}
+		}
+	}
+	claim_tiles(&batch)
+	if lane != 0 || err != .None do return nil, false, err
+	if work.stopped() {e.probs = saved; return nil, false, .Stopped}
+	return end_frame(e, &saved, is_altref)
+}
+
+// Lane 0's part of a frame before its tiles are coded.
+@(private)
+begin_frame :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_altref: bool) -> Error {
+	if e == nil || !e.initialized do return .Closed
 	sample_bytes := i128(e.bit_depth > 8 ? 2 : 1)
 	for p in 0 ..< 3 {
 		sx, sy := p > 0 ? e.ss_x : 0, p > 0 ? e.ss_y : 0
 		w, h := (e.config.width + sx) >> uint(sx), (e.config.height + sy) >> uint(sy)
-		if strides[p] < w || (i128(h - 1) * i128(strides[p]) + i128(w)) * sample_bytes > i128(len(planes[p])) do return nil, false, .Invalid_Argument
+		if strides[p] < w || (i128(h - 1) * i128(strides[p]) + i128(w)) * sample_bytes > i128(len(planes[p])) do return .Invalid_Argument
 	}
 	context.allocator = e.allocator
 	e.input, e.input_strides = planes, strides
@@ -350,11 +406,14 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 		for &v in t.above_context do v = {}
 		for &a in t.above_nonzero do for &v in a do v = 0
 	}
-	// A stop, as a failed append below, leaves the references and frame
-	// counter untouched.
-	batch := Tile_Batch{tiles = e.tiles}
-	common.lanes_run(len(e.tiles), encode_tiles, &batch)
-	if work.stopped() || filter_frame(e) do return nil, false, .Stopped
+	return .None
+}
+
+// Lane 0's part between the filter and the tiles' flush: the borders, the
+// counts and the compressed header.
+@(private)
+count_and_write_header :: proc(e: ^Encoder) {
+	context.allocator = e.allocator
 	extend_borders(e)
 	e.counts = {}
 	for &t in e.tiles {
@@ -362,13 +421,17 @@ encode_frame_internal :: proc(e: ^Encoder, planes: [3][]u8, strides: [3]int, is_
 		for s in 0 ..< vp9.MAX_SEGMENTS do e.counts.seg_tree[s] += t.counts.seg_tree[s]
 		for ctx in 0 ..< 3 do for b in 0 ..< 2 do e.counts.seg_pred[ctx][b] += t.counts.seg_pred[ctx][b]
 	}
-	saved := e.probs
 	update_segmentation_probs(e)
 	build_compressed_header(e)
 	build_sym_probs(e)
-	batch = Tile_Batch{tiles = e.tiles}
-	common.lanes_run(len(e.tiles), flush_tiles, &batch)
-	if work.stopped() {e.probs = saved; return nil, false, .Stopped}
+}
+
+// Lane 0's part after it: the packet, adaptation and the references.
+// `saved` is the probabilities before the frame's updates.
+@(private)
+end_frame :: proc(e: ^Encoder, saved: ^vp9.Probabilities, is_altref: bool) -> (packet: []u8, keyframe: bool, err: Error) {
+	context.allocator = e.allocator
+	saved := saved^
 	// A failed append leaves the reference and frame counter untouched.
 	failed := e.header.failed
 	for &t in e.tiles do failed ||= t.b.failed
@@ -494,29 +557,30 @@ tile_limits :: proc(sb_cols: int) -> (minimum, maximum: int) {
 @(private)
 Tile_Batch :: struct {
 	tiles: []Tile,
-	next:  int,
+	next:  int, // atomic: the next tile to claim
+	flush: bool, // the tiles are flushed, not coded
+	high:  bool, // u16 samples
 }
 
+// Every lane claims tiles of the batch lane 0 has, which is none if its
+// `tiles` is empty, and codes or flushes them. `high` is the batch's.
 @(private)
-encode_tiles :: proc(data: rawptr) {
-	b := (^Tile_Batch)(data)
+claim_tiles :: proc(batch: ^Tile_Batch) -> (high: bool) {
+	b := batch.tiles != nil ? batch : nil // lane 0's; the other lanes take it below
+	work.lane_broadcast(&b)
+	if b == nil do return false
+	high = b.high
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
-		if i >= len(b.tiles) do return
+		if i >= len(b.tiles) do break
 		t := &b.tiles[i]
 		context.allocator = t.e.allocator
-		encode_tile(t)
+		if b.flush {
+			flush_tile(t)
+		} else {
+			encode_tile(t)
+		}
 	}
-}
-
-@(private)
-flush_tiles :: proc(data: rawptr) {
-	b := (^Tile_Batch)(data)
-	for !work.stopped() {
-		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
-		if i >= len(b.tiles) do return
-		t := &b.tiles[i]
-		context.allocator = t.e.allocator
-		flush_tile(t)
-	}
+	work.lane_sync()
+	return
 }

@@ -1,7 +1,5 @@
 package h265_encoder
 
-import work "deps:oplat/work"
-import common "../../../common"
 import "base:intrinsics"
 
 // ---------------------------------------------------------------------------
@@ -549,40 +547,18 @@ deblock_rows :: proc(rows: ^Deblock_Rows, first, end: int, $vertical: bool) {
 	}
 }
 
-@(private)
-deblock_lane :: proc(rows: ^Deblock_Rows, $vertical: bool) {
-	for !work.stopped() {
-		cty := intrinsics.atomic_add_explicit(&rows.next, 1, .Relaxed)
-		if cty >= rows.enc.ctu_rows do return
-		deblock_rows(rows, cty, cty + 1, vertical)
-	}
-}
-
-@(private)
-deblock_vertical_lane :: proc(data: rawptr) {
-	deblock_lane(cast(^Deblock_Rows)data, true)
-}
-
-@(private)
-deblock_horizontal_lane :: proc(data: rawptr) {
-	deblock_lane(cast(^Deblock_Rows)data, false)
-}
-
 // Apply the in-loop deblocking filter to an arbitrary frame, including the
-// pre-SAO snapshot. The immutable CU grid is shared. A synchronous lanes
-// call joins each orientation before the next one reads its filtered
-// samples; the request lives on the caller's stack and no lane allocates.
+// pre-SAO snapshot. The immutable CU grid is shared. Lane 0's, inside a call:
+// each orientation is a section of the lanes, which ends before the next
+// reads its filtered samples; the rows live on lane 0's stack and no lane
+// allocates.
 deblock_frame_on :: proc(enc: ^Encoder, frame: ^Frame) -> (stopped: bool) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
 	rows := Deblock_Rows {
 		enc   = enc,
 		frame = frame,
 	}
 	// A stop (oplat:work) leaves the frame part filtered.
-	common.lanes_run(enc.ctu_rows, deblock_vertical_lane, &rows)
-	if work.stopped() do return true
+	if lead_section({rows = &rows, vertical = true}) do return true
 	rows.next = 0
-	common.lanes_run(enc.ctu_rows, deblock_horizontal_lane, &rows)
-	return work.stopped()
+	return lead_section({rows = &rows})
 }

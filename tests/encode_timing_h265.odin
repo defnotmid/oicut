@@ -195,19 +195,22 @@ main :: proc() {
 		// WPP changes CABAC row substreams; only tile search uses the lanes.
 		actual_wpp = enc.config.wpp
 		t = time.tick_now()
-		for f in 0 ..< frames {
-			src := pixels[f * frame_size:]
-			h265.encode_frame(
-				&enc,
-				&src[0],
-				&src[width * height],
-				&src[width * height + width * height / 4],
-				width,
-				width / 2,
-				&out,
-			)
+		// Every lane encodes each frame and flushes; lane 0 has the stream.
+		Round :: struct {
+			enc:                               ^h265.Encoder,
+			pixels:                            []h265.Sample,
+			out:                               ^[dynamic]u8,
+			frames, frame_size, width, height: int,
 		}
-		h265.flush_encoder(&enc, &out)
+		round := Round{&enc, pixels, &out, frames, frame_size, width, height}
+		benchmark_support.every_lane(&round, proc(c: ^Round) {
+			width, height := c.width, c.height
+			for f in 0 ..< c.frames {
+				src := c.pixels[f * c.frame_size:]
+				h265.encode_frame(c.enc, &src[0], &src[width * height], &src[width * height + width * height / 4], width, width / 2, c.out)
+			}
+			h265.flush_encoder(c.enc, c.out)
+		})
 		times[r] = time.duration_milliseconds(time.tick_since(t))
 
 		h265.destroy_encoder(&enc)

@@ -120,40 +120,64 @@ destroy_decoder :: proc(d: ^Decoder) {
 
 // Decodes one container packet: a frame or a superframe. Returns the shown
 // picture, if the packet shows one (hidden alt-ref frames show none).
+//
+// Every lane of a lane program may make the call, on the same decoder: lane
+// 0 parses and returns the picture, and all decode the tiles and filter.
+// What the other lanes pass as `data` is not read, and they get no picture.
+// Lane 0 with no data only passes the sync points.
 decode_packet :: proc(d: ^Decoder, data: []u8) -> (picture: Picture, shown: bool, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if len(data) == 0 do return {}, false, .Invalid_Data
-	frames: [8][]u8
-	count := 0
-	last := data[len(data) - 1]
-	if last & 0xE0 == 0xC0 {
-		bytes := int(last >> 3 & 3) + 1
-		n := int(last & 7) + 1
-		index_size := 2 + bytes * n
-		if index_size <= len(data) && data[len(data) - index_size] == last {
-			at := len(data) - index_size + 1
-			offset := 0
-			for _ in 0 ..< n {
-				size := 0
-				for k in 0 ..< bytes do size |= int(data[at + k]) << uint(8 * k)
-				at += bytes
-				if size > len(data) - index_size - offset do return {}, false, .Invalid_Data
-				frames[count] = data[offset:][:size]
-				count += 1
-				offset += size
+	// The packet's frames: one, or a superframe's.
+	split :: proc(data: []u8, frames: ^[8][]u8) -> (count: int, err: Error) {
+		if len(data) == 0 do return 0, .Invalid_Data
+		last := data[len(data) - 1]
+		if last & 0xE0 == 0xC0 {
+			bytes := int(last >> 3 & 3) + 1
+			n := int(last & 7) + 1
+			index_size := 2 + bytes * n
+			if index_size <= len(data) && data[len(data) - index_size] == last {
+				at := len(data) - index_size + 1
+				offset := 0
+				for _ in 0 ..< n {
+					size := 0
+					for k in 0 ..< bytes do size |= int(data[at + k]) << uint(8 * k)
+					at += bytes
+					if size > len(data) - index_size - offset do return 0, .Invalid_Data
+					frames[count] = data[offset:][:size]
+					count += 1
+					offset += size
+				}
 			}
 		}
+		if count == 0 {
+			frames[0] = data
+			count = 1
+		}
+		return
 	}
-	if count == 0 {
-		frames[0] = data
-		count = 1
+	lane, _ := work.lane_here()
+	frames: [8][]u8
+	count, at := 0, 0
+	if lane == 0 {
+		count, err = split(data, &frames)
+		if err == .None do d.shown = nil
 	}
-	d.shown = nil
-	for frame in frames[:count] {
-		if len(frame) == 0 do continue
-		decode_frame(d, frame) or_return
+	// Each frame in turn: lane 0 hands decode_frame the next, or none, and
+	// tells the lanes with it whether it is the last.
+	for {
+		frame: []u8
+		if lane == 0 && err == .None {
+			for at < count && len(frames[at]) == 0 do at += 1
+			if at < count {
+				frame = frames[at]
+				at += 1
+			}
+			for at < count && len(frames[at]) == 0 do at += 1
+		}
+		ferr, last := decode_frame(d, frame, at >= count)
+		if lane == 0 && err == .None do err = ferr
+		if last do break
 	}
+	if lane != 0 || err != .None do return {}, false, err
 	if d.shown == nil do return {}, false, .None
 	return picture_of(d.shown), true, .None
 }
@@ -186,20 +210,87 @@ plane :: #force_inline proc(f: ^Frame, i: int, $T: typeid) -> []T #no_bounds_che
 	return slice.reinterpret([]T, f.storage[f.offsets[i]:][:bytes])
 }
 
+// What lane 0 found in a frame's headers, for every lane.
 @(private)
-decode_frame :: proc(d: ^Decoder, data: []u8) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
+Frame_Plan :: struct {
+	tiles:  ^Tile_Job, // nil: no tiles (no frame, a shown existing one, or an error)
+	rows:   int, // tile rows
+	filter: bool, // the loop filter runs
+	high:   bool, // u16 samples
+	last:   bool, // the packet's last frame
+}
+
+// One frame, every lane: lane 0 does the headers and the frame's end, and
+// all the tile rows and the loop filter. `data` and `last` are lane 0's:
+// with no data it has no frame, and the lanes only pass the sync point.
+// `last` comes back to every lane.
+@(private)
+decode_frame :: proc(d: ^Decoder, data: []u8, last: bool) -> (err: Error, was_last: bool) {
+	lane, _ := work.lane_here()
+	job: Tile_Job
+	plan := Frame_Plan{last = last}
+	if lane == 0 && len(data) > 0 {
+		tiles: []u8
+		has_tiles: bool
+		tiles, has_tiles, err = begin_frame(d, data)
+		if err == .None && has_tiles {
+			job = {d = d, rest = tiles}
+			err = set_tile_row(&job, 0)
+			if err == .None {
+				plan.tiles, plan.rows = &job, 1 << uint(d.h.tile_rows_log2)
+				plan.filter, plan.high = d.loop_filter.level != 0, d.bit_depth != 8
+			}
+		}
+	}
+	work.lane_broadcast(&plan)
+	if plan.tiles == nil do return err, plan.last
+	j := plan.tiles
+	for row in 0 ..< plan.rows {
+		if row > 0 {
+			// Lane 0 sets the row's tiles, or none after an error.
+			if lane == 0 {
+				j.count = 0
+				if err == .None do err = set_tile_row(j, row)
+			}
+			work.lane_sync()
+		}
+		if j.count == 0 do break
+		for !work.stopped() {
+			i := intrinsics.atomic_add_explicit(&j.next, 1, .Relaxed)
+			if i >= j.count do break
+			if plan.high {
+				decode_tile(j.tiles[i], u16)
+			} else {
+				decode_tile(j.tiles[i], u8)
+			}
+		}
+		work.lane_sync()
+		if lane == 0 do err = end_tile_row(j)
+	}
+	if plan.filter {
+		filter := lane == 0 && err == .None
+		stopped := plan.high ? filter_frame(d, u16, filter) : filter_frame(d, u8, filter)
+		if filter && stopped do err = .Stopped
+	}
+	if lane != 0 || err != .None do return err, plan.last
+	end_frame(d)
+	return .None, plan.last
+}
+
+// Lane 0's part of a frame before its tiles: the headers, the frame's
+// buffers and probabilities. A shown existing frame has no tiles.
+@(private)
+begin_frame :: proc(d: ^Decoder, data: []u8) -> (tiles: []u8, has_tiles: bool, err: Error) {
 	uncompressed_header(d, data) or_return
 	h := &d.h
 	if h.show_existing_frame {
 		f := d.refs[h.frame_to_show]
-		if f == nil do return .Invalid_Data
+		if f == nil do return nil, false, .Invalid_Data
 		d.shown = f
-		return .None
+		return nil, false, .None
 	}
-	if h.compressed_size == 0 || h.uncompressed_size + h.compressed_size > len(data) do return .Invalid_Data
-	if h.width > 16384 || h.height > 16384 do return .Unsupported
+	if h.compressed_size == 0 || h.uncompressed_size + h.compressed_size > len(data) do return nil, false, .Invalid_Data
+	if h.width > 16384 || h.height > 16384 do return nil, false, .Unsupported
 	allocate_frame(d) or_return
 	allocate_grids(d) or_return
 	d.filter_levels = vp9.filter_levels(&d.loop_filter, &d.segmentation)
@@ -216,13 +307,16 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> Error {
 	d.probs = d.contexts[h.frame_context_idx]
 	d.counts = {}
 	b: common.Bool_Decoder
-	if !init_bool(&b, data[h.uncompressed_size:][:h.compressed_size]) do return .Invalid_Data
+	if !init_bool(&b, data[h.uncompressed_size:][:h.compressed_size]) do return nil, false, .Invalid_Data
 	compressed_header(d, &b)
-	if common.bool_overrun(&b) do return .Invalid_Data
+	if common.bool_overrun(&b) do return nil, false, .Invalid_Data
+	return data[h.uncompressed_size + h.compressed_size:], true, .None
+}
 
-	decode_tiles(d, data[h.uncompressed_size + h.compressed_size:]) or_return
-	if d.loop_filter.level != 0 && apply_loop_filter(d) do return .Stopped
-
+// Lane 0's part after them: adaptation, and the references for the next frame.
+@(private)
+end_frame :: proc(d: ^Decoder) {
+	h := &d.h
 	// Backward adaptation (6.1.2) from the context loaded before this frame.
 	if !h.error_resilient && !h.frame_parallel {
 		saved := &d.contexts[h.frame_context_idx]
@@ -252,7 +346,6 @@ decode_frame :: proc(d: ^Decoder, data: []u8) -> Error {
 	d.sized = true
 	d.last_width, d.last_height = h.width, h.height
 	if h.show_frame do d.shown = d.cur
-	return .None
 }
 
 // Takes a buffer no reference slot holds and that is not the picture the
@@ -311,104 +404,104 @@ allocate_grids :: proc(d: ^Decoder) -> Error {
 	return .None
 }
 
+// The frame's loop filter, every lane: lane 0 says whether it has a frame to
+// filter (`filter`), and with none the lanes only pass the sync point.
 @(private)
-apply_loop_filter :: proc(d: ^Decoder) -> (stopped: bool) {
-	return d.bit_depth == 8 ? filter_frame(d, u8) : filter_frame(d, u16)
-}
-
-@(private)
-filter_frame :: proc(d: ^Decoder, $T: typeid) -> (stopped: bool) {
-	h := &d.h
-	f := vp9.Loop_Filter_Frame(T) {
-		cells     = d.filter_cells[:],
-		mi_rows   = h.mi_rows,
-		mi_cols   = h.mi_cols,
-		ss_x      = d.ss_x,
-		ss_y      = d.ss_y,
-		bit_depth = d.bit_depth,
-		limits    = vp9.filter_limits(d.loop_filter.sharpness),
+filter_frame :: proc(d: ^Decoder, $T: typeid, filter: bool) -> (stopped: bool) {
+	f: vp9.Loop_Filter_Frame(T)
+	sb_rows, sb_cols: int
+	if filter {
+		h := &d.h
+		f = {
+			cells     = d.filter_cells[:],
+			mi_rows   = h.mi_rows,
+			mi_cols   = h.mi_cols,
+			ss_x      = d.ss_x,
+			ss_y      = d.ss_y,
+			bit_depth = d.bit_depth,
+			limits    = vp9.filter_limits(d.loop_filter.sharpness),
+		}
+		for i in 0 ..< 3 {
+			f.planes[i] = plane(d.cur, i, T)
+			f.strides[i] = d.cur.strides[i]
+		}
+		sb_rows, sb_cols = h.sb64_rows, h.sb64_cols
 	}
-	for i in 0 ..< 3 {
-		f.planes[i] = plane(d.cur, i, T)
-		f.strides[i] = d.cur.strides[i]
-	}
-	return vp9.loop_filter_frame(&f, h.sb64_rows, h.sb64_cols)
+	return vp9.loop_filter_frame(filter ? &f : nil, sb_rows, sb_cols)
 }
 
 // ---- Tiles --------------------------------------------------------------------------
 
+// A frame's tiles, a tile row at a time: lane 0 sets a row's tiles and every
+// lane claims them.
 @(private)
 Tile_Job :: struct {
 	d:     ^Decoder,
-	tiles: []^Tile,
-	next:  int,
+	rest:  []u8, // the tile data not yet given to a row
+	tiles: []^Tile, // this row's
+	count: int, // of this row's tiles; 0 when there is no row to decode
+	next:  int, // atomic: the next tile to claim
 }
 
+// Lane 0's part before a tile row: the row's tiles, and before the first
+// the contexts above.
 @(private)
-decode_tiles :: proc(d: ^Decoder, data: []u8) -> Error {
+set_tile_row :: proc(job: ^Tile_Job, row: int) -> Error {
+	d := job.d
 	h := &d.h
 	cols, rows := 1 << uint(h.tile_cols_log2), 1 << uint(h.tile_rows_log2)
-	for &a in d.above_nonzero do for &v in a do v = 0
-	for &v in d.above_partition do v = 0
-	for &v in d.above_seg_pred do v = 0
-	for len(d.tiles) < cols {
-		t := new(Tile)
-		if t == nil do return .Out_Of_Memory
-		append(&d.tiles, t)
+	if row == 0 {
+		for &a in d.above_nonzero do for &v in a do v = 0
+		for &v in d.above_partition do v = 0
+		for &v in d.above_seg_pred do v = 0
+		for len(d.tiles) < cols {
+			t := new(Tile)
+			if t == nil do return .Out_Of_Memory
+			append(&d.tiles, t)
+		}
 	}
-	rest := data
+	rest := job.rest
 	offset :: proc(n, mis, log2: int) -> int {
 		sbs := (mis + 7) >> 3
 		return min(((n * sbs) >> uint(log2)) << 3, mis)
 	}
-	for row in 0 ..< rows {
-		for col in 0 ..< cols {
-			t := d.tiles[col]
-			size := len(rest)
-			if row != rows - 1 || col != cols - 1 {
-				if len(rest) < 4 do return .Invalid_Data
-				size = int(rest[0]) << 24 | int(rest[1]) << 16 | int(rest[2]) << 8 | int(rest[3])
-				rest = rest[4:]
-				if size > len(rest) do return .Invalid_Data
-			}
-			t.d = d
-			t.data = rest[:size]
-			t.mi_row_start = offset(row, h.mi_rows, h.tile_rows_log2)
-			t.mi_row_end = offset(row + 1, h.mi_rows, h.tile_rows_log2)
-			t.mi_col_start = offset(col, h.mi_cols, h.tile_cols_log2)
-			t.mi_col_end = offset(col + 1, h.mi_cols, h.tile_cols_log2)
-			t.err = .None
-			rest = rest[size:]
+	for col in 0 ..< cols {
+		t := d.tiles[col]
+		size := len(rest)
+		if row != rows - 1 || col != cols - 1 {
+			if len(rest) < 4 do return .Invalid_Data
+			size = int(rest[0]) << 24 | int(rest[1]) << 16 | int(rest[2]) << 8 | int(rest[3])
+			rest = rest[4:]
+			if size > len(rest) do return .Invalid_Data
 		}
-		job := Tile_Job{d, d.tiles[:cols], 0}
-		common.lanes_run(cols, run_tiles, &job)
-		stopped := work.stopped()
-		for t in d.tiles[:cols] {
-			if t.err != .None {
-				t.coefs = {}
-				return t.err
-			}
-			vp9.add_counts(&d.counts, &t.counts)
-		}
-		// Tiles a stop skipped are untouched; the frame is dropped as on an error.
-		if stopped do return .Stopped
+		t.d = d
+		t.data = rest[:size]
+		t.mi_row_start = offset(row, h.mi_rows, h.tile_rows_log2)
+		t.mi_row_end = offset(row + 1, h.mi_rows, h.tile_rows_log2)
+		t.mi_col_start = offset(col, h.mi_cols, h.tile_cols_log2)
+		t.mi_col_end = offset(col + 1, h.mi_cols, h.tile_cols_log2)
+		t.err = .None
+		rest = rest[size:]
 	}
+	job.rest = rest
+	job.tiles, job.count, job.next = d.tiles[:cols], cols, 0
 	return .None
 }
 
+// Lane 0's part after one: the tiles' errors and counts.
 @(private)
-run_tiles :: proc(data: rawptr) {
-	job := (^Tile_Job)(data)
-	for !work.stopped() {
-		i := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
-		if i >= len(job.tiles) do return
-		t := job.tiles[i]
-		if job.d.bit_depth == 8 {
-			decode_tile(t, u8)
-		} else {
-			decode_tile(t, u16)
+end_tile_row :: proc(job: ^Tile_Job) -> Error {
+	d := job.d
+	stopped := work.stopped()
+	for t in job.tiles {
+		if t.err != .None {
+			t.coefs = {}
+			return t.err
 		}
+		vp9.add_counts(&d.counts, &t.counts)
 	}
+	// Tiles a stop skipped are untouched; the frame is dropped as on an error.
+	return stopped ? .Stopped : .None
 }
 
 // A reference's scale against the current frame in 1/16384 steps, and the

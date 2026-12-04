@@ -56,6 +56,34 @@ receive_all :: proc(session: ^media.Session, c: ^Count) {
 	}
 }
 
+// One round's sends, every lane (the decoders' parallel work is made by all):
+// lane 0 has the results and receives the output.
+Round :: struct {
+	session: ^media.Session,
+	setup:   [][]u8,
+	packets: []media.Packet,
+	framing: media.Framing,
+	count:   ^Count,
+}
+
+decode_round :: proc(c: ^Round) {
+	lane0 := benchmark_support.lane0()
+	for nal in c.setup {
+		e := media.decode(c.session, {data = nal, framing = c.framing})
+		if lane0 && e != .None do fail("parameter set: %v", e)
+	}
+	for p in c.packets {
+		e := media.decode(c.session, p)
+		if !lane0 do continue
+		if e != .None do fail("decode: %v %s", e, c.session.error_detail)
+		receive_all(c.session, c.count)
+	}
+	e := media.drain(c.session)
+	if !lane0 do return
+	if e != .None do fail("drain: %v", e)
+	receive_all(c.session, c.count)
+}
+
 main :: proc() {
 	threads, _ := strconv.parse_int(os.get_env("THREADS", context.temp_allocator))
 	if benchmark_support.on_lanes(threads, main) do return
@@ -88,14 +116,8 @@ main :: proc() {
 		if e := media.open(&session, config, providers[:]); e != .None do fail("session: %v %s", e, session.error_detail)
 		count.units = 0
 		start := time.tick_now()
-		framing: media.Framing = config.codec == .AV1 ? .Frame : .NAL
-		for nal in setup do if e := media.decode(&session, {data = nal, framing = framing}); e != .None do fail("parameter set: %v", e)
-		for p in packets {
-			if e := media.decode(&session, p); e != .None do fail("decode: %v %s", e, session.error_detail)
-			receive_all(&session, &count)
-		}
-		if e := media.drain(&session); e != .None do fail("drain: %v", e)
-		receive_all(&session, &count)
+		round_on_lanes := Round{&session, setup[:], packets[:], config.codec == .AV1 ? .Frame : .NAL, &count}
+		benchmark_support.every_lane(&round_on_lanes, decode_round)
 		ms := time.duration_milliseconds(time.tick_since(start))
 		media.close(&session)
 		if round > 0 do times[round - 1] = ms
@@ -110,17 +132,27 @@ main :: proc() {
 image :: proc(path: string) {
 	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil do fail("cannot read %s", path)
-	times: [ROUNDS - 1]f64
-	width, height: int
-	for round in 0 ..< ROUNDS {
-		start := time.tick_now()
-		img, e := webp.decode(data)
-		ms := time.duration_milliseconds(time.tick_since(start))
-		if e != .None do fail("webp: %v", e)
-		width, height = img.width, img.height
-		webp.destroy_image(&img)
-		if round > 0 do times[round - 1] = ms
+	Rounds :: struct {
+		data:          []u8,
+		times:         [ROUNDS - 1]f64,
+		width, height: int,
 	}
+	rounds := Rounds{data = data}
+	// Every lane decodes each round; lane 0 has the image and times it.
+	benchmark_support.every_lane(&rounds, proc(c: ^Rounds) {
+		lane0 := benchmark_support.lane0()
+		for round in 0 ..< ROUNDS {
+			start := time.tick_now()
+			img, e := webp.decode(c.data)
+			if !lane0 do continue
+			ms := time.duration_milliseconds(time.tick_since(start))
+			if e != .None do fail("webp: %v", e)
+			c.width, c.height = img.width, img.height
+			webp.destroy_image(&img)
+			if round > 0 do c.times[round - 1] = ms
+		}
+	})
+	times, width, height := rounds.times, rounds.width, rounds.height
 	slice.sort(times[:])
 	fmt.printfln("oicut decode: codec=WebP pixels=%d codec_ms=%.3f min_ms=%.3f max_ms=%.3f", width * height, times[3], times[0], times[6])
 }

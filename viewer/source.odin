@@ -6,6 +6,7 @@ import video "../video"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "deps:oplat/work"
 
 // What the viewer plays: a container through video.Reader (MP4, MOV, WebM),
 // or a raw elementary stream decoded directly (Annex-B H.264/H.265, ADTS AAC).
@@ -110,10 +111,32 @@ source_close :: proc(s: ^Source) {
 	s^ = {}
 }
 
+// A read of the movie, which every lane of the viewer makes (video.Reader's
+// decoding and conversion run on all of them), or the end of the program.
+Movie_Read :: struct {
+	reader:  ^video.Reader,
+	into:    ^[dynamic]u8,
+	seconds: f64,
+	seek:    bool,
+	over:    bool,
+}
+
+// The player's read: it hands the read to the other lanes and makes it.
+movie_read :: proc(s: ^Source, seek: bool, seconds: f64) -> (video.Frame, video.Error) {
+	read := Movie_Read{&s.reader, &s.rgba, seconds, seek, false}
+	work.lane_broadcast(&read)
+	return movie_frame(read)
+}
+
+movie_frame :: proc(read: Movie_Read) -> (video.Frame, video.Error) {
+	if read.seek do return video.read_rgba_at(read.reader, read.seconds, read.into)
+	return video.read_rgba(read.reader, read.into)
+}
+
 // The next frame in presentation order, or ok = false at the end.
 source_next_frame :: proc(s: ^Source) -> (f: Frame, ok: bool) {
 	if s.kind == .Movie {
-		mf, e := video.read_rgba(&s.reader, &s.rgba)
+		mf, e := movie_read(s, false, 0)
 		if e != .None {
 			if e != .End_Of_Stream do s.error_detail = fmt.aprintf("decode: %v %s", e, s.reader.error_detail)
 			return {}, false
@@ -137,7 +160,7 @@ source_seek :: proc(s: ^Source, seconds: f64) -> (f: Frame, ok: bool) {
 	case .Movie:
 		if s.has_audio do video.seek_audio(&s.reader, seconds)
 		if !s.has_video do return {}, false
-		mf, e := video.read_rgba_at(&s.reader, seconds, &s.rgba)
+		mf, e := movie_read(s, true, seconds)
 		if e != .None do return {}, false
 		return {s.rgba[:], mf.width, mf.height, mf.time, mf.index}, true
 	case .Raw_Video:

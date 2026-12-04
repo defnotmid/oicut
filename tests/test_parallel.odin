@@ -138,7 +138,7 @@ main :: proc() {
 	defer delete(stream)
 	t0 := time.now()
 	assert(
-		avc_enc.encode_frame(
+		encode(
 			&encoder,
 			scratch_yuv.y,
 			scratch_yuv.u,
@@ -216,4 +216,22 @@ main :: proc() {
 		fmt.println("\n[FAIL] Decoder did not mark frame ready.")
 		os.exit(1)
 	}
+}
+
+// encode_frame on every lane (on_lanes); lane 0's result.
+encode :: proc(st: ^avc_enc.Encoder_State, y, u, v: [^]u8, y_stride, uv_stride: int, idr: bool, out: ^[dynamic]u8) -> avc_enc.Error {
+	Call :: struct {
+		st:                  ^avc_enc.Encoder_State,
+		y, u, v:             [^]u8,
+		y_stride, uv_stride: int,
+		idr:                 bool,
+		out:                 ^[dynamic]u8,
+		err:                 avc_enc.Error,
+	}
+	c := Call{st, y, u, v, y_stride, uv_stride, idr, out, .None}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		err := avc_enc.encode_frame(c.st, c.y, c.u, c.v, c.y_stride, c.uv_stride, c.idr, c.out)
+		if benchmark_support.lane0() do c.err = err
+	})
+	return c.err
 }

@@ -1,6 +1,6 @@
 package webp
 
-import common "../../common"
+import work "deps:oplat/work"
 
 // Animated WebP (RFC 9649, "Animation"): frames decoded in order onto a
 // canvas, each a rectangle that overwrites or alpha-blends what the previous
@@ -80,16 +80,42 @@ destroy_animation :: proc(a: ^Animation) {
 
 // Decodes the next frame onto the canvas; past the last it starts over.
 next_frame :: proc(a: ^Animation) -> (frame: Frame, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
+	lane, _ := work.lane_here()
+	fd: Frame_Decode
+	if lane == 0 do err = next_frame_begin(a, &fd)
+	yuv_rows(&fd.rows)
+	if lane != 0 do return {}, .None
+	return next_frame_end(a, &fd, err)
+}
+
+// A frame being decoded: its own RGBA, before it goes onto the canvas.
+@(private)
+Frame_Decode :: struct {
+	pixels: []u8,
+	rows:   Rows_Job,
+}
+
+// Lane 0's part of next_frame before the rows.
+@(private)
+next_frame_begin :: proc(a: ^Animation, fd: ^Frame_Decode) -> Error {
 	if a.next == len(a.frames) {
 		a.next, a.time = 0, 0
 	}
 	if a.next == 0 do for &v in a.disposed do v = 0 // the canvas starts transparent
 	f := &a.frames[a.next]
-	img := decode_frame(f, a.allocator) or_return
-	defer destroy_image(&img, a.allocator)
-	if img.width != f.width || img.height != f.height do return {}, .Invalid
+	fd.pixels, _ = make([]u8, f.width * f.height * 4, a.allocator)
+	if fd.pixels == nil do return .Out_Of_Memory
+	return frame_planes(f, fd.pixels, a.allocator, &fd.rows)
+}
+
+// Lane 0's part after them: the frame onto the canvas. `err` is its error
+// so far.
+@(private)
+next_frame_end :: proc(a: ^Animation, fd: ^Frame_Decode, err: Error) -> (frame: Frame, result: Error) {
+	defer delete(fd.pixels, a.allocator)
+	rows_end(&fd.rows, a.allocator, err) or_return
+	f := &a.frames[a.next]
+	img := Image{f.width, f.height, fd.pixels}
 	copy(a.canvas, a.disposed)
 	stride := a.features.width * 4
 	prev := a.next > 0 ? &a.frames[a.next - 1] : nil

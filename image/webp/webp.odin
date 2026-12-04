@@ -7,7 +7,6 @@
 package webp
 
 import work "deps:oplat/work"
-import common "../../common"
 import "base:intrinsics"
 import "core:slice"
 import "core:simd"
@@ -228,12 +227,22 @@ get_features :: proc(data: []u8) -> (ft: Features, err: Error) {
 // Decodes a still image, or an animation's first frame on its canvas.
 // On the caller's lanes, rows convert in parallel.
 decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	ft := get_features(data) or_return
-	pixels, perr := make([]u8, ft.width * ft.height * 4, allocator)
-	if perr != nil do return {}, .Out_Of_Memory
-	if err = decode_into(data, pixels, allocator); err != .None {
+	lane, _ := work.lane_here()
+	ft: Features
+	pixels: []u8
+	if lane == 0 {
+		ft, err = get_features(data)
+		if err == .None {
+			pixels, _ = make([]u8, ft.width * ft.height * 4, allocator)
+			if pixels == nil do err = .Out_Of_Memory
+		}
+	}
+	// Every lane goes on, so that all pass decode_into's sync point: with an
+	// error, lane 0 hands it no data, which it refuses there.
+	into := decode_into(err == .None ? data : nil, pixels, allocator)
+	if lane != 0 do return {}, .None
+	if err == .None do err = into
+	if err != .None {
 		delete(pixels, allocator)
 		return {}, err
 	}
@@ -243,25 +252,39 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: 
 // Decodes into `pixels`, width * height * 4 bytes (from get_features).
 // Scratch comes from `allocator` and is freed before returning.
 decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	ft := get_features(data) or_return
-	if len(pixels) < ft.width * ft.height * 4 do return .Invalid
-	if ft.animated {
-		a: Animation
-		init_animation(&a, data, allocator) or_return
+	// Lane 0's part before the rows: a still's planes, or an animation opened
+	// and its first frame's planes.
+	begin :: proc(data: []u8, pixels: []u8, allocator: Allocator, a: ^Animation, fd: ^Frame_Decode, rows: ^Rows_Job) -> (animated: bool, err: Error) {
+		ft := get_features(data) or_return
+		if len(pixels) < ft.width * ft.height * 4 do return false, .Invalid
+		if ft.animated {
+			init_animation(a, data, allocator) or_return
+			return true, next_frame_begin(a, fd)
+		}
+		body := riff_body(data) or_return
+		rest := body
+		if first, _ := next_chunk(&rest); first.fourcc == "VP8X" do body = rest
+		f, found := find_frame(body)
+		if !found || !bitstream_size(&f) do return false, .Invalid
+		if f.width != ft.width || f.height != ft.height do return false, .Invalid
+		return false, frame_planes(&f, pixels, allocator, rows)
+	}
+	lane, _ := work.lane_here()
+	a: Animation
+	fd: Frame_Decode
+	rows: Rows_Job
+	animated: bool
+	err: Error
+	if lane == 0 do animated, err = begin(data, pixels, allocator, &a, &fd, &rows)
+	yuv_rows(animated ? &fd.rows : &rows)
+	if lane != 0 do return .None
+	if animated {
 		defer destroy_animation(&a)
-		frame := next_frame(&a) or_return
+		frame := next_frame_end(&a, &fd, err) or_return
 		copy(pixels, frame.pixels)
 		return .None
 	}
-	body := riff_body(data) or_return
-	rest := body
-	if first, _ := next_chunk(&rest); first.fourcc == "VP8X" do body = rest
-	f, found := find_frame(body)
-	if !found || !bitstream_size(&f) do return .Invalid
-	if f.width != ft.width || f.height != ft.height do return .Invalid
-	return frame_into(&f, pixels, allocator)
+	return rows_end(&rows, allocator, err)
 }
 
 // A lossy still image's planes as decoded, before conversion to RGB: Y, U
@@ -290,20 +313,11 @@ destroy_image :: proc(img: ^Image, allocator := context.allocator) {
 	img^ = {}
 }
 
+// Lane 0's part of a frame before its rows: a lossless frame's RGBA straight
+// into `pixels` (f.width * f.height * 4 bytes), a lossy frame's planes into
+// `rows`, for yuv_rows to convert and rows_end to free.
 @(private)
-decode_frame :: proc(f: ^Frame_Chunks, allocator: Allocator) -> (img: Image, err: Error) {
-	pixels, perr := make([]u8, f.width * f.height * 4, allocator)
-	if perr != nil do return {}, .Out_Of_Memory
-	if err = frame_into(f, pixels, allocator); err != .None {
-		delete(pixels, allocator)
-		return {}, err
-	}
-	return {f.width, f.height, pixels}, .None
-}
-
-// A frame's RGBA into `pixels` (f.width * f.height * 4 bytes).
-@(private)
-frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, allocator: Allocator) -> Error {
+frame_planes :: proc(f: ^Frame_Chunks, pixels: []u8, allocator: Allocator, rows: ^Rows_Job) -> Error {
 	if f.lossless {
 		// Decoded into `pixels` as ARGB words, then made RGBA bytes in place.
 		out := slice.reinterpret([]u32, pixels)
@@ -314,15 +328,32 @@ frame_into :: proc(f: ^Frame_Chunks, pixels: []u8, allocator: Allocator) -> Erro
 		return .None
 	}
 	yuv := decode_vp8(f.bitstream, allocator) or_return
-	defer destroy_yuv(&yuv, allocator)
 	alpha: []u8
 	if f.alpha != nil {
-		alpha = decode_alpha(f.alpha, yuv.width, yuv.height, allocator) or_return
+		aerr: Error
+		alpha, aerr = decode_alpha(f.alpha, yuv.width, yuv.height, allocator)
+		if aerr != .None {
+			destroy_yuv(&yuv, allocator)
+			return aerr
+		}
 	}
-	defer delete(alpha, allocator)
-	if yuv.width * yuv.height * 4 > len(pixels) do return .Invalid
-	if yuv_to_rgba(&yuv, alpha, pixels) do return .Stopped
+	if yuv.width * yuv.height * 4 > len(pixels) {
+		destroy_yuv(&yuv, allocator)
+		delete(alpha, allocator)
+		return .Invalid
+	}
+	rows^ = {yuv, alpha, pixels, 0}
 	return .None
+}
+
+// Lane 0's part after the rows: frees the planes. `err` is its error so far.
+@(private)
+rows_end :: proc(rows: ^Rows_Job, allocator: Allocator, err: Error) -> Error {
+	if rows.out == nil do return err
+	destroy_yuv(&rows.yuv, allocator)
+	delete(rows.alpha, allocator)
+	rows.out = nil
+	return work.stopped() ? .Stopped : err
 }
 
 // An ALPH chunk's plane (RFC 9649, "Alpha"): raw or lossless-compressed,
@@ -381,17 +412,13 @@ unfilter_alpha :: proc(a: []u8, width, height: int, filter: u8) {
 // upsampled by 9-3-3-1 weights (each output pixel from its four nearest
 // chroma samples). A row's chroma is upsampled first, then the pixels are
 // converted in one flat loop the compiler vectorizes. Rows are independent:
-// they run on the caller's lanes.
+// every lane claims rows of the job lane 0 has, which is none if its `out` is
+// empty. Below 64 rows lane 0 converts them all: the other lanes would arrive
+// after it was done.
 @(private)
-yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8) -> (stopped: bool) {
-	Job :: struct {
-		f:     ^Yuv,
-		alpha: []u8,
-		out:   []u8,
-		next:  int,
-	}
-	convert_row_at :: proc(job: ^Job, u_row, v_row: []u8, y: int) {
-		f := job.f
+yuv_rows :: proc(job: ^Rows_Job) {
+	convert_row_at :: proc(job: ^Rows_Job, u_row, v_row: []u8, y: int) {
+		f := &job.yuv
 		cw := (f.width + 1) >> 1
 		ch := (f.height + 1) >> 1
 		near := y >> 1
@@ -402,18 +429,32 @@ yuv_to_rgba :: proc(f: ^Yuv, alpha: []u8, out: []u8) -> (stopped: bool) {
 		dst := slice.reinterpret([][4]u8, job.out[y * f.width * 4:][:f.width * 4])
 		convert_row(f.y[y * f.y_stride:][:f.width], u_row[:f.width], v_row[:f.width], a, dst)
 	}
-	job := Job{f, alpha, out, 0}
-	rows :: proc(data: rawptr) {
-		job := (^Job)(data)
+	claim_rows :: proc(job: ^Rows_Job) {
 		u_row, v_row: [16384]u8 // the widest image
 		for !work.stopped() {
 			y := intrinsics.atomic_add_explicit(&job.next, 1, .Relaxed)
-			if y >= job.f.height do return
+			if y >= job.yuv.height do return
 			convert_row_at(job, u_row[:], v_row[:], y)
 		}
 	}
-	common.lanes_run(f.height >= 64 ? f.height : 1, rows, &job)
-	return work.stopped()
+	rows := job.out != nil ? job : nil // lane 0's; the other lanes take it below
+	if rows != nil && rows.yuv.height < 64 {
+		claim_rows(rows)
+		rows = nil
+	}
+	work.lane_broadcast(&rows)
+	if rows == nil do return
+	claim_rows(rows)
+	work.lane_sync()
+}
+
+// A lossy frame's planes being converted to RGBA in `out`.
+@(private)
+Rows_Job :: struct {
+	yuv:   Yuv,
+	alpha: []u8,
+	out:   []u8,
+	next:  int, // atomic: the next row to claim
 }
 
 // One plane's chroma for an output row: between the near and far chroma

@@ -1,6 +1,6 @@
 package h265_decoder
 
-import common "../../../common"
+import work "deps:oplat/work"
 import enc "../encoder"
 import "core:testing"
 
@@ -476,9 +476,9 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 		run:          int,
 	}
 	// The caller (here the test) owns the lanes: 1 to 4 of them.
-	for threads, run in ([]int{0, 1, 2, 3}) {
+	for _, run in ([]int{0, 1, 2, 3}) {
 		c := Run{t, w, h, frames, &reference, luma, chroma, run}
-		common.run_on_lanes(threads + 1, proc(data: rawptr) {
+		body := proc(data: rawptr) {
 			c := (^Run)(data)
 			threads := c.run
 			cfg := enc.Config {
@@ -516,7 +516,8 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 						c.chroma[j * c.w / 2 + i] = enc.Sample((i * 5 + j * 3 + f * 9) & 0xff)
 					}
 				}
-				enc.encode_frame(
+				encode_on(
+					threads + 1,
 					&e,
 					raw_data(c.luma),
 					raw_data(c.chroma),
@@ -591,7 +592,8 @@ test_tiles_threads_deterministic :: proc(t: ^testing.T) {
 			delete(pics)
 
 			enc.destroy_encoder(&e)
-		}, &c)
+		}
+		body(&c)
 	}
 }
 
@@ -633,4 +635,20 @@ test_tile_geometry_replacement :: proc(t: ^testing.T) {
 	testing.expect(t, pps_resolve_tile_geometry(&p, &s))
 	testing.expect_value(t, p.col_widths_in_ctbs[0], u32(7))
 	testing.expect_value(t, p.row_heights_in_ctbs[0], u32(3))
+}
+
+// Makes the call on every lane of `lanes`, as a lane program does.
+@(private = "file")
+encode_on :: proc(lanes: int, e: ^enc.Encoder, y, u, v: [^]enc.Sample, y_stride, c_stride: int, out: ^[dynamic]u8) {
+	Call :: struct {
+		e:                  ^enc.Encoder,
+		y, u, v:            [^]enc.Sample,
+		y_stride, c_stride: int,
+		out:                ^[dynamic]u8,
+	}
+	c := Call{e, y, u, v, y_stride, c_stride, out}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Call)(data)
+		enc.encode_frame(c.e, c.y, c.u, c.v, c.y_stride, c.c_stride, c.out)
+	}, &c)
 }

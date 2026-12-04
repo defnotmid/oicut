@@ -899,9 +899,37 @@ search_tile :: proc(task: ^Tile_Task, i: int) {
 	}
 }
 
+// What lane 0 has for the lanes: tiles to search, CTU rows to deblock, or,
+// with neither, the end of the call. A call codes zero to a group of
+// pictures, each with up to three of these, so the other lanes take them in
+// order as lane 0 reaches them (follow_sections).
 @(private)
-tile_search_lane :: proc(data: rawptr) {
-	b := (^Tile_Search_Batch)(data)
+Section :: struct {
+	tiles:    ^Tile_Search_Batch,
+	rows:     ^Deblock_Rows,
+	vertical: bool, // the rows' edges
+}
+
+// A section, every lane: lane 0 with its own, the others with what the
+// broadcast gave them. Nothing of lane 0's is read after the sync.
+@(private)
+run_section :: proc(s: ^Section) {
+	if s.tiles != nil {
+		search_claimed_tiles(s.tiles)
+	} else if s.rows != nil {
+		if s.vertical {
+			deblock_claimed_rows(s.rows, true)
+		} else {
+			deblock_claimed_rows(s.rows, false)
+		}
+	}
+	work.lane_sync()
+}
+
+// A lane's share of the tiles. The claim loops stay out of line, where the
+// search and the filters compile as they do alone.
+@(private)
+search_claimed_tiles :: #force_no_inline proc(b: ^Tile_Search_Batch) {
 	for !work.stopped() {
 		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
 		if i >= len(b.tasks) do return
@@ -909,12 +937,47 @@ tile_search_lane :: proc(data: rawptr) {
 	}
 }
 
+// A lane's share of the CTU rows, for one edge orientation.
+@(private)
+deblock_claimed_rows :: #force_no_inline proc(rows: ^Deblock_Rows, $vertical: bool) {
+	for !work.stopped() {
+		cty := intrinsics.atomic_add_explicit(&rows.next, 1, .Relaxed)
+		if cty >= rows.enc.ctu_rows do return
+		deblock_rows(rows, cty, cty + 1, vertical)
+	}
+}
+
+// Lane 0 hands a section to the lanes and takes part in it.
+@(private)
+lead_section :: proc(section: Section) -> (stopped: bool) {
+	s := section
+	work.lane_broadcast(&s)
+	run_section(&s)
+	return work.stopped()
+}
+
+// Lane 0 ends the call's sections: the other lanes return.
+@(private)
+end_sections :: proc() {
+	s: Section
+	work.lane_broadcast(&s)
+}
+
+// The other lanes' whole call: lane 0's sections, until it ends them.
+@(private)
+follow_sections :: proc() {
+	for {
+		s: Section
+		work.lane_broadcast(&s)
+		if s.tiles == nil && s.rows == nil do return
+		run_section(&s)
+	}
+}
+
 @(private)
 search_tiles :: proc(enc: ^Encoder) -> (stopped: bool) {
-	tasks := enc.tile_tasks
-	batch := Tile_Search_Batch{tasks = tasks}
-	common.lanes_run(len(tasks), tile_search_lane, &batch)
-	return work.stopped()
+	batch := Tile_Search_Batch{tasks = enc.tile_tasks}
+	return lead_section({tiles = &batch})
 }
 
 // tile_at_ts is the tile number of the coding tree block at tile-scan index ts.
@@ -1560,14 +1623,21 @@ reset_lowdelay_gop :: proc(enc: ^Encoder) {
 // list 1 = [t-1, t-2]. Without B frames this is the historical I/P path
 // (frame_index is the picture order count unless idr_period restarts a GOP).
 // Stopped leaves out as it was.
+// Every lane of a lane program may make the call: lane 0 codes the frame,
+// and all search its tiles and deblock its rows. What the other lanes pass
+// is not read. Lane 0 with no encoder or no luma only passes the sync point.
 encode_frame :: proc(
 	enc: ^Encoder,
 	y, u, v: [^]Sample,
 	y_stride, c_stride: int,
 	out: ^[dynamic]u8,
 ) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
+	if lane, _ := work.lane_here(); lane != 0 {
+		follow_sections()
+		return .None
+	}
+	defer end_sections()
+	if enc == nil || y == nil do return .None
 	if enc.stopped do return .Stopped
 	start := len(out^)
 	code_frame(enc, y, u, v, y_stride, c_stride, out)
@@ -1615,9 +1685,14 @@ code_frame :: proc(
 // Low-delay B needs no reordering: every input frame is coded as it arrives, so
 // there is never a buffered picture left to flush. The hierarchical GOP does
 // buffer, so it emits its partial final group here.
+// Every lane may make the call, as encode_frame.
 flush_encoder :: proc(enc: ^Encoder, out: ^[dynamic]u8) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
+	if lane, _ := work.lane_here(); lane != 0 {
+		follow_sections()
+		return .None
+	}
+	defer end_sections()
+	if enc == nil do return .None
 	if enc.stopped do return .Stopped
 	start := len(out^)
 	if enc.config.hierarchical do flush_hier(enc, out)

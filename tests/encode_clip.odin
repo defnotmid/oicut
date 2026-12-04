@@ -103,21 +103,37 @@ main :: proc() {
 	defer avc_enc.destroy_encoder(&encoder)
 	out := make([dynamic]u8, 0, 4 * 1024 * 1024)
 	start := time.now()
-	for f in 0 ..< frames {
-		src := data[f * frame_size:]
-		before := len(out)
-		if err := avc_enc.encode_frame(
-			&encoder,
-			&src[0],
-			&src[width * height],
-			&src[width * height + width * height / 4],
-			width,
-			width / 2,
-			f % config.gop_size == 0,
-			&out,
-		); err != .None {fmt.eprintln(err); os.exit(1)}
-		if verbose do fmt.printfln("frame %d: %d bytes, next qp %v", f, len(out) - before, encoder.rate.qp)
+	// Every lane encodes each frame; lane 0 has the stream.
+	Clip :: struct {
+		encoder:                           ^avc_enc.Encoder_State,
+		data:                              []u8,
+		out:                               ^[dynamic]u8,
+		frames, frame_size, width, height: int,
+		gop_size:                          int,
+		verbose:                           bool,
 	}
+	clip := Clip{&encoder, data, &out, frames, frame_size, width, height, config.gop_size, verbose}
+	benchmark_support.every_lane(&clip, proc(c: ^Clip) {
+		lane0 := benchmark_support.lane0()
+		width, height := c.width, c.height
+		for f in 0 ..< c.frames {
+			src := c.data[f * c.frame_size:]
+			before := lane0 ? len(c.out^) : 0
+			err := avc_enc.encode_frame(
+				c.encoder,
+				&src[0],
+				&src[width * height],
+				&src[width * height + width * height / 4],
+				width,
+				width / 2,
+				f % c.gop_size == 0,
+				c.out,
+			)
+			if !lane0 do continue
+			if err != .None {fmt.eprintln(err); os.exit(1)}
+			if c.verbose do fmt.printfln("frame %d: %d bytes, next qp %v", f, len(c.out^) - before, c.encoder.rate.qp)
+		}
+	})
 	elapsed := time.since(start)
 	if write_err := os.write_entire_file(os.args[5], out[:]);
 	   write_err != nil {fmt.eprintln("cannot write output:", write_err); os.exit(1)}

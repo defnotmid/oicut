@@ -105,30 +105,60 @@ main :: proc() {
 		w: webp.Animation_Writer
 		if e := webp.init_animation_writer(&w, ft.width, ft.height, ft.loop_count); e != .None do fail("writer:", e)
 		start := time.tick_now()
-		for i in 0 ..< ft.frame_count {
-			frame, e := webp.next_frame(&a)
-			if e != .None do fail("frame", i, e)
-			e2 := lossy ? webp.write_lossy_frame(&w, frame.pixels, frame.duration, quality) : webp.write_frame(&w, frame.pixels, frame.duration)
-			if e2 != .None do fail("write_frame", i, e2)
+		// Every lane decodes and writes each frame; lane 0 has the frames.
+		Frames :: struct {
+			a:       ^webp.Animation,
+			w:       ^webp.Animation_Writer,
+			count:   int,
+			lossy:   bool,
+			quality: int,
 		}
+		frames := Frames{&a, &w, ft.frame_count, lossy, quality}
+		benchmark_support.every_lane(&frames, proc(c: ^Frames) {
+			lane0 := benchmark_support.lane0()
+			for i in 0 ..< c.count {
+				frame, e := webp.next_frame(c.a)
+				if lane0 && e != .None do fail("frame", i, e)
+				e2 := c.lossy ? webp.write_lossy_frame(c.w, frame.pixels, frame.duration, c.quality) : webp.write_frame(c.w, frame.pixels, frame.duration)
+				if lane0 && e2 != .None do fail("write_frame", i, e2)
+			}
+		})
 		e: webp.Error
 		out, e = webp.finish_animation(&w)
 		if e != .None do fail("finish:", e)
 		best = time.duration_milliseconds(time.tick_since(start))
 	} else {
-		img, e := webp.decode(data)
-		if e != .None do fail("decode:", e)
-		for _ in 0 ..< max(repeat, 1) {
-			delete(out)
-			start := time.tick_now()
-			if lossy {
-				out, e = webp.encode_lossy(img.pixels, img.width, img.height, quality)
-			} else {
-				out, e = webp.encode(img.pixels, img.width, img.height)
-			}
-			best = min(best, time.duration_milliseconds(time.tick_since(start)))
-			if e != .None do fail("encode:", e)
+		// Every lane decodes, then encodes each repeat; lane 0 has the image
+		// and the file, and times it.
+		Still :: struct {
+			data:    []u8,
+			repeat:  int,
+			lossy:   bool,
+			quality: int,
+			out:     []u8,
+			best:    f64,
 		}
+		still := Still{data, max(repeat, 1), lossy, quality, nil, max(f64)}
+		benchmark_support.every_lane(&still, proc(c: ^Still) {
+			lane0 := benchmark_support.lane0()
+			img, e := webp.decode(c.data)
+			if lane0 && e != .None do fail("decode:", e)
+			for _ in 0 ..< c.repeat {
+				if lane0 do delete(c.out)
+				start := time.tick_now()
+				out: []u8
+				if c.lossy {
+					out, e = webp.encode_lossy(img.pixels, img.width, img.height, c.quality)
+				} else {
+					out, e = webp.encode(img.pixels, img.width, img.height)
+				}
+				if !lane0 do continue
+				c.best = min(c.best, time.duration_milliseconds(time.tick_since(start)))
+				if e != .None do fail("encode:", e)
+				c.out = out
+			}
+		})
+		out, best = still.out, still.best
 	}
 	if os.write_entire_file(args[1], out) != nil do fail("cannot write", args[1])
 	fmt.printfln("%dx%d frames=%d bytes=%d ms=%.3f", ft.width, ft.height, max(ft.frame_count, 1), len(out), best)

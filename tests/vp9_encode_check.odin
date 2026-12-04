@@ -74,7 +74,7 @@ main :: proc() {
 		}
 		if save do for plane in input do append(&source, ..plane)
 		tick := time.tick_now()
-		packet, key, err := encoder.encode_frame(&e, input, strides)
+		packet, key, err := encode_vp9(&e, input, strides)
 		milliseconds += time.duration_milliseconds(time.tick_since(tick))
 		require(err == .None, "encode colour")
 		bytes += len(packet)
@@ -82,7 +82,7 @@ main :: proc() {
 		if alpha {
 			tick = time.tick_now()
 			ak: bool
-			ap, ak, err = encoder.encode_frame(&ae, ai, strides)
+			ap, ak, err = encode_vp9(&ae, ai, strides)
 			milliseconds += time.duration_milliseconds(time.tick_since(tick))
 			require(err == .None && ak == key, "encode alpha/frame type")
 			if save do require(webm.write_sample(&aw, ap, i64(f) * 33_333_333, key) == .None, "write alpha oracle")
@@ -176,13 +176,13 @@ verify :: proc(path: string, expected, expected_alpha: []u8, w, h, frames, gop: 
 	for f in 0 ..< frames {
 		packet, err := webm.read_sample(&r, 0, f)
 		require(err == .None && packet.sync == (f % gop == 0), "read packet/keyframe")
-		pic, shown, de := decoder.decode_packet(&d, packet.data)
+		pic, shown, de := decode_vp9(&d, packet.data)
 		require(de == .None && shown, "native decode colour")
-		p, me := video.read_planar(&mr, &buf)
+		p, me := read_planar(&mr, &buf)
 		require(me == .None, "movie decode")
 		ap: decoder.Picture
 		if alpha {
-			ap, shown, de = decoder.decode_packet(&ad, packet.additional)
+			ap, shown, de = decode_vp9(&ad, packet.additional)
 			require(de == .None && shown, "native decode alpha")
 		}
 		for plane_idx in 0 ..< 3 {
@@ -200,6 +200,57 @@ verify :: proc(path: string, expected, expected_alpha: []u8, w, h, frames, gop: 
 			}
 		}
 	}
-	_, end := video.read_planar(&mr, &buf)
+	_, end := read_planar(&mr, &buf)
 	require(end == .End_Of_Stream, "movie frame count")
+}
+
+// decode_packet on every lane (on_lanes); lane 0's result.
+decode_vp9 :: proc(d: ^decoder.Decoder, data: []u8) -> (decoder.Picture, bool, decoder.Error) {
+	Call :: struct {
+		d:     ^decoder.Decoder,
+		data:  []u8,
+		pic:   decoder.Picture,
+		shown: bool,
+		err:   decoder.Error,
+	}
+	c := Call{d = d, data = data}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		pic, shown, err := decoder.decode_packet(c.d, c.data)
+		if benchmark_support.lane0() do c.pic, c.shown, c.err = pic, shown, err
+	})
+	return c.pic, c.shown, c.err
+}
+
+// encode_frame on every lane (on_lanes); lane 0's result.
+encode_vp9 :: proc(e: ^encoder.Encoder, planes: [3][]u8, strides: [3]int) -> ([]u8, bool, encoder.Error) {
+	Call :: struct {
+		e:       ^encoder.Encoder,
+		planes:  [3][]u8,
+		strides: [3]int,
+		packet:  []u8,
+		key:     bool,
+		err:     encoder.Error,
+	}
+	c := Call{e = e, planes = planes, strides = strides}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		packet, key, err := encoder.encode_frame(c.e, c.planes, c.strides)
+		if benchmark_support.lane0() do c.packet, c.key, c.err = packet, key, err
+	})
+	return c.packet, c.key, c.err
+}
+
+// read_planar on every lane (on_lanes); lane 0's result.
+read_planar :: proc(r: ^video.Reader, into: ^[dynamic]u8) -> (video.Planar, video.Error) {
+	Call :: struct {
+		r:     ^video.Reader,
+		into:  ^[dynamic]u8,
+		frame: video.Planar,
+		err:   video.Error,
+	}
+	c := Call{r = r, into = into}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		frame, err := video.read_planar(c.r, c.into)
+		if benchmark_support.lane0() do c.frame, c.err = frame, err
+	})
+	return c.frame, c.err
 }

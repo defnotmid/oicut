@@ -65,13 +65,22 @@ audio-only or image-only program links no video codec.
 Parallel work runs on the caller's lanes (oplat's `work`, imported as
 `deps:oplat/work`, so a build passes `-collection:deps=` the directory holding
 oplat): oicut starts no threads and takes no pool. A call that does parallel
-work (a decode, an encode, a conversion) may be made by every lane of the
-caller's lane program: lane 0 runs the call, the other lanes run its parallel
-phases, and only lane 0's results count. On a thread that is no lane the call
-runs alone. A program with no lane program of its own wraps its work in
-`common.run_on_lanes(lanes, body, data)`. Calls with no parallel work (opening,
-probing, closing) come from one lane. When the job a call runs in is stopped,
-the call returns `Stopped` with its frame dropped.
+work is lane code: `image.decode` and `decode_into`, the WebP decoder,
+encoders and animations, `video.planar_to_rgba`, `video.Reader`'s `read_*`,
+`video.Writer`'s `write_*` and `finish`, `media.decode`, `encode_video` and
+`drain`, and the ProRes, VP9 and AV1 decoders' and the H.264, H.265, VP9 and
+AV1 encoders' frame calls. Inside a lane program every lane makes the call,
+on the same reader, writer, session, decoder or encoder. Lane 0 does the
+call's serial parts and has its results; the other lanes do their share of the
+parallel parts and return zero values, and what they pass besides that object
+is not read. Every lane reaches the same sync points whatever lane 0 finds (a
+refused call, an error, a stop), so no lane is left waiting. A lane that makes
+such a call by itself makes it inside `work.lane_alone()`. On a thread that is
+no lane the call runs alone. A program with no lane program of its own starts
+one with `work.run_lanes(lanes, task, data)`, as `viewer` does. Calls with no
+parallel work (opening, probing, receiving, closing) come from one lane. When
+the job a call runs in is stopped, the call returns `Stopped` with its frame
+dropped.
 
 ## Using it
 
@@ -101,7 +110,7 @@ Requirements:
   without one the native codecs are used) or macOS VideoToolbox. Without
   `-define:OICUT_PATENTED=true`, H.264 and H.265 have only these.
 - Parallelism (oplat's lanes) and `viewer` use
-  [oplat](https://github.com/defnotmid/oplat) v0.1.23 (checked out beside oicut):
+  [oplat](https://github.com/defnotmid/oplat) v0.1.24 (checked out beside oicut):
   `odin build viewer -collection:deps=.. -o:speed && ./viewer.bin FILE`.
 
 Unit tests run with `odin test`, for example `odin test video/vp9/encoder`.

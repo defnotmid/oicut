@@ -1,6 +1,7 @@
 package media_native
 
 import media ".."
+import work "deps:oplat/work"
 import aac "../../audio/aac"
 import audio "../../audio"
 import aace "../../audio/aac/encoder"
@@ -26,8 +27,8 @@ OICUT_NATIVE_H264 :: #config(OICUT_NATIVE_H264, OICUT_PATENTED)
 OICUT_NATIVE_H265 :: #config(OICUT_NATIVE_H265, OICUT_PATENTED)
 
 // The binding is read at probe/open. Each session snapshots its geometry.
-// Calls remain serial per session; their parallel phases run on the caller's
-// lanes (common/phases.odin).
+// Calls remain serial per session; their parallel work runs on the caller's
+// lanes, every one of which makes the call (README, parallel work).
 Options :: struct {
 	h264_slice_count:               int, // zero preserves the native default of four slices
 	h264_cabac:                     bool,
@@ -234,6 +235,8 @@ open_native :: proc(session: ^media.Session, config: media.Config, user: rawptr)
 	// Room for the outputs of a usual send, so warm sessions never allocate
 	// for them; a batch of more grows it.
 	reserve(&s.pending, 4)
+	// Decodes, video encodes and drains are made by every lane of the caller.
+	session.lanes = true
 	session.close_impl = close_native
 	session.drain_impl = drain_native
 	session.decode_impl = decode_native
@@ -546,10 +549,13 @@ u16_bytes :: #force_inline proc(samples: []u16) -> []u8 {
 
 @(private)
 decode_prores :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
-	if packet.framing != .Frame do return .Invalid_Input
+	lane, _ := work.lane_here()
 	// Intra-only: a picture nothing shows needs no decoding.
+	run := lane == 0 && !session.skip && packet.framing == .Frame && !packet.discard
+	f, err := proresd.decode_frame(s.prores_decoder, run ? packet.data : nil)
+	if lane != 0 || session.skip do return .None
+	if packet.framing != .Frame do return .Invalid_Input
 	if packet.discard do return .None
-	f, err := proresd.decode_frame(s.prores_decoder, packet.data)
 	switch err {
 	case .None:
 	case .Stopped:
@@ -603,7 +609,6 @@ vp9_color :: proc(p: vp9d.Picture) -> media.Color {
 
 @(private)
 decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
-	if packet.framing != .Frame do return .Invalid_Input
 	map_error :: proc(session: ^media.Session, err: vp9d.Error) -> media.Error {
 		switch err {
 		case .None:
@@ -621,20 +626,29 @@ decode_vp9 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> 
 		}
 		return .Codec_Error
 	}
-	p, shown, err := vp9d.decode_packet(s.vp9_decoder, packet.data)
-	if err != .None do return map_error(session, err)
-	alpha: vp9d.Picture
-	has_alpha := false
-	if len(packet.alpha) > 0 {
+	lane, _ := work.lane_here()
+	run := lane == 0 && !session.skip && packet.framing == .Frame
+	p, shown, err := vp9d.decode_packet(s.vp9_decoder, run ? packet.data : nil)
+	// The alpha stream's decoder, when this packet has alpha: lane 0's, which
+	// the other lanes take.
+	alpha_decoder: ^vp9d.Decoder
+	if run && err == .None && len(packet.alpha) > 0 {
 		if s.vp9_alpha == nil {
 			s.vp9_alpha = new(vp9d.Decoder)
 			vp9d.init_decoder(s.vp9_alpha)
 		}
-		a, alpha_shown, alpha_err := vp9d.decode_packet(s.vp9_alpha, packet.alpha)
-		if alpha_err != .None do return map_error(session, alpha_err)
-		has_alpha = alpha_shown && a.width == p.width && a.height == p.height && a.bit_depth == p.bit_depth
-		alpha = a
+		alpha_decoder = s.vp9_alpha
 	}
+	work.lane_broadcast(&alpha_decoder)
+	alpha: vp9d.Picture
+	alpha_shown := false
+	alpha_err: vp9d.Error
+	if alpha_decoder != nil do alpha, alpha_shown, alpha_err = vp9d.decode_packet(alpha_decoder, lane == 0 ? packet.alpha : nil)
+	if lane != 0 || session.skip do return .None
+	if packet.framing != .Frame do return .Invalid_Input
+	if err != .None do return map_error(session, err)
+	if alpha_err != .None do return map_error(session, alpha_err)
+	has_alpha := alpha_shown && alpha.width == p.width && alpha.height == p.height && alpha.bit_depth == p.bit_depth
 	if !shown || packet.discard do return .None
 	frame := media.Video_Frame {
 		width        = p.width,
@@ -879,6 +893,8 @@ decode_native :: proc(
 	packet: media.Packet,
 ) -> media.Error {
 	s := (^State)(session.state)
+	if s == nil do return .Closed
+	lane, _ := work.lane_here()
 	switch session.config.codec {
 	case .AV1:
 		return decode_av1(session, s, packet)
@@ -887,9 +903,12 @@ decode_native :: proc(
 	case .VP9:
 		return decode_vp9(session, s, packet)
 	case .FLAC, .MP3, .Opus, .ALAC, .Vorbis, .AAC:
+		if lane != 0 || session.skip do return .None
 		return decode_audio(session, s, packet)
 	case .H264, .H265:
 	}
+	// These decode on lane 0 alone.
+	if lane != 0 || session.skip do return .None
 	// Pictures this access unit starts take its pts and discard.
 	when OICUT_NATIVE_H264 {
 		if s.avc_decoder != nil do s.avc_decoder.pts, s.avc_decoder.discard = packet.pts, packet.discard
@@ -936,111 +955,132 @@ map_avc_encoder_error :: proc(session: ^media.Session, err: avce.Error) -> media
 	}
 }
 
+// Every lane makes the call (media.encode_video): each makes the same
+// encoder calls, which have the sync points. Lane 0 with an error so far, or
+// a refused call (session.skip), makes them with no input.
 @(private)
 encode_video_native :: proc(session: ^media.Session, frame: media.Video_Frame) -> media.Error {
 	s := (^State)(session.state)
+	if s == nil do return .Closed
+	lane, _ := work.lane_here()
 	frame := frame
-	if frame.chroma_interleaved do split_chroma(s, &frame) or_return
-	if s.vp9_encoders[0] != nil do return encode_vp9(session, s, frame)
-	if s.av1_encoder != nil do return encode_av1(session, s, frame)
+	err: media.Error
+	if lane == 0 {
+		if session.skip {
+			err = .Invalid_Input
+		} else if frame.chroma_interleaved {
+			err = split_chroma(s, &frame)
+		}
+	}
+	if s.vp9_encoders[0] != nil do return encode_vp9(session, s, frame, err)
+	if s.av1_encoder != nil do return encode_av1(session, s, frame, err)
 	when OICUT_NATIVE_H264 {
 		if s.avc_encoder != nil {
-			if frame.storage_bits != 8 || frame.planes[1].stride != frame.planes[2].stride do return .Unsupported
-			is_idr := s.avc_encoder.frames_coded % s.avc_encoder.config.gop_size == 0
-			lanes, err := avce.encode_frame_lanes(
-				s.avc_encoder,
-				raw_data(frame.planes[0].data),
-				raw_data(frame.planes[1].data),
-				raw_data(frame.planes[2].data),
-				frame.planes[0].stride,
-				frame.planes[1].stride,
-				is_idr,
-			)
-			if err != .None do return map_avc_encoder_error(session, err)
+			y, u, v: [^]u8
+			is_idr := false
+			if lane == 0 && err == .None {
+				if frame.storage_bits != 8 || frame.planes[1].stride != frame.planes[2].stride {
+					err = .Unsupported
+				} else {
+					y, u, v = raw_data(frame.planes[0].data), raw_data(frame.planes[1].data), raw_data(frame.planes[2].data)
+					is_idr = s.avc_encoder.frames_coded % s.avc_encoder.config.gop_size == 0
+				}
+			}
+			lanes, coded := avce.encode_frame_lanes(s.avc_encoder, y, u, v, frame.planes[0].stride, frame.planes[1].stride, is_idr)
+			if lane != 0 || err != .None do return err
+			if coded != .None do return map_avc_encoder_error(session, coded)
 			// One access unit, its slice lanes in order.
 			push_packet(s, {framing = .Annex_B, pts = frame.pts}, nil, lanes = lanes)
 			return .None
 		}
 	}
 	when OICUT_NATIVE_H265 {
-		clear(&s.encoded) // the last packet was received before this send
-		// The alpha plane is checked and copied before either layer advances.
-		if e := load_alpha(s, frame); e != .None do return e
-		sw, sh := media.chroma_subsampling(frame.chroma)
-		cw, ch := frame.width / sw, frame.height / sh
-		chroma_samples := frame.chroma == .Monochrome ? 0 : cw * ch
-		direct := frame.storage_bits == 16
-		if chroma_samples != 0 && frame.planes[1].stride != frame.planes[2].stride do direct = false
-		for p, i in frame.planes {
-			if i > 0 && chroma_samples == 0 do break
-			if p.stride <= 0 || p.stride % 2 != 0 || uintptr(raw_data(p.data)) % align_of(u16) != 0 do direct = false
+		if s.hevc_encoder == nil do return .Unsupported
+		y, u, v: [^]u16
+		y_stride, c_stride: int
+		if lane == 0 && err == .None {
+			clear(&s.encoded) // the last packet was received before this send
+			y, u, v, y_stride, c_stride, err = hevc_input(s, frame)
 		}
-		if direct {
-			planes: [3][^]u16
-			for p, i in frame.planes {
-				if i > 0 && chroma_samples == 0 do break
-				planes[i] = cast([^]u16)raw_data(p.data)
-				w, h := i == 0 ? frame.width : cw, i == 0 ? frame.height : ch
-				stride := p.stride / 2
-				for row in 0 ..< h do for sample in planes[i][row * stride:row * stride + w] {
-					if sample >= u16(1) << uint(frame.bit_depth) do return .Invalid_Input
-				}
-			}
-			// Source planes are borrowed only until encode_frame returns. The
-			// native encoder retains its own padded source; no alias is assumed.
-			if hevce.encode_frame(
-				s.hevc_encoder,
-				planes[0],
-				planes[1],
-				planes[2],
-				frame.planes[0].stride / 2,
-				chroma_samples == 0 ? 0 : frame.planes[1].stride / 2,
-				&s.encoded,
-			) != .None {
-				return .Stopped
-			}
-			if e := encode_alpha_layer(s, frame); e != .None do return e
-			push_packet(s, {framing = .Annex_B, pts = frame.pts}, s.encoded[:])
-			return .None
+		// Source planes are borrowed only until encode_frame returns. The
+		// native encoder retains its own padded source; no alias is assumed.
+		stopped := hevce.encode_frame(s.hevc_encoder, y, u, v, y_stride, c_stride, &s.encoded) != .None
+		if lane == 0 && err == .None && stopped do err = .Stopped
+		if s.hevc_alpha_encoder != nil {
+			layer := encode_alpha_layer(s, frame, lane == 0 && err == .None)
+			if lane == 0 && err == .None do err = layer
 		}
-		total := frame.width * frame.height + 2 * chroma_samples
-		// Native HEVC uses u16 even for 8-bit. Conversion scratch is retained
-		// across calls; no picture retention or per-frame heap allocation.
-		if len(s.input) != total {delete(s.input); s.input = make([]u16, total)}
-		dst_offset := 0
-		for i in 0 ..< 3 {
-			if i > 0 && frame.chroma == .Monochrome do break
-			w := i == 0 ? frame.width : cw
-			h := i == 0 ? frame.height : ch
-			p := frame.planes[i]
-			for y in 0 ..< h do for x in 0 ..< w {
-				value := u16(p.data[y * p.stride + x])
-				if frame.storage_bits == 16 {
-					at := y * p.stride + 2 * x
-					value = u16(p.data[at]) | u16(p.data[at + 1]) << 8
-				}
-				if value >= u16(1) << uint(frame.bit_depth) do return .Invalid_Input
-				s.input[dst_offset + y * w + x] = value
-			}
-			dst_offset += w * h
-		}
-		base := raw_data(s.input)
-		if hevce.encode_frame(
-			s.hevc_encoder,
-			base,
-			chroma_samples == 0 ? nil : &base[frame.width * frame.height],
-			chroma_samples == 0 ? nil : &base[frame.width * frame.height + chroma_samples],
-			frame.width,
-			cw,
-			&s.encoded,
-		) != .None {
-			return .Stopped
-		}
-		if e := encode_alpha_layer(s, frame); e != .None do return e
+		if lane != 0 || err != .None do return err
 		push_packet(s, {framing = .Annex_B, pts = frame.pts}, s.encoded[:])
 		return .None
+	} else {
+		return .Unsupported
 	}
-	return .Unsupported
+}
+
+// The frame as the native H.265 encoder takes it: its 16-bit planes direct,
+// or converted into s.input. The alpha plane is checked and copied before
+// either layer advances.
+@(private)
+hevc_input :: proc(s: ^State, frame: media.Video_Frame) -> (y, u, v: [^]u16, y_stride, c_stride: int, err: media.Error) {
+	load_alpha(s, frame) or_return
+	sw, sh := media.chroma_subsampling(frame.chroma)
+	cw, ch := frame.width / sw, frame.height / sh
+	chroma_samples := frame.chroma == .Monochrome ? 0 : cw * ch
+	direct := frame.storage_bits == 16
+	if chroma_samples != 0 && frame.planes[1].stride != frame.planes[2].stride do direct = false
+	for p, i in frame.planes {
+		if i > 0 && chroma_samples == 0 do break
+		if p.stride <= 0 || p.stride % 2 != 0 || uintptr(raw_data(p.data)) % align_of(u16) != 0 do direct = false
+	}
+	if direct {
+		planes: [3][^]u16
+		for p, i in frame.planes {
+			if i > 0 && chroma_samples == 0 do break
+			planes[i] = cast([^]u16)raw_data(p.data)
+			w, h := i == 0 ? frame.width : cw, i == 0 ? frame.height : ch
+			stride := p.stride / 2
+			for row in 0 ..< h do for sample in planes[i][row * stride:row * stride + w] {
+				if sample >= u16(1) << uint(frame.bit_depth) do return nil, nil, nil, 0, 0, .Invalid_Input
+			}
+		}
+		return planes[0], planes[1], planes[2], frame.planes[0].stride / 2, chroma_samples == 0 ? 0 : frame.planes[1].stride / 2, .None
+	}
+	total := frame.width * frame.height + 2 * chroma_samples
+	// Native HEVC uses u16 even for 8-bit. Conversion scratch is retained
+	// across calls; no picture retention or per-frame heap allocation.
+	if len(s.input) != total {delete(s.input); s.input = make([]u16, total)}
+	dst_offset := 0
+	for i in 0 ..< 3 {
+		if i > 0 && frame.chroma == .Monochrome do break
+		w := i == 0 ? frame.width : cw
+		h := i == 0 ? frame.height : ch
+		p := frame.planes[i]
+		// A row at a time, one sample size per plane. The bits a sample has
+		// at or above the depth, of all the row's: none, or it is refused.
+		for y in 0 ..< h {
+			dst := s.input[dst_offset + y * w:][:w]
+			above: u16
+			if frame.storage_bits == 16 {
+				src := p.data[y * p.stride:][:2 * w]
+				for &v, x in dst {
+					v = u16(src[2 * x]) | u16(src[2 * x + 1]) << 8
+					above |= v
+				}
+			} else {
+				src := p.data[y * p.stride:][:w]
+				for &v, x in dst {
+					v = u16(src[x])
+					above |= v
+				}
+			}
+			if above >> uint(frame.bit_depth) != 0 do return nil, nil, nil, 0, 0, .Invalid_Input
+		}
+		dst_offset += w * h
+	}
+	base := raw_data(s.input)
+	if chroma_samples == 0 do return base, nil, nil, frame.width, cw, .None
+	return base, &base[frame.width * frame.height], &base[frame.width * frame.height + chroma_samples], frame.width, cw, .None
 }
 
 // Copies the frame's alpha plane (luma's size, depth and storage) into the
@@ -1078,26 +1118,25 @@ load_alpha :: proc(s: ^State, frame: media.Video_Frame) -> media.Error {
 
 // Codes the loaded alpha plane as the alpha layer and joins both layers'
 // access unit in s.encoded. The native H.265 encoder is low-delay, so each
-// frame yields exactly one access unit per layer.
+// frame yields exactly one access unit per layer. Every lane makes the call;
+// `run` is lane 0's with no error so far, and without it the call only passes
+// the encoder's sync points.
 @(private)
-encode_alpha_layer :: proc(s: ^State, frame: media.Video_Frame) -> media.Error {
-	if s.hevc_alpha_encoder == nil do return .None
-	sw, sh := media.chroma_subsampling(frame.chroma)
-	cw, ch := frame.width / sw, frame.height / sh
-	chroma := frame.chroma == .Monochrome ? 0 : cw * ch
-	luma := frame.width * frame.height
-	base := raw_data(s.alpha_input)
-	if hevce.encode_frame(
-		s.hevc_alpha_encoder,
-		base,
-		chroma == 0 ? nil : &base[luma],
-		chroma == 0 ? nil : &base[luma + chroma],
-		frame.width,
-		cw,
-		&s.alpha_encoded,
-	) != .None {
-		return .Stopped
+encode_alpha_layer :: proc(s: ^State, frame: media.Video_Frame, run: bool) -> media.Error {
+	y, u, v: [^]u16
+	cw := 0
+	if run {
+		sw, sh := media.chroma_subsampling(frame.chroma)
+		ch: int
+		cw, ch = frame.width / sw, frame.height / sh
+		chroma := frame.chroma == .Monochrome ? 0 : cw * ch
+		luma := frame.width * frame.height
+		y = raw_data(s.alpha_input)
+		if chroma != 0 do u, v = &y[luma], &y[luma + chroma]
 	}
+	stopped := hevce.encode_frame(s.hevc_alpha_encoder, y, u, v, frame.width, cw, &s.alpha_encoded) != .None
+	if !run do return .None
+	if stopped do return .Stopped
 	clear(&s.joined)
 	hevce.interleave_alpha(s.encoded[:], s.alpha_encoded[:], &s.joined)
 	clear(&s.alpha_encoded)
@@ -1126,17 +1165,25 @@ encode_opus :: proc(session: ^media.Session, s: ^State, samples: []f32) -> media
 	return .None
 }
 
+// Every lane makes the call (media.drain): the H.265 encoder's flush has
+// sync points, which lane 0 passes with no encoder on a refused call.
 @(private)
 drain_native :: proc(session: ^media.Session) -> media.Error {
 	s := (^State)(session.state)
+	if s == nil do return .Closed
+	lane, _ := work.lane_here()
+	run := lane == 0 && !session.skip
 	if session.config.operation == .Encode {
 		when OICUT_NATIVE_H265 {
 			if s.hevc_encoder != nil {
-				clear(&s.encoded)
-				if hevce.flush_encoder(s.hevc_encoder, &s.encoded) != .None do return .Stopped
+				if run do clear(&s.encoded)
+				stopped := hevce.flush_encoder(run ? s.hevc_encoder : nil, &s.encoded) != .None
+				if !run do return .None
+				if stopped do return .Stopped
 				push_packet(s, {framing = .Annex_B}, s.encoded[:])
 			}
 		}
+		if !run do return .None
 		if s.opus_encoder != nil {
 			// One frame of silence: the last input is in the MDCT overlap.
 			silence: [2 * 960]f32
@@ -1147,6 +1194,7 @@ drain_native :: proc(session: ^media.Session) -> media.Error {
 		if s.aac_encoder != nil do s.aac_flushing = true
 		return .None
 	}
+	if !run do return .None
 	when OICUT_NATIVE_H264 {
 		if s.avc_decoder != nil {
 			if avcd.flush_decoder(s.avc_decoder) do push_avc(s, s.avc_decoder.output)
@@ -1250,36 +1298,68 @@ open_vp9_encoders :: proc(session: ^media.Session, s: ^State, config: media.Conf
 
 // Encodes the colour and, with alpha, the alpha stream; one packet carries
 // both frames (the alpha frame in Packet.alpha, for WebM BlockAdditional 1).
+// Every lane makes the call; `prior` is lane 0's error so far.
 @(private)
-encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame) -> media.Error {
-	if frame.storage_bits != 8 do return .Unsupported
-	// The alpha plane is checked and copied before either stream advances.
-	w, h := frame.width, frame.height
-	if s.vp9_encoders[1] != nil {
-		a := frame.alpha
-		if a.stride < w || len(a.data) < (h - 1) * a.stride + w do return .Invalid_Input
-		for y in 0 ..< h do copy(s.vp9_alpha_planes[y * w:][:w], a.data[y * a.stride:][:w])
+encode_vp9 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame, prior: media.Error) -> media.Error {
+	map_error :: proc(err: vp9e.Error) -> media.Error {
+		return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 	}
-	strides := [3]int{frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
-	packet, keyframe, err := vp9e.encode_frame(s.vp9_encoders[0], {frame.planes[0].data, frame.planes[1].data, frame.planes[2].data}, strides)
-	if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
+	lane, _ := work.lane_here()
+	err := prior
+	w, h := frame.width, frame.height
+	planes: [3][]u8
+	strides: [3]int
+	if lane == 0 && err == .None {
+		if frame.storage_bits != 8 {
+			err = .Unsupported
+		} else if s.vp9_encoders[1] != nil {
+			// The alpha plane is checked and copied before either stream advances.
+			a := frame.alpha
+			if a.stride < w || len(a.data) < (h - 1) * a.stride + w {
+				err = .Invalid_Input
+			} else {
+				for y in 0 ..< h do copy(s.vp9_alpha_planes[y * w:][:w], a.data[y * a.stride:][:w])
+			}
+		}
+		if err == .None {
+			planes = {frame.planes[0].data, frame.planes[1].data, frame.planes[2].data}
+			strides = {frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
+		}
+	}
+	packet, keyframe, coded := vp9e.encode_frame(s.vp9_encoders[0], planes, strides)
+	if lane == 0 && err == .None && coded != .None do err = map_error(coded)
 	alpha: []u8
 	if s.vp9_encoders[1] != nil {
-		cw, ch := (w + 1) / 2, (h + 1) / 2
-		planes := s.vp9_alpha_planes
-		alpha_packet, alpha_key, alpha_err := vp9e.encode_frame(s.vp9_encoders[1], {planes[:w * h], planes[w * h:][:cw * ch], planes[w * h + cw * ch:]}, {w, cw, cw})
-		if alpha_err != .None do return alpha_err == .Stopped ? .Stopped : alpha_err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
-		if alpha_key != keyframe {session.error_detail = "VP9 colour and alpha keyframes disagree"; return .Codec_Error}
-		alpha = alpha_packet
+		planes, strides = {}, {}
+		if lane == 0 && err == .None {
+			cw, ch := (w + 1) / 2, (h + 1) / 2
+			a := s.vp9_alpha_planes
+			planes = {a[:w * h], a[w * h:][:cw * ch], a[w * h + cw * ch:]}
+			strides = {w, cw, cw}
+		}
+		alpha_packet, alpha_key, alpha_coded := vp9e.encode_frame(s.vp9_encoders[1], planes, strides)
+		if lane == 0 && err == .None {
+			if alpha_coded != .None {
+				err = map_error(alpha_coded)
+			} else if alpha_key != keyframe {
+				session.error_detail = "VP9 colour and alpha keyframes disagree"
+				err = .Codec_Error
+			}
+			alpha = alpha_packet
+		}
 	}
+	if lane != 0 || err != .None do return err
 	push_packet(s, {framing = .Frame, keyframe = keyframe, pts = frame.pts}, packet, alpha)
 	return .None
 }
 
 @(private)
 decode_av1 :: proc(session: ^media.Session, s: ^State, packet: media.Packet) -> media.Error {
+	lane, _ := work.lane_here()
+	run := lane == 0 && !session.skip && packet.framing == .Frame
+	p, shown, err := av1d.decode_packet(s.av1_decoder, run ? packet.data : nil)
+	if lane != 0 || session.skip do return .None
 	if packet.framing != .Frame do return .Invalid_Input
-	p, shown, err := av1d.decode_packet(s.av1_decoder, packet.data)
 	switch err {
 	case .None:
 	case .Stopped:
@@ -1374,49 +1454,66 @@ open_av1_encoder :: proc(session: ^media.Session, s: ^State, config: media.Confi
 	return .None
 }
 
+// Every lane makes the call; `prior` is lane 0's error so far.
 @(private)
-encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame) -> media.Error {
-	num_planes := frame.chroma == .Monochrome ? 1 : 3
-	if frame.bit_depth == 8 && frame.storage_bits == 8 {
-		strides := [3]int{frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
-		packet, keyframe, err := av1e.encode_frame(
-			s.av1_encoder,
-			{frame.planes[0].data, frame.planes[1].data, frame.planes[2].data},
-			strides,
-		)
-		if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
-		push_packet(s, {framing = .Frame, keyframe = keyframe, pts = frame.pts}, packet)
-		return .None
-	}
-	if frame.storage_bits != 16 do return .Unsupported
-	sw, sh := media.chroma_subsampling(frame.chroma)
-	cw, ch := (frame.width + sw - 1) / sw, (frame.height + sh - 1) / sh
-	chroma_samples := frame.chroma == .Monochrome ? 0 : cw * ch
-	total := frame.width * frame.height + 2 * chroma_samples
-	if len(s.input) != total {
-		delete(s.input)
-		s.input = make([]u16, total)
-	}
-	limit := u16(1) << uint(frame.bit_depth)
-	dst_offset := 0
-	planes16: [3][]u16
-	strides16: [3]int
-	for i in 0 ..< num_planes {
-		w := i == 0 ? frame.width : cw
-		h := i == 0 ? frame.height : ch
-		p := frame.planes[i]
-		planes16[i] = s.input[dst_offset:][:w * h]
-		strides16[i] = w
-		for y in 0 ..< h do for x in 0 ..< w {
-			at := y * p.stride + 2 * x
-			val := u16(p.data[at]) | (u16(p.data[at + 1]) << 8)
-			if val >= limit do return .Invalid_Input
-			planes16[i][y * w + x] = val
+encode_av1 :: proc(session: ^media.Session, s: ^State, frame: media.Video_Frame, prior: media.Error) -> media.Error {
+	// The frame's 16-bit planes, tight, in s.input.
+	high_planes :: proc(s: ^State, frame: media.Video_Frame) -> (planes: [3][]u16, strides: [3]int, err: media.Error) {
+		num_planes := frame.chroma == .Monochrome ? 1 : 3
+		sw, sh := media.chroma_subsampling(frame.chroma)
+		cw, ch := (frame.width + sw - 1) / sw, (frame.height + sh - 1) / sh
+		chroma_samples := frame.chroma == .Monochrome ? 0 : cw * ch
+		total := frame.width * frame.height + 2 * chroma_samples
+		if len(s.input) != total {
+			delete(s.input)
+			s.input = make([]u16, total)
 		}
-		dst_offset += w * h
+		limit := u16(1) << uint(frame.bit_depth)
+		dst_offset := 0
+		for i in 0 ..< num_planes {
+			w := i == 0 ? frame.width : cw
+			h := i == 0 ? frame.height : ch
+			p := frame.planes[i]
+			planes[i] = s.input[dst_offset:][:w * h]
+			strides[i] = w
+			for y in 0 ..< h do for x in 0 ..< w {
+				at := y * p.stride + 2 * x
+				val := u16(p.data[at]) | (u16(p.data[at + 1]) << 8)
+				if val >= limit do return {}, {}, .Invalid_Input
+				planes[i][y * w + x] = val
+			}
+			dst_offset += w * h
+		}
+		return
 	}
-	packet, keyframe, err := av1e.encode_frame16(s.av1_encoder, planes16, strides16)
-	if err != .None do return err == .Stopped ? .Stopped : err == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
+	lane, _ := work.lane_here()
+	err := prior
+	planes8: [3][]u8
+	planes16: [3][]u16
+	strides: [3]int
+	high := false
+	if lane == 0 && err == .None {
+		if frame.bit_depth == 8 && frame.storage_bits == 8 {
+			planes8 = {frame.planes[0].data, frame.planes[1].data, frame.planes[2].data}
+			strides = {frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride}
+		} else if frame.storage_bits != 16 {
+			err = .Unsupported
+		} else {
+			planes16, strides, err = high_planes(s, frame)
+			high = err == .None
+		}
+	}
+	packet: []u8
+	keyframe: bool
+	coded: av1e.Error
+	// Either call has the one sync point the other lanes pass.
+	if high {
+		packet, keyframe, coded = av1e.encode_frame16(s.av1_encoder, planes16, strides)
+	} else {
+		packet, keyframe, coded = av1e.encode_frame(s.av1_encoder, planes8, strides)
+	}
+	if lane != 0 || err != .None do return err
+	if coded != .None do return coded == .Stopped ? .Stopped : coded == .Out_Of_Memory ? .Codec_Error : .Invalid_Input
 	push_packet(s, {framing = .Frame, keyframe = keyframe, pts = frame.pts}, packet)
 	return .None
 }

@@ -53,7 +53,7 @@ are implemented to the specification but had no libvpx fixture.
 ## Parallelism and performance
 
 Tile columns of a tile row decode in parallel. The loop filter runs as a
-superblock wavefront in one parallel phase: superblock (r, c) needs
+superblock wavefront across the lanes: superblock (r, c) needs
 (r, c - 1) and (r - 1, c + 1), so lanes claim superblock rows in order and
 follow the row above by two columns. Motion compensation (8-tap filters in
 native-width lanes) and the loop filter (sixteen edge lines as

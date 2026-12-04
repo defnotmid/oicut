@@ -1,6 +1,5 @@
 package h264_encoder
 
-import work "deps:oplat/work"
 import h264 ".."
 
 import "base:intrinsics"
@@ -148,16 +147,6 @@ prepare_reference_interpolation_slice :: proc(task: ^Slice_Task) {
 
 prepare_reference_interpolation_slices :: proc(slices: []Slice_Task) {
 	for &task in slices do prepare_reference_interpolation_slice(&task)
-}
-
-@(private)
-prepare_reference_interpolation_lane :: proc(data: rawptr) {
-	b := (^Slice_Batch)(data)
-	for !work.stopped() {
-		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
-		if i >= len(b.slices) do return
-		prepare_reference_interpolation_slice(&b.slices[i])
-	}
 }
 
 predict_reference_luma :: proc(

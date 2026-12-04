@@ -1,7 +1,6 @@
 package h264_encoder
 
 import work "deps:oplat/work"
-import common "../../../common"
 import h264 ".."
 
 import "base:intrinsics"
@@ -395,9 +394,10 @@ rate_control_update :: proc(state: ^Encoder_State, bits: int, qp: i32, is_idr: b
 }
 
 // Synchronous convenience entrypoint over the same begin/advance/commit path.
-// The caller's lanes run each preallocated slice item once and joins all
-// items before returning; nil runs the same items serially. A stop (oplat:work)
-// cancels the frame and returns Stopped.
+// Every lane of a lane program may make the call, on the same encoder: lane 0
+// begins and commits the frame, and all code its slices. What the other lanes
+// pass as planes is not read. Lane 0 with no planes only passes the sync
+// point. A stop (oplat:work) cancels the frame and returns Stopped.
 encode_frame :: proc(
 	state: ^Encoder_State,
 	src_y: [^]u8,
@@ -408,19 +408,24 @@ encode_frame :: proc(
 	is_idr: bool,
 	out_stream: ^[dynamic]u8,
 ) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	if out_stream == nil do return .Output_Required
-	if state.borrowed_output do return .Output_Owner_Mismatch
-	if state.output_stream != nil && state.output_stream != out_stream do return .Output_Owner_Mismatch
-	if err := begin_encode_frame(state, src_y, src_u, src_v, src_y_stride, src_uv_stride, is_idr); err != .None do return err
-	if err := complete_encode_frame_work(state); err != .None do return err
+	begin :: proc(state: ^Encoder_State, src_y, src_u, src_v: [^]u8, src_y_stride, src_uv_stride: int, is_idr: bool, out_stream: ^[dynamic]u8) -> Error {
+		if out_stream == nil do return .Output_Required
+		if state.borrowed_output do return .Output_Owner_Mismatch
+		if state.output_stream != nil && state.output_stream != out_stream do return .Output_Owner_Mismatch
+		return begin_encode_frame(state, src_y, src_u, src_v, src_y_stride, src_uv_stride, is_idr)
+	}
+	lane, _ := work.lane_here()
+	err: Error
+	if lane == 0 do err = begin(state, src_y, src_u, src_v, src_y_stride, src_uv_stride, is_idr, out_stream)
+	err = complete_encode_frame_work(state, err)
+	if lane != 0 || err != .None do return err
 	return commit_encode_frame(state, out_stream)
 }
 
 // Borrow one ordered Annex B lane per NAL without copying the slice outputs.
 // The descriptors and bytes are valid until the next begin, cancel or destroy.
 // This mode has no seekable stream and cannot retain frame checkpoints.
+// Every lane may make the call, as encode_frame.
 encode_frame_lanes :: proc(
 	state: ^Encoder_State,
 	src_y, src_u, src_v: [^]u8,
@@ -430,22 +435,31 @@ encode_frame_lanes :: proc(
 	lanes: [][]u8,
 	err: Error,
 ) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if err = frame_lanes_admission_error(state); err != .None do return
-	if err = begin_encode_frame(state, src_y, src_u, src_v, src_y_stride, src_uv_stride, is_idr); err != .None do return
-	if err = complete_encode_frame_work(state); err != .None do return
+	lane, _ := work.lane_here()
+	if lane == 0 {
+		err = frame_lanes_admission_error(state)
+		if err == .None do err = begin_encode_frame(state, src_y, src_u, src_v, src_y_stride, src_uv_stride, is_idr)
+	}
+	err = complete_encode_frame_work(state, err)
+	if lane != 0 || err != .None do return nil, err
 	return commit_frame_lanes(state)
 }
 
+// Advances the frame until it is ready, every lane. `prior` is lane 0's
+// error so far, with which the lanes only pass the sync point.
 @(private)
-complete_encode_frame_work :: proc(state: ^Encoder_State) -> Error {
+complete_encode_frame_work :: proc(state: ^Encoder_State, prior: Error) -> Error {
+	lane, _ := work.lane_here()
+	err := prior
 	for {
-		ready, err := advance_encode_frame(state, state.macroblock_count)
-		if err != .None {cancel_encode_frame(state); return err}
-		if ready do break
+		_, advanced, last := advance_frame(state, lane == 0 && err == .None ? state.macroblock_count : 0, err)
+		if lane == 0 && err == .None && advanced != .None {
+			cancel_encode_frame(state)
+			err = advanced
+		}
+		if last do break
 	}
-	return .None
+	return err
 }
 
 // Single-owner API. Between advances the caller may pause or cancel. A frame
@@ -531,6 +545,8 @@ begin_encode_frame :: proc(
 	return .None
 }
 
+// Every lane of a lane program may make the call, on the same encoder: lane
+// 0's is the advance, and all code or interpolate the slices.
 advance_encode_frame :: proc(
 	state: ^Encoder_State,
 	macroblocks_per_slice: int = 32,
@@ -538,35 +554,76 @@ advance_encode_frame :: proc(
 	ready: bool,
 	err: Error,
 ) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	if state.frame.phase == .Idle do return false, .Invalid_State
-	if macroblocks_per_slice <= 0 do return false, .Invalid_Input
-	if state.frame.phase == .Ready do return true, .None
-	slices := state.slices[:state.frame.num_slices]
-	if state.frame.phase == .Coding {
-		for &task in slices do task.work_limit = min(task.next_macroblock + macroblocks_per_slice, task.first_macroblock + task.macroblock_count)
-		// Slices a stop skipped resume at the next advance.
-		batch := Slice_Batch{slices = slices}
-		common.lanes_run(len(slices), slice_encode_lane, &batch)
-		if work.stopped() do return false, .Stopped
-		for &task in slices do if task.next_macroblock < task.first_macroblock + task.macroblock_count do return false, .None
-		state.frame.phase = .Filtering
+	ready, err, _ = advance_frame(state, macroblocks_per_slice, .None)
+	return
+}
+
+// What lane 0 has for the lanes in an advance: slices to code or to
+// interpolate, or none.
+@(private)
+Advance_Plan :: struct {
+	batch: ^Slice_Batch,
+	last:  bool, // no advance follows that has slices: the frame is ready, or dropped
+}
+
+// One advance, every lane. `prior` is lane 0's error so far, with which the
+// lanes only pass the sync point. `last` comes back to every lane.
+@(private)
+advance_frame :: proc(state: ^Encoder_State, macroblocks_per_slice: int, prior: Error) -> (ready: bool, err: Error, last: bool) {
+	// Lane 0's part before the slices: what this advance runs.
+	begin :: proc(state: ^Encoder_State, macroblocks_per_slice: int, batch: ^Slice_Batch) -> (ready: bool, err: Error) {
+		if state.frame.phase == .Idle do return false, .Invalid_State
+		if macroblocks_per_slice <= 0 do return false, .Invalid_Input
+		if state.frame.phase == .Ready do return true, .None
+		slices := state.slices[:state.frame.num_slices]
+		if state.frame.phase == .Coding {
+			for &task in slices do task.work_limit = min(task.next_macroblock + macroblocks_per_slice, task.first_macroblock + task.macroblock_count)
+			// Slices a stop skipped resume at the next advance.
+			batch^ = {slices = slices}
+			return false, .None
+		}
+		if state.frame.phase == .Filtering {
+			if !state.config.disable_deblocking {
+				h264.deblock_picture(state.macroblocks, &state.curr.buf, state.macroblock_columns, state.macroblock_rows, {0, 0})
+			}
+			h264.expand_picture(&state.curr.buf)
+			state.frame.phase = .Interpolating
+		}
+		// Interpolation reads only the filtered picture: a stopped one reruns.
+		batch^ = {slices = slices, interpolate = true}
 		return false, .None
 	}
-	if state.frame.phase == .Filtering {
-		if !state.config.disable_deblocking {
-			h264.deblock_picture(state.macroblocks, &state.curr.buf, state.macroblock_columns, state.macroblock_rows, {0, 0})
-		}
-		h264.expand_picture(&state.curr.buf)
-		state.frame.phase = .Interpolating
+	lane, _ := work.lane_here()
+	err = prior
+	batch: Slice_Batch
+	plan := Advance_Plan{last = true}
+	if lane == 0 && err == .None {
+		ready, err = begin(state, macroblocks_per_slice, &batch)
+		if batch.slices != nil do plan = {&batch, batch.interpolate}
 	}
-	// Interpolation reads only the filtered picture: a stopped one reruns.
-	batch := Slice_Batch{slices = slices}
-	common.lanes_run(len(slices), prepare_reference_interpolation_lane, &batch)
-	if work.stopped() do return false, .Stopped
-	state.frame.phase = .Ready
-	return true, .None
+	work.lane_broadcast(&plan)
+	b := plan.batch
+	if b == nil do return ready, err, plan.last
+	for !work.stopped() {
+		// Each claim owns one independent slice, in storage the frame keeps.
+		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
+		if i >= len(b.slices) do break
+		if b.interpolate {
+			prepare_reference_interpolation_slice(&b.slices[i])
+		} else {
+			encode_slice_task(&b.slices[i])
+		}
+	}
+	work.lane_sync()
+	if lane != 0 do return false, .None, plan.last
+	if work.stopped() do return false, .Stopped, plan.last
+	if batch.interpolate {
+		state.frame.phase = .Ready
+		return true, .None, plan.last
+	}
+	for &task in batch.slices do if task.next_macroblock < task.first_macroblock + task.macroblock_count do return false, .None, plan.last
+	state.frame.phase = .Filtering
+	return false, .None, plan.last
 }
 
 commit_encode_frame :: proc(state: ^Encoder_State, out_stream: ^[dynamic]u8) -> Error {
@@ -648,18 +705,7 @@ cancel_encode_frame :: proc(state: ^Encoder_State) -> Error {
 
 @(private)
 Slice_Batch :: struct {
-	slices: []Slice_Task,
-	next:   int,
-}
-
-@(private)
-slice_encode_lane :: proc(data: rawptr) {
-	// The synchronous lanes call keeps the preallocated task storage alive, and
-	// each claim owns one independent bitstream slice.
-	b := (^Slice_Batch)(data)
-	for !work.stopped() {
-		i := intrinsics.atomic_add_explicit(&b.next, 1, .Relaxed)
-		if i >= len(b.slices) do return
-		encode_slice_task(&b.slices[i])
-	}
+	slices:      []Slice_Task,
+	next:        int, // atomic: the next slice to claim
+	interpolate: bool, // the slices' rows are interpolated, not coded
 }

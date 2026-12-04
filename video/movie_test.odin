@@ -1,6 +1,6 @@
 package video
 
-import common "../common"
+import work "deps:oplat/work"
 import mp4 "../container/mp4"
 import media "../media"
 import native "../media/native"
@@ -917,12 +917,153 @@ test_planar_to_rgba_stop_on_lanes :: proc(t: ^testing.T) {
 		c := Call{p = p, src = src, dst = dst}
 		for lanes in ([?]int{1, 2, 4, 8}) {
 			c.stopped = false
-			common.run_on_lanes(lanes, proc(data: rawptr) {
+			work.run_lanes(lanes, proc(data: rawptr) {
 				c := (^Call)(data)
-				c.stopped = planar_to_rgba(c.p, c.src, c.dst, false)
+				stopped := planar_to_rgba(c.p, c.src, c.dst, false)
+				if lane, _ := work.lane_here(); lane == 0 do c.stopped = stopped
 			}, &c, &stop)
 			testing.expect(t, c.stopped)
 		}
 		testing.expect(t, !planar_to_rgba(p, src, dst, false))
+	}
+}
+
+// A movie written and read by every lane of a lane program: the file and
+// the frames are the one-lane ones, a refused write and reads past the end
+// leave no lane waiting, and so does a stop.
+@(private = "file")
+Movie_Call :: struct {
+	w:       ^Writer,
+	r:       ^Reader,
+	rgba:    []u8,
+	into:    ^[dynamic]u8,
+	seconds: f64,
+	op:      enum {
+		Write,
+		Write_Short,
+		Finish,
+		Read,
+		Read_At,
+		Read_Planar_At,
+	},
+	frame:   Frame,
+	err:     Error,
+}
+
+@(private = "file")
+movie_on :: proc(lanes: int, c: ^Movie_Call, stop: ^bool = nil) -> Error {
+	W :: 128
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Movie_Call)(data)
+		frame: Frame
+		err: Error
+		switch c.op {
+		case .Write:
+			err = write_frame(c.w, c.rgba, W * 4)
+		case .Write_Short:
+			err = write_frame(c.w, c.rgba[:100], W * 4)
+		case .Finish:
+			err = finish(c.w)
+		case .Read:
+			frame, err = read_rgba(c.r, c.into)
+		case .Read_At:
+			frame, err = read_rgba_at(c.r, c.seconds, c.into)
+		case .Read_Planar_At:
+			_, err = read_planar_at(c.r, c.seconds, c.into)
+		}
+		if lane, _ := work.lane_here(); lane == 0 do c.frame, c.err = frame, err
+	}, c, stop)
+	return c.err
+}
+
+@(private = "file")
+movie_on_lanes :: proc(t: ^testing.T, codec: Video_Codec, transparency: Transparency) {
+	W, H, FRAMES :: 128, 96, 6
+	rgba := make([]u8, W * H * 4)
+	defer delete(rgba)
+	want_file, want_frames: [dynamic]u8
+	defer delete(want_file)
+	defer delete(want_frames)
+	for lanes in ([?]int{1, 2, 4, 8}) {
+		m: mp4.Memory_Stream
+		defer delete(m.data)
+		config := default_writer_config(W, H, 30, 1)
+		config.codec, config.preference, config.transparency = codec, .Native, transparency
+		if transparency != .None do config.alpha = .Straight
+		w: Writer
+		if !testing.expect_value(t, create_stream(&w, mp4.memory_stream(&m), config), Error.None) do return
+		c := Movie_Call{w = &w, rgba = rgba}
+		for i in 0 ..< FRAMES {
+			fill_gradient(rgba, W, H, i)
+			if transparency != .None do for y in 0 ..< H do for x in 0 ..< W do rgba[(y * W + x) * 4 + 3] = u8((x * 2 + y + i * 9) & 255)
+			c.op = .Write
+			testing.expect_value(t, movie_on(lanes, &c), Error.None)
+			if i == 2 {
+				c.op = .Write_Short
+				testing.expect_value(t, movie_on(lanes, &c), Error.Invalid_Input)
+			}
+		}
+		c.op = .Finish
+		testing.expect_value(t, movie_on(lanes, &c), Error.None)
+		testing.expect_value(t, movie_on(lanes, &c), Error.Closed)
+		c.op = .Write
+		testing.expect_value(t, movie_on(lanes, &c), Error.Closed)
+		destroy(&w)
+		if lanes == 1 {
+			append(&want_file, ..m.data[:])
+		} else {
+			testing.expectf(t, slice.equal(m.data[:], want_file[:]), "%v on %d lanes: the file differs from the one-lane file", codec, lanes)
+		}
+
+		r: Reader
+		if !testing.expect_value(t, open_reader_stream(&r, mp4.memory_stream(&m), {preference = .Native}), Error.None) do return
+		defer close_reader(&r)
+		out, frames: [dynamic]u8
+		defer delete(out)
+		defer delete(frames)
+		c = {r = &r, into = &out, op = .Read}
+		for i in 0 ..< FRAMES {
+			testing.expect_value(t, movie_on(lanes, &c), Error.None)
+			testing.expect_value(t, c.frame.index, i)
+			append(&frames, ..out[:])
+		}
+		testing.expect_value(t, movie_on(lanes, &c), Error.End_Of_Stream)
+		testing.expect_value(t, movie_on(lanes, &c), Error.End_Of_Stream)
+		// Back, forward within the group, and planar.
+		c.op, c.seconds = .Read_At, 1.0 / 30
+		testing.expect_value(t, movie_on(lanes, &c), Error.None)
+		testing.expect_value(t, c.frame.index, 1)
+		append(&frames, ..out[:])
+		c.seconds = 4.0 / 30
+		testing.expect_value(t, movie_on(lanes, &c), Error.None)
+		testing.expect_value(t, c.frame.index, 4)
+		append(&frames, ..out[:])
+		c.op, c.seconds = .Read_Planar_At, 2.0 / 30
+		testing.expect_value(t, movie_on(lanes, &c), Error.None)
+		append(&frames, ..out[:])
+		// A stopped read, then the same frame again.
+		stop := true
+		c.op, c.seconds = .Read_At, 0
+		testing.expect_value(t, movie_on(lanes, &c, &stop), Error.Stopped)
+		testing.expect_value(t, movie_on(lanes, &c), Error.None)
+		testing.expect_value(t, c.frame.index, 0)
+		append(&frames, ..out[:])
+		if lanes == 1 {
+			append(&want_frames, ..frames[:])
+		} else {
+			testing.expectf(t, slice.equal(frames[:], want_frames[:]), "%v on %d lanes: the frames differ from the one-lane frames", codec, lanes)
+		}
+	}
+}
+
+@(test)
+test_movie_on_lanes :: proc(t: ^testing.T) {
+	movie_on_lanes(t, .VP9, .None)
+	movie_on_lanes(t, .VP9, .Straight)
+	movie_on_lanes(t, .AV1, .None)
+	when native.OICUT_NATIVE_H264 do movie_on_lanes(t, .H264, .None)
+	when native.OICUT_NATIVE_H265 {
+		movie_on_lanes(t, .H265, .None)
+		movie_on_lanes(t, .H265, .Premultiplied)
 	}
 }

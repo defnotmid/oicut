@@ -11,6 +11,7 @@ import benchmark_support "support"
 import mp4 "../container/mp4"
 import webm "../container/webm"
 import prores "../video/prores/decoder"
+import prores_errors "../video/prores"
 import vp9 "../video/vp9/decoder"
 import "core:fmt"
 import "core:os"
@@ -52,7 +53,7 @@ main :: proc() {
 	for i in 0 ..< len(r.tracks[video].samples) {
 		p, e := mp4.read_sample(&r, video, i)
 		if e != .None {fmt.eprintln("sample", i, e); os.exit(1)}
-		f, de := prores.decode_frame(&d, p.data)
+		f, de := decode_prores(&d, p.data)
 		if de != .None {fmt.eprintln("frame", i, de); os.exit(1)}
 		// FFmpeg's layout: planar Y, U, V(, A), little-endian u16, tight rows.
 		cw := f.chroma == .YUV444 ? f.width : (f.width + 1) / 2
@@ -113,13 +114,13 @@ compare_vp9 :: proc(path: string, oracle: []u8, stats: ^[4]Stats) -> (frames, at
 	for i in 0 ..< len(r.tracks[video].samples) {
 		p, e := webm.read_sample(&r, video, i)
 		if e != .None {fmt.eprintln("sample", i, e); os.exit(1)}
-		pic, shown, de := vp9.decode_packet(&colour, p.data)
+		pic, shown, de := decode_vp9(&colour, p.data)
 		if de != .None {fmt.eprintln("frame", i, de); os.exit(1)}
 		if !shown do continue
 		a_pic: vp9.Picture
 		has_alpha := p.additional != nil
 		if has_alpha {
-			ap, ashown, ae := vp9.decode_packet(&alpha, p.additional)
+			ap, ashown, ae := decode_vp9(&alpha, p.additional)
 			if ae != .None || !ashown {fmt.eprintln("alpha frame", i, ae); os.exit(1)}
 			a_pic = ap
 		}
@@ -148,4 +149,37 @@ compare_vp9 :: proc(path: string, oracle: []u8, stats: ^[4]Stats) -> (frames, at
 		frames += 1
 	}
 	return
+}
+
+// decode_packet on every lane (on_lanes); lane 0's result.
+decode_vp9 :: proc(d: ^vp9.Decoder, data: []u8) -> (vp9.Picture, bool, vp9.Error) {
+	Call :: struct {
+		d:     ^vp9.Decoder,
+		data:  []u8,
+		pic:   vp9.Picture,
+		shown: bool,
+		err:   vp9.Error,
+	}
+	c := Call{d = d, data = data}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		pic, shown, err := vp9.decode_packet(c.d, c.data)
+		if benchmark_support.lane0() do c.pic, c.shown, c.err = pic, shown, err
+	})
+	return c.pic, c.shown, c.err
+}
+
+// decode_frame on every lane (on_lanes); lane 0's result.
+decode_prores :: proc(d: ^prores.Decoder, data: []u8) -> (prores.Frame, prores_errors.Error) {
+	Call :: struct {
+		d:     ^prores.Decoder,
+		data:  []u8,
+		frame: prores.Frame,
+		err:   prores_errors.Error,
+	}
+	c := Call{d = d, data = data}
+	benchmark_support.every_lane(&c, proc(c: ^Call) {
+		frame, err := prores.decode_frame(c.d, c.data)
+		if benchmark_support.lane0() do c.frame, c.err = frame, err
+	})
+	return c.frame, c.err
 }

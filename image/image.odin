@@ -7,7 +7,7 @@
 // Writing is PNG (png/encoder).
 package oicut_image
 
-import common "../common"
+import work "deps:oplat/work"
 import bmp "./bmp"
 import gif "./gif"
 import hdr "./hdr"
@@ -117,13 +117,23 @@ info :: proc(data: []u8) -> (i: Info, err: Error) {
 // allocated with `allocator`; free it with destroy_image. HDR is float:
 // decode_float_into.
 decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: Error) {
-	if common.lanes_enter() do return
-	defer common.lanes_leave()
-	i := info(data) or_return
-	if i.format == .HDR do return img, .Unsupported
-	pixels, aerr := make([]u8, i.width * i.height * 4, allocator)
-	if aerr != nil do return img, .Out_Of_Memory
-	if err = decode_into(data, pixels); err != .None {
+	lane, _ := work.lane_here()
+	i: Info
+	pixels: []u8
+	if lane == 0 {
+		i, err = info(data)
+		if err == .None && i.format == .HDR do err = .Unsupported
+		if err == .None {
+			pixels, _ = make([]u8, i.width * i.height * 4, allocator)
+			if pixels == nil do err = .Out_Of_Memory
+		}
+	}
+	// Every lane goes on, so that all pass decode_into's sync point: with an
+	// error, lane 0 hands it no data, which it refuses there.
+	into := decode_into(err == .None ? data : nil, pixels, allocator)
+	if lane != 0 do return {}, .None
+	if err == .None do err = into
+	if err != .None {
 		delete(pixels, allocator)
 		return {}, err
 	}
@@ -133,17 +143,25 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (img: Image, err: 
 // Decodes into `pixels`, width * height * 4 bytes the caller owns (sized
 // from info). Scratch comes from `allocator` and is freed before returning.
 decode_into :: proc(data: []u8, pixels: []u8, allocator := context.allocator) -> Error {
-	if common.lanes_enter() do return .None
-	defer common.lanes_leave()
-	switch format := format_of(data); format {
+	lane, _ := work.lane_here()
+	format: Format
+	if lane == 0 do format = format_of(data)
+	// WebP alone has parallel work, which every lane joins; the other
+	// formats decode on lane 0.
+	work.lane_broadcast(&format)
+	if format == .WebP {
+		e := webp.decode_into(data, pixels, allocator)
+		return e == .Stopped ? .Stopped : codec_error(e)
+	}
+	if lane != 0 do return .None
+	switch format {
 	case .Unknown:
 		return .Unsupported
 	case .JPEG:
 		return codec_error(jpeg.decode_into(data, pixels, allocator))
 	case .GIF:
 		return codec_error(gif.decode_into(data, pixels))
-	case .WebP:
-		return codec_error(webp.decode_into(data, pixels, allocator))
+	case .WebP: // above
 	case .BMP:
 		return codec_error(bmp.decode_into(data, pixels))
 	case .HDR:
